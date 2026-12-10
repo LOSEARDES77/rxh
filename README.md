@@ -88,8 +88,8 @@ pool web (least_conn)
   containers from their `rxh.*` labels, to Consul, etcd and Nomad services,
   and from Kubernetes Ingress and Gateway API resources, followed live.
 - **Security**: mutual TLS, TLS versions, ciphers and curves, OCSP stapling,
-  `ip_allow`/`ip_deny`, `rate_limit`, `max_connections_per_ip`,
-  `basic_auth`, `forward_auth` (Authelia, Authentik, oauth2-proxy), CORS
+  `ip_allow`/`ip_deny`, GeoIP `country_allow`/`country_deny`, `rate_limit`,
+  `max_connections_per_ip`, `basic_auth`, `forward_auth` (Authelia, Authentik, oauth2-proxy), CORS
   and security header presets.
 - **Daemon and CLI**: `rxh start | stop | reload | status`, and
   `rxh upstream | pool | service` to manage peers, pools and listeners. The

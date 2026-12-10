@@ -24,6 +24,7 @@ mod files;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+mod geoip;
 mod health;
 mod history;
 mod hooks;

@@ -4,6 +4,12 @@
 
 ### Added
 
+- GeoIP rules: `[geoip] database = "GeoLite2-Country.mmdb"` loads a MaxMind
+  DB file, and `country_allow` and `country_deny` (two letter ISO codes)
+  accept or reject clients by country on servers of every protocol and on
+  `match` entries of `http` servers, like `ip_allow` and `ip_deny`: `403`,
+  closed connection or dropped datagram. The file is read at start and on
+  reload; a missing or corrupt file is a configuration error.
 - `crates/server/build.rs` rebuilds the web UI (`bun run build` in
   `crates/server/ui`) when its sources change, so `cargo build` embeds the
   current dashboard. It runs `bun install --frozen-lockfile` first when

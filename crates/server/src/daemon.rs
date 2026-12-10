@@ -147,8 +147,8 @@ struct Generation {
 
 impl Generation {
     /// Starts `config` with routes to the Docker `containers`, and hands the
-    /// new HTTP/3 connections of `endpoints` to it. Relative `[acme]` paths
-    /// are joined to `base`. `admin` is the `[admin]` table in force.
+    /// new HTTP/3 connections of `endpoints` to it. Relative `[acme]` and
+    /// `[geoip]` paths are joined to `base`. `admin` is the `[admin]` table in force.
     async fn start(
         config: Config,
         previous: Option<&Registry>,
@@ -166,6 +166,9 @@ impl Generation {
         // whatever `[admin]` a reload brings: that is the one to keep the
         // upstream connections away from.
         effective.admin = admin.clone();
+        if let Some(geoip) = &mut effective.geoip {
+            geoip.database = base.join(&geoip.database);
+        }
         let registry = Arc::new(Registry::build(&effective)?);
         // Docker members first, so they keep their drain state too.
         plan.sync(&registry);
@@ -683,7 +686,7 @@ impl Daemon {
         stopped
     }
 
-    /// Directory relative `[acme]` paths are resolved against: the one of
+    /// Directory relative `[acme]` and `[geoip]` paths are resolved against: the one of
     /// the configuration file, else the current directory.
     fn base_dir(&self) -> &Path {
         self.config_path()

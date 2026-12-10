@@ -31,6 +31,7 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::address::{self, BackendAddress, Scheme};
+use crate::country::CountryCode;
 use crate::duration::{self, DurationSchema};
 use crate::matcher::{HostPattern, RequestMatcher};
 use crate::net::IpNet;
@@ -84,6 +85,10 @@ pub struct Config {
     /// Certificate authority settings for `tls = "auto"` servers.
     #[serde(default)]
     pub acme: Acme,
+
+    /// MaxMind database read by `country_allow` and `country_deny`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip: Option<GeoIp>,
 
     /// Routes to Docker containers, taken from their `rxh.*` labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +266,19 @@ impl Config {
         for (index, server) in self.servers.iter().enumerate() {
             let label = server.label(index);
 
+            let uses_countries =
+                |allow: &[CountryCode], deny: &[CountryCode]| !allow.is_empty() || !deny.is_empty();
+            if self.geoip.is_none()
+                && (uses_countries(&server.country_allow, &server.country_deny)
+                    || server.entries().iter().any(|(_, pattern)| {
+                        uses_countries(&pattern.country_allow, &pattern.country_deny)
+                    }))
+            {
+                return invalid(format!(
+                    "{label}: country_allow and country_deny need a [geoip] database"
+                ));
+            }
+
             if let Some(name) = &server.name
                 && let Some(first) = names.insert(name, index)
             {
@@ -409,6 +427,14 @@ impl Config {
                     return invalid(format!(
                         "{label}: match[{pattern_index}]: ip_allow and ip_deny inside match \
                          entries only apply to http servers, set them on the server"
+                    ));
+                }
+                if server.protocol != Protocol::Http
+                    && (!pattern.country_allow.is_empty() || !pattern.country_deny.is_empty())
+                {
+                    return invalid(format!(
+                        "{label}: match[{pattern_index}]: country_allow and country_deny inside \
+                         match entries only apply to http servers, set them on the server"
                     ));
                 }
                 if let Some(rate_limit) = &pattern.rate_limit {
@@ -1281,6 +1307,21 @@ impl Default for Log {
     }
 }
 
+/// The `[geoip]` table: a MaxMind DB file (GeoLite2 or GeoIP2 Country or
+/// City, or a DB-IP country file) that gives the country of a client IP.
+///
+/// ```toml
+/// [geoip]
+/// database = "/var/lib/GeoIP/GeoLite2-Country.mmdb"
+/// ```
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GeoIp {
+    /// Path of the `.mmdb` file, relative to the directory of the main
+    /// configuration file. Read at start and on every reload.
+    pub database: PathBuf,
+}
+
 /// OpenTelemetry tracing, the `[tracing]` table: one span per HTTP request,
 /// sent to a collector over OTLP/HTTP in JSON, and W3C `traceparent`
 /// propagation to the backends.
@@ -1699,6 +1740,16 @@ pub struct Server {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ip_deny: Vec<IpNet>,
 
+    /// Countries accepted by every route of the server, see
+    /// [`crate::country::permitted`]. Empty accepts any client not in
+    /// `country_deny`. Needs `[geoip]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub country_allow: Vec<CountryCode>,
+
+    /// Countries rejected by every route of the server. Needs `[geoip]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub country_deny: Vec<CountryCode>,
+
     /// Request rate limit shared by every route of the server (http only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimit>,
@@ -1935,6 +1986,10 @@ struct RawServer {
     ip_allow: Vec<IpNet>,
     #[serde(default)]
     ip_deny: Vec<IpNet>,
+    #[serde(default)]
+    country_allow: Vec<CountryCode>,
+    #[serde(default)]
+    country_deny: Vec<CountryCode>,
     rate_limit: Option<RateLimit>,
     basic_auth: Option<BasicAuth>,
     forward_auth: Option<ForwardAuth>,
@@ -2076,6 +2131,8 @@ impl TryFrom<RawServer> for Server {
             trusted_proxies,
             ip_allow: raw.ip_allow,
             ip_deny: raw.ip_deny,
+            country_allow: raw.country_allow,
+            country_deny: raw.country_deny,
             rate_limit: raw.rate_limit,
             basic_auth: raw.basic_auth,
             forward_auth: raw.forward_auth,
@@ -2151,6 +2208,15 @@ pub struct Pattern {
     /// Client networks this entry rejects with `403` (http only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ip_deny: Vec<IpNet>,
+
+    /// Countries this entry accepts, on top of the server's lists (http
+    /// only). A matching request from elsewhere gets `403`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub country_allow: Vec<CountryCode>,
+
+    /// Countries this entry rejects with `403` (http only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub country_deny: Vec<CountryCode>,
 
     /// Request rate limit of this entry, on top of the server's (http only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2270,6 +2336,8 @@ impl Pattern {
             remote_ip: Vec::new(),
             ip_allow: Vec::new(),
             ip_deny: Vec::new(),
+            country_allow: Vec::new(),
+            country_deny: Vec::new(),
             rate_limit: None,
             basic_auth: None,
             forward_auth: None,
@@ -8725,6 +8793,124 @@ serve = { root = ".", browse = false, hide = [".git"], precompressed = ["br"] }
             ),
         ] {
             let message = invalid(text);
+            assert!(message.contains(expected), "{text}: {message}");
+        }
+    }
+
+    #[test]
+    fn geoip_and_country_lists() {
+        let config = Config::from_toml(
+            r#"
+            [geoip]
+            database = "GeoLite2-Country.mmdb"
+
+            [[server]]
+            listen = "127.0.0.1:8000"
+            country_allow = ["es", "FR"]
+            country_deny = ["Fr"]
+            match = [
+                { uri = "/eu", country_allow = ["DE"], country_deny = ["IT"], forward = "127.0.0.1:8080" },
+                { forward = "127.0.0.1:8080" },
+            ]
+
+            [[server]]
+            listen = "127.0.0.1:5432"
+            protocol = "tcp"
+            country_deny = ["CN"]
+            forward = "127.0.0.1:5433"
+
+            [[server]]
+            listen = "127.0.0.1:53"
+            protocol = "udp"
+            country_allow = ["US"]
+            forward = "127.0.0.1:5353"
+            "#,
+        )
+        .unwrap();
+
+        let code = |text: &str| text.parse::<CountryCode>().unwrap();
+        assert_eq!(
+            config.geoip.as_ref().unwrap().database,
+            PathBuf::from("GeoLite2-Country.mmdb")
+        );
+        let http = &config.servers[0];
+        assert_eq!(http.country_allow, [code("ES"), code("FR")]);
+        assert_eq!(http.country_deny, [code("FR")]);
+        assert_eq!(http.patterns[0].country_allow, [code("DE")]);
+        assert_eq!(http.patterns[0].country_deny, [code("IT")]);
+        assert!(http.patterns[1].country_allow.is_empty());
+        assert_eq!(config.servers[1].country_deny, [code("CN")]);
+        assert_eq!(config.servers[2].country_allow, [code("US")]);
+        // Written back in uppercase.
+        assert!(
+            toml::to_string(&config)
+                .unwrap()
+                .contains(r#"country_allow = ["ES", "FR"]"#)
+        );
+
+        let geoip = "[geoip]\ndatabase = \"c.mmdb\"\n";
+        let invalid = |text: &str| Config::from_toml(text).unwrap_err().to_string();
+        for (text, expected) in [
+            (
+                format!(
+                    "{geoip}[[server]]\nlisten = \"127.0.0.1:1\"\nforward = \"127.0.0.1:2\"\n\
+                 country_allow = [\"ESP\"]"
+                ),
+                "invalid country",
+            ),
+            (
+                format!(
+                    "{geoip}[[server]]\nlisten = \"127.0.0.1:1\"\nforward = \"127.0.0.1:2\"\n\
+                 country_deny = [\"E\"]"
+                ),
+                "invalid country",
+            ),
+            (
+                format!(
+                    "{geoip}[[server]]\nlisten = \"127.0.0.1:1\"\nforward = \"127.0.0.1:2\"\n\
+                 country_deny = \"ES\""
+                ),
+                "invalid type",
+            ),
+            (
+                "[geoip]\n[[server]]\nlisten = \"127.0.0.1:1\"\nforward = \"127.0.0.1:2\"".into(),
+                "missing field `database`",
+            ),
+            (
+                format!(
+                    "{geoip}path = \"x\"\n[[server]]\nlisten = \"127.0.0.1:1\"\n\
+                 forward = \"127.0.0.1:2\""
+                ),
+                "unknown field `path`",
+            ),
+            (
+                "[[server]]\nlisten = \"127.0.0.1:1\"\nforward = \"127.0.0.1:2\"\n\
+                 country_allow = [\"ES\"]"
+                    .into(),
+                "country_allow and country_deny need a [geoip] database",
+            ),
+            (
+                "[[server]]\nlisten = \"127.0.0.1:1\"\nmatch = [{ forward = \"127.0.0.1:2\", \
+                 country_deny = [\"ES\"] }]"
+                    .into(),
+                "country_allow and country_deny need a [geoip] database",
+            ),
+            (
+                format!(
+                    "{geoip}[[server]]\nlisten = \"127.0.0.1:1\"\nprotocol = \"tcp\"\n\
+                 match = [{{ forward = \"127.0.0.1:2\", country_allow = [\"ES\"] }}]"
+                ),
+                "country_allow and country_deny inside match entries only apply to http servers",
+            ),
+            (
+                format!(
+                    "{geoip}[[server]]\nlisten = \"127.0.0.1:1\"\nprotocol = \"udp\"\n\
+                 match = [{{ forward = \"127.0.0.1:2\", country_deny = [\"ES\"] }}]"
+                ),
+                "country_allow and country_deny inside match entries only apply to http servers",
+            ),
+        ] {
+            let message = invalid(&text);
             assert!(message.contains(expected), "{text}: {message}");
         }
     }

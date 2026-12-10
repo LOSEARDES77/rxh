@@ -64,6 +64,17 @@
         }
       ]
     },
+    "geoip": {
+      "description": "MaxMind database read by `country_allow` and `country_deny`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/GeoIp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "grace_period": {
       "description": "Maximum time to wait for open connections during shutdown or reload.\n`None` waits forever, like Caddy's default.",
       "anyOf": [
@@ -882,6 +893,10 @@
         "origins"
       ]
     },
+    "CountryCode": {
+      "description": "An ISO 3166-1 alpha-2 country code such as `ES`, stored in uppercase.",
+      "type": "string"
+    },
     "DnsProvider": {
       "description": "The `provider` key of `[acme.dns]`.",
       "oneOf": [
@@ -1187,6 +1202,20 @@
         }
       },
       "additionalProperties": false
+    },
+    "GeoIp": {
+      "description": "The `[geoip]` table: a MaxMind DB file (GeoLite2 or GeoIP2 Country or\nCity, or a DB-IP country file) that gives the country of a client IP.\n\n```toml\n[geoip]\ndatabase = \"/var/lib/GeoIP/GeoLite2-Country.mmdb\"\n```",
+      "type": "object",
+      "properties": {
+        "database": {
+          "description": "Path of the `.mmdb` file, relative to the directory of the main\nconfiguration file. Read at start and on every reload.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "database"
+      ]
     },
     "HandleResponse": {
       "description": "One entry of `handle_response` on a `forward` route: what to do with the\nupstream responses that match `status` and `header`.\n\n```toml\nhandle_response = [\n    { status = 404, replace_status = 200 },\n    { header = { x-accel-redirect = \"*\" }, serve = \"/srv/private\", rewrite = \"{header.x-accel-redirect}\" },\n    { status = [502, 503], serve = \"/srv/errors\", rewrite = \"/{status}.html\" },\n    { status = 401, redirect = \"/login?next={path}\" },\n    { status = \"5xx\", copy_response = 500 },\n]\n```",
@@ -1650,6 +1679,20 @@
               "type": "null"
             }
           ]
+        },
+        "country_allow": {
+          "description": "Countries this entry accepts, on top of the server's lists (http\nonly). A matching request from elsewhere gets `403`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CountryCode"
+          }
+        },
+        "country_deny": {
+          "description": "Countries this entry rejects with `403` (http only).",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CountryCode"
+          }
         },
         "encode": {
           "description": "Encodings to compress responses with, in order of preference. Applies\nto files and proxied responses.",
@@ -2403,6 +2446,20 @@
               "type": "null"
             }
           ]
+        },
+        "country_allow": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/CountryCode"
+          }
+        },
+        "country_deny": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/CountryCode"
+          }
         },
         "encode": {
           "type": "array",

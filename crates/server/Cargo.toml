@@ -30,6 +30,7 @@ httpdate.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 instant-acme.workspace = true
+maxminddb.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 regex.workspace = true

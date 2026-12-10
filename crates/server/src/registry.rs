@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use crate::admin_guard::AdminGuard;
 use crate::dynamic;
 use crate::error::Error;
+use crate::geoip::GeoIp;
 use crate::health;
 use crate::http::transport::Transport;
 use crate::per_core;
@@ -70,6 +71,8 @@ impl Group {
 pub struct Registry {
     groups: BTreeMap<String, Arc<Group>>,
     guard: AdminGuard,
+    /// The `[geoip]` database, read once for every listener.
+    geoip: Option<Arc<GeoIp>>,
 }
 
 impl Registry {
@@ -127,7 +130,18 @@ impl Registry {
             }
         }
 
-        Ok(Self { groups, guard })
+        let geoip = config
+            .geoip
+            .as_ref()
+            .map(|geoip| GeoIp::open(&geoip.database).map(Arc::new))
+            .transpose()
+            .map_err(|err| Error::Config(ConfigError::Invalid(err)))?;
+
+        Ok(Self {
+            groups,
+            guard,
+            geoip,
+        })
     }
 
     /// Name given to the inline group of a pattern.
@@ -181,6 +195,11 @@ impl Registry {
     /// dialers outside the pools.
     pub(crate) fn guard(&self) -> &AdminGuard {
         &self.guard
+    }
+
+    /// The `[geoip]` database, if the configuration has one.
+    pub(crate) fn geoip(&self) -> Option<&Arc<GeoIp>> {
+        self.geoip.as_ref()
     }
 
     /// Looks up a group by name.
