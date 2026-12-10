@@ -320,9 +320,35 @@ impl Drop for Running {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+            let _ = self.child.start_kill();
+        } else {
+            stop(&mut self.child, STOP_GRACE);
         }
-        let _ = self.child.start_kill();
     }
+}
+
+/// How long a native proxy gets to exit after `SIGTERM`.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Sends `SIGTERM` to `child` and kills it if it still runs after `grace`.
+///
+/// A proxy that exits on its own returns from `main`: an `rxh` built with
+/// `-Cprofile-generate` writes its PGO profile only then (`dist/pgo.sh`).
+fn stop(child: &mut Child, grace: Duration) {
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = child.start_kill();
 }
 
 fn log_tail(path: &Path) -> String {
@@ -1020,6 +1046,50 @@ mod tests {
             tree_rss(u32::MAX).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    /// Starts `sh -c script` and waits until it prints its first line.
+    async fn shell(script: &str) -> Child {
+        use tokio::io::AsyncBufReadExt;
+
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(stdout)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        child
+    }
+
+    #[tokio::test]
+    async fn stop_lets_the_process_exit_on_sigterm() {
+        let mut child = shell("trap 'exit 0' TERM; echo ready; while :; do sleep 0.02; done").await;
+        let started = Instant::now();
+        stop(&mut child, Duration::from_secs(5));
+        let status = child.wait().await.unwrap();
+
+        assert!(status.success(), "the TERM trap exits with 0: {status}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "stop returns once the process exits, not at the grace deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_kills_a_process_that_ignores_sigterm() {
+        let mut child = shell("trap '' TERM; echo ready; exec sleep 30").await;
+        let started = Instant::now();
+        stop(&mut child, Duration::from_millis(300));
+        let status = child.wait().await.unwrap();
+
+        assert_eq!(status.code(), None, "SIGKILL ended it: {status}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]
