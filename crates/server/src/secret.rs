@@ -19,6 +19,7 @@ pub(crate) const PATHS: &[&[&str]] = &[
     &["etcd", "token"],
     &["nomad", "token"],
     &["kubernetes", "token"],
+    &["cluster", "secret"],
     &["acme", "dns", "api_token"],
     &["acme", "dns", "secret_access_key"],
     &["acme", "dns", "tsig_secret"],
@@ -276,12 +277,14 @@ secret_access_key = "aws-secret"
             r#"
 admin = { token = "inline-secret" }
 consul.token = "dotted-secret"
+cluster = { peers = ["tasks.rxh:7946"], secret = "cluster-secret-key" }
 upstream.api = { backends = ["127.0.0.1:8080"], policy = "cookie", secret = "pool" }
 "#,
         );
         let text: String = document.to_string();
         assert!(!text.contains("inline-secret"), "{text}");
         assert!(!text.contains("dotted-secret"), "{text}");
+        assert!(!text.contains("cluster-secret-key"), "{text}");
         assert!(!text.contains("\"pool\""), "{text}");
         assert!(
             text.contains(r#"admin = { token = "***" }"#),

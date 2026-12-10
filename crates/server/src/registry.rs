@@ -13,6 +13,7 @@ use rxh_core::pool::{self, Pool};
 use tokio::task::JoinSet;
 
 use crate::admin_guard::AdminGuard;
+use crate::cluster::Cluster;
 use crate::dynamic;
 use crate::error::Error;
 use crate::health;
@@ -70,6 +71,9 @@ impl Group {
 pub struct Registry {
     groups: BTreeMap<String, Arc<Group>>,
     guard: AdminGuard,
+    /// The `[cluster]` the rate limiters of the routes share their tokens
+    /// with.
+    cluster: Option<Arc<Cluster>>,
 }
 
 impl Registry {
@@ -127,7 +131,11 @@ impl Registry {
             }
         }
 
-        Ok(Self { groups, guard })
+        Ok(Self {
+            groups,
+            guard,
+            cluster: None,
+        })
     }
 
     /// Name given to the inline group of a pattern.
@@ -181,6 +189,18 @@ impl Registry {
     /// dialers outside the pools.
     pub(crate) fn guard(&self) -> &AdminGuard {
         &self.guard
+    }
+
+    /// Shares the rate limiters built with this registry with `cluster`.
+    #[must_use]
+    pub(crate) fn with_cluster(mut self, cluster: Option<Arc<Cluster>>) -> Self {
+        self.cluster = cluster;
+        self
+    }
+
+    /// The cluster this registry was built for, see [`Registry::with_cluster`].
+    pub(crate) fn cluster(&self) -> Option<&Cluster> {
+        self.cluster.as_deref()
     }
 
     /// Looks up a group by name.

@@ -378,6 +378,9 @@ pub struct Upstream {
     passive: Option<PassiveHealth>,
     fail_count: AtomicU32,
     failures: Mutex<VecDeque<Instant>>,
+    /// Passive failures seen by this process since start, without those of
+    /// cluster peers.
+    passive_total: AtomicU64,
     breaker: Option<Breaker>,
     ramp: Option<Ramp>,
     /// Requests in flight allowed at once, `0` for no limit.
@@ -417,6 +420,7 @@ impl Upstream {
             passive,
             fail_count: AtomicU32::new(0),
             failures: Mutex::new(VecDeque::new()),
+            passive_total: AtomicU64::new(0),
             breaker: breaker.map(Breaker::new),
             ramp: slow_start.map(Ramp::new),
             max_connections,
@@ -613,16 +617,44 @@ impl Upstream {
     }
 
     fn passive_failure(&self) {
+        if self.push_failures(1) {
+            self.passive_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Remembers `count` passive failures seen now. Returns false for a pool
+    /// without passive health checks.
+    fn push_failures(&self, count: u32) -> bool {
         let Some(passive) = &self.passive else {
-            return;
+            return false;
         };
         let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        failures.push_back(Instant::now());
+        let now = Instant::now();
+        // More than `max_fails` changes nothing but the size of the queue.
+        for _ in 0..count.min(passive.max_fails) {
+            failures.push_back(now);
+        }
         self.fail_count
             .store(failures.len() as u32, Ordering::Relaxed);
         drop(failures);
         // Keep the queue bounded and the counter fresh.
         self.prune_failures(passive);
+        true
+    }
+
+    /// Passive health failures this process recorded since start. Failures
+    /// added by [`Upstream::record_peer_failures`] are not counted, so a
+    /// cluster never sends them back.
+    #[must_use]
+    pub fn passive_failures(&self) -> u64 {
+        self.passive_total.load(Ordering::Relaxed)
+    }
+
+    /// Adds `count` passive health failures that a cluster peer saw, as if
+    /// they had just happened here. Nothing for a pool without passive
+    /// health checks.
+    pub fn record_peer_failures(&self, count: u32) {
+        self.push_failures(count);
     }
 
     /// Feeds a completed HTTP response to passive health checks and the
@@ -1779,6 +1811,46 @@ mod tests {
             (first.total_failures(), first.total_server_errors()),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn peer_failures_count_but_are_not_exported() {
+        let mut config = group(Policy::First, &[("a:1", 1), ("b:1", 1)]);
+        config.passive = Some(PassiveHealth {
+            fail_duration: Duration::from_secs(60),
+            max_fails: 3,
+            unhealthy_status: vec!["5xx".parse().unwrap()],
+            unhealthy_latency: None,
+            unhealthy_request_count: 0,
+        });
+        let pool = Pool::new("t", &config).unwrap();
+        let a = &pool.upstreams()[0];
+
+        a.record_response(503, Duration::ZERO);
+        a.record_failure();
+        assert_eq!(a.passive_failures(), 2);
+        assert_eq!(pick(&pool, &context()), "a:1", "2 failures are below 3");
+
+        a.record_peer_failures(1);
+        assert_eq!(
+            pick(&pool, &context()),
+            "b:1",
+            "a peer's failure is the third"
+        );
+        assert_eq!(a.passive_failures(), 2, "peer failures are never sent back");
+        assert_eq!(a.total_failures(), 1, "nor counted in the metrics");
+
+        // A huge count from a peer keeps the queue at max_fails.
+        let b = &pool.upstreams()[1];
+        b.record_peer_failures(u32::MAX);
+        assert_eq!(b.status().fails, 3);
+
+        // Without passive health checks there is nothing to count.
+        let plain = Pool::new("t", &group(Policy::First, &[("a:1", 1)])).unwrap();
+        let a = &plain.upstreams()[0];
+        a.record_failure();
+        a.record_peer_failures(5);
+        assert_eq!((a.passive_failures(), a.fails()), (0, 0));
     }
 
     #[test]

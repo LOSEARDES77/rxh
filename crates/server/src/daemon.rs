@@ -27,6 +27,7 @@ use crate::acme;
 use crate::admin::{self, AdminState, Control, Current};
 use crate::admin_guard::AdminGuard;
 use crate::catalog;
+use crate::cluster::{self, Cluster};
 use crate::docker::{self, Container, Provider, Route};
 use crate::error::Error;
 use crate::http3::{self, Endpoints};
@@ -143,12 +144,17 @@ struct Generation {
     /// The `[admin]` table the admin API started with, which the upstream
     /// connections are guarded against: a reload does not change it.
     admin: Admin,
+    /// The cluster started with the first configuration: a reload does not
+    /// change it either.
+    cluster: Option<Arc<Cluster>>,
 }
 
 impl Generation {
     /// Starts `config` with routes to the Docker `containers`, and hands the
     /// new HTTP/3 connections of `endpoints` to it. Relative `[acme]` paths
-    /// are joined to `base`. `admin` is the `[admin]` table in force.
+    /// are joined to `base`. `admin` is the `[admin]` table in force, and
+    /// `cluster` the cluster the state is shared with.
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         config: Config,
         previous: Option<&Registry>,
@@ -156,6 +162,7 @@ impl Generation {
         containers: Vec<Container>,
         endpoints: &Endpoints,
         admin: &Admin,
+        cluster: Option<&Arc<Cluster>>,
         previous_tcp: &[TcpListeners],
     ) -> Result<Self, Error> {
         // What runs has the implicit HTTP to HTTPS redirect servers and the
@@ -166,7 +173,10 @@ impl Generation {
         // whatever `[admin]` a reload brings: that is the one to keep the
         // upstream connections away from.
         effective.admin = admin.clone();
-        let registry = Arc::new(Registry::build(&effective)?);
+        let registry = Arc::new(Registry::build(&effective)?.with_cluster(cluster.cloned()));
+        if let Some(cluster) = cluster {
+            cluster.follow(&registry);
+        }
         // Docker members first, so they keep their drain state too.
         plan.sync(&registry);
         if let Some(previous) = previous {
@@ -230,6 +240,7 @@ impl Generation {
             routes: plan.routes,
             ignored: plan.ignored,
             admin: admin.clone(),
+            cluster: cluster.cloned(),
         })
     }
 
@@ -398,6 +409,20 @@ impl Daemon {
         };
         // QUIC sockets outlive generations, see `http3`.
         let endpoints = Endpoints::default();
+        // Read once, like `[admin]`. Before the listeners, so the first
+        // requests already count for the cluster.
+        let (cluster, _cluster_task) = match &config.cluster {
+            Some(settings) => {
+                let socket = cluster::bind(settings.listen).map_err(|err| {
+                    io::Error::new(err.kind(), format!("cluster on {}: {err}", settings.listen))
+                })?;
+                println!("Cluster => Listening on udp://{}", settings.listen);
+                let cluster = Arc::new(Cluster::new(settings));
+                let task = tokio::task::spawn(Arc::clone(&cluster).run(socket));
+                (Some(cluster), Some(AbortOnDrop(task)))
+            }
+            None => (None, None),
+        };
         let mut generation = Generation::start(
             config,
             None,
@@ -405,6 +430,7 @@ impl Daemon {
             Vec::new(),
             &endpoints,
             &admin_settings,
+            cluster.as_ref(),
             &[],
         )
         .await?;
@@ -791,6 +817,10 @@ impl Daemon {
         if admin_differs(&config.admin, &in_force) {
             eprintln!("Main => [admin] changes take effect after a restart");
         }
+        let cluster = generation.cluster.clone();
+        if config.cluster.as_ref() != cluster.as_deref().map(Cluster::settings) {
+            eprintln!("Main => [cluster] changes take effect after a restart");
+        }
 
         let previous_registry = Arc::clone(&generation.registry);
         let started = Generation::start(
@@ -800,6 +830,7 @@ impl Daemon {
             containers.clone(),
             endpoints,
             &in_force,
+            cluster.as_ref(),
             &generation.tcp_listeners,
         )
         .await;
@@ -838,6 +869,7 @@ impl Daemon {
                     containers,
                     endpoints,
                     &in_force,
+                    cluster.as_ref(),
                     &tcp_listeners,
                 )
                 .await;
@@ -851,6 +883,7 @@ impl Daemon {
                             previous_containers,
                             endpoints,
                             &in_force,
+                            cluster.as_ref(),
                             &tcp_listeners,
                         )
                         .await
@@ -906,6 +939,7 @@ async fn placeholder(endpoints: &Endpoints, admin: &Admin) -> Result<Generation,
         Vec::new(),
         endpoints,
         admin,
+        None,
         &[],
     )
     .await

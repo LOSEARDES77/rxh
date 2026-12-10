@@ -4,6 +4,15 @@
 
 ### Added
 
+- `[cluster]`: several instances share their rate limit tokens and passive
+  health failures. Every `interval` (1s) each instance sends its `peers`, over
+  UDP on `listen` (`0.0.0.0:7946`), what it took and saw since the last send,
+  signed with `secret`. Peers are resolved by DNS every time, so Docker
+  Swarm `tasks.SERVICE` names and Kubernetes headless Services find every
+  replica; `docs/guides/cluster.md` has a stack file and Kubernetes
+  manifests. `[cluster]` appears in the dashboard settings and its secret is
+  masked as `***`.
+
 - `crates/server/build.rs` rebuilds the web UI (`bun run build` in
   `crates/server/ui`) when its sources change, so `cargo build` embeds the
   current dashboard. It runs `bun install --frozen-lockfile` first when

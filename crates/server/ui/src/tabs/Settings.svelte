@@ -15,6 +15,7 @@
     { key: "etcd", label: "etcd", table: "[etcd]" },
     { key: "nomad", label: "Nomad", table: "[nomad]" },
     { key: "kubernetes", label: "Kubernetes", table: "[kubernetes]" },
+    { key: "cluster", label: "Cluster", table: "[cluster]" },
   ];
 
   const ACTIONS = {

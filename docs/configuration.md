@@ -2609,6 +2609,73 @@ This is a first cut. What is missing:
   route, instead of answering `503`. `ExternalName` Services, annotations
   and the `rxh.policy` option are not supported.
 
+## `[cluster]`: state shared between instances
+
+Several RXH instances that run the same configuration behind one address
+(replicas of a Docker Swarm service, pods of a Kubernetes Deployment, VMs
+behind a cloud load balancer) can share their state, so a client cannot
+multiply its rate limit by the number of replicas, and a backend that fails
+on one instance is avoided by all of them.
+
+```toml
+[cluster]
+listen = "0.0.0.0:7946"
+peers = ["tasks.rxh_proxy:7946"]
+secret = "{env.RXH_CLUSTER_SECRET}"
+interval = "1s"
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `"0.0.0.0:7946"` | UDP address the messages of the peers arrive at. |
+| `peers` | required | Other instances, as `host:port`. A host name is resolved every `interval` and every address it has is a peer, so one name finds every replica; the instance's own address may be among them. |
+| `secret` | required | Key that signs the messages, at least 16 characters, the same on every instance. Use a placeholder (`{env.NAME}`, `{file.PATH}`) to keep it out of the file; it shows as `***` in the admin API. |
+| `interval` | `"1s"` | How often the state is sent and the peer names are resolved. |
+
+Every `interval` each instance sends its peers what happened on it since
+the previous send:
+
+- The tokens its [rate limits](#rate-limits) took, per client. A peer takes
+  them from its own bucket of that client, so the `rate` and `burst` of a
+  limit are for the whole cluster, give or take one `interval` of requests.
+  A limit is the same on every instance when it belongs to the server of the
+  same `name` (or the same position, `server[N]`, without one) and to the
+  same `match` entry.
+- The passive health failures of its backends (see
+  [`[upstream.NAME.passive]`](#upstreamnamepassive-passive-health-checks)).
+  A peer counts them as its own, for the pool of the same name and the
+  backend of the same address, so `max_fails` is for the whole cluster too.
+
+What a peer receives is applied, never sent on, so nothing echoes between
+instances. Instances that are not reachable just miss that state; there is
+no leader and nothing to elect.
+
+Not shared: active health checks (each instance checks for itself, which
+already gives the same answer), drain and maintenance states set with
+`rxh upstream` or the admin API (set them on each instance), circuit
+breakers, slow start, connection counts and the response cache. The
+`cookie` policy and the hashing policies need nothing shared: the cookie is
+an HMAC of the backend address with the pool `secret`, and the hashes depend
+only on the request, so every instance with the same configuration picks the
+same backend.
+
+Messages are UDP datagrams of at most 1200 bytes, signed with HMAC-SHA256 of
+`secret`; altered ones, replays and ones more than 30 seconds away from the
+receiver's clock are dropped, so the clocks must be roughly in sync (NTP). The
+content is not encrypted: it names pools, backend addresses and rate limits,
+but clients only appear as hashes keyed with `secret`, never as IP addresses
+or header values. Keep the port on a private network (in Swarm, an overlay
+network created with `--opt encrypted` also encrypts it).
+
+`[cluster]` is read when the daemon starts; a reload that changes it logs a
+warning and keeps the running one. The port is bound with `SO_REUSEPORT` on
+Unix, so [`rxh upgrade`](#upgrading-the-binary-without-downtime) can start
+the new process while the old one runs. A port already taken by another
+program stops the startup.
+
+[Clustering](guides/cluster.md) has complete Docker Swarm and Kubernetes
+deployments.
+
 ## `[upstream.NAME]`: load balancing pools
 
 A pool is a group of backends plus the rules to choose between them. Servers
@@ -3669,8 +3736,8 @@ match = [
 ```
 
 The buckets live in memory: they are shared by the runtimes of one process,
-start full again after a reload or restart, and are not shared between
-several rxh instances. An IPv6 client is one address, not its `/64`. With
+start full again after a reload or restart, and are shared with other
+rxh instances only through [`[cluster]`](#cluster-state-shared-between-instances). An IPv6 client is one address, not its `/64`. With
 `key = "header:..."` the header is whatever the client sends, so a client
 that changes it gets a new bucket: use it for values the backend checks
 (API keys), together with a server limit by client IP.

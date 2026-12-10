@@ -31,6 +31,17 @@
         "listen": "127.0.0.1:2019"
       }
     },
+    "cluster": {
+      "description": "Shares rate limit tokens and passive health failures with other RXH\ninstances. Off when absent.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Cluster"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "consul": {
       "description": "Routes to the healthy instances of the Consul catalog services tagged\n`rxh.enable=true`.",
       "anyOf": [
@@ -778,6 +789,42 @@
           "type": "string",
           "const": "require_and_verify"
         }
+      ]
+    },
+    "Cluster": {
+      "description": "`[cluster]`: state shared between RXH instances that run the same\nconfiguration. Each instance sends the rate limit tokens it took and the\npassive health failures it saw to its `peers` every `interval`, over UDP,\nsigned with `secret`.\n\n```toml\n[cluster]\nlisten = \"0.0.0.0:7946\"\npeers = [\"tasks.rxh:7946\"]\nsecret = \"{env.RXH_CLUSTER_SECRET}\"\n```",
+      "type": "object",
+      "properties": {
+        "interval": {
+          "description": "How often the state is sent and host names are resolved.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Duration"
+            }
+          ],
+          "default": "1s"
+        },
+        "listen": {
+          "description": "UDP address the messages of the peers arrive at.",
+          "type": "string",
+          "default": "0.0.0.0:7946"
+        },
+        "peers": {
+          "description": "Other instances, as `host:port`. A host name is resolved every\n`interval` and every address it has is a peer, so a Docker Swarm\n`tasks.SERVICE` name or a Kubernetes headless Service finds every\nreplica. The instance's own address may be listed.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "secret": {
+          "description": "Key that signs the messages; the same on every instance, at least 16\ncharacters.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "peers",
+        "secret"
       ]
     },
     "ContainerProvider": {

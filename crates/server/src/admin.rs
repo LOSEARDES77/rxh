@@ -1364,6 +1364,9 @@ fn live_config(state: &AdminState) -> Config {
         dns.redact();
     }
     config.admin.redact();
+    if let Some(cluster) = &mut config.cluster {
+        cluster.redact();
+    }
     config
 }
 

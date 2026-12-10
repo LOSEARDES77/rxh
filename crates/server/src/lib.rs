@@ -12,6 +12,7 @@ mod admin_guard;
 mod auth_api;
 mod catalog;
 mod change;
+mod cluster;
 mod config_api;
 mod daemon;
 mod dns01;

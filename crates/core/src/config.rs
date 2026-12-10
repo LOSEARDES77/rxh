@@ -107,6 +107,11 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<Catalog>,
 
+    /// Shares rate limit tokens and passive health failures with other RXH
+    /// instances. Off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<Cluster>,
+
     /// Maximum time to wait for open connections during shutdown or reload.
     /// `None` waits forever, like Caddy's default.
     #[serde(
@@ -238,6 +243,11 @@ impl Config {
             docker
                 .validate()
                 .map_err(|err| ConfigError::Invalid(format!("docker: {err}")))?;
+        }
+        if let Some(cluster) = &self.cluster {
+            cluster
+                .validate()
+                .map_err(|err| ConfigError::Invalid(format!("cluster: {err}")))?;
         }
         for kind in CatalogKind::ALL {
             if let Some(catalog) = self.catalog(kind) {
@@ -1565,6 +1575,74 @@ impl Catalog {
             (CatalogKind::Etcd, ..) | (_, _, None) => Ok(()),
             (_, _, Some(_)) => Err(String::from("prefix is only used by [etcd]")),
         }
+    }
+}
+
+/// Shortest accepted `[cluster] secret`.
+const MIN_CLUSTER_SECRET_LENGTH: usize = 16;
+
+/// `[cluster]`: state shared between RXH instances that run the same
+/// configuration. Each instance sends the rate limit tokens it took and the
+/// passive health failures it saw to its `peers` every `interval`, over UDP,
+/// signed with `secret`.
+///
+/// ```toml
+/// [cluster]
+/// listen = "0.0.0.0:7946"
+/// peers = ["tasks.rxh:7946"]
+/// secret = "{env.RXH_CLUSTER_SECRET}"
+/// ```
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cluster {
+    /// UDP address the messages of the peers arrive at.
+    #[serde(default = "default::cluster_listen")]
+    pub listen: SocketAddr,
+
+    /// Other instances, as `host:port`. A host name is resolved every
+    /// `interval` and every address it has is a peer, so a Docker Swarm
+    /// `tasks.SERVICE` name or a Kubernetes headless Service finds every
+    /// replica. The instance's own address may be listed.
+    pub peers: Vec<String>,
+
+    /// Key that signs the messages; the same on every instance, at least 16
+    /// characters.
+    pub secret: String,
+
+    /// How often the state is sent and host names are resolved.
+    #[serde(default = "default::cluster_interval", with = "duration")]
+    #[schemars(with = "DurationSchema")]
+    pub interval: Duration,
+}
+
+impl Cluster {
+    /// Replaces the secret with `***`, for output that leaves the process.
+    pub fn redact(&mut self) {
+        self.secret = String::from("***");
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.secret.len() < MIN_CLUSTER_SECRET_LENGTH {
+            return Err(format!(
+                "secret must have at least {MIN_CLUSTER_SECRET_LENGTH} characters"
+            ));
+        }
+        if self.interval.is_zero() {
+            return Err(String::from("interval must be longer than 0s"));
+        }
+        if self.peers.is_empty() {
+            return Err(String::from("peers cannot be empty"));
+        }
+        for peer in &self.peers {
+            let port = peer.rsplit_once(':').and_then(|(host, port)| {
+                let port: u16 = port.parse().ok()?;
+                (!host.is_empty() && port != 0).then_some(port)
+            });
+            if port.is_none() {
+                return Err(format!("peer must be host:port, got {peer:?}"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -5386,6 +5464,14 @@ mod default {
         SocketAddr::from(([0, 0, 0, 0], 80))
     }
 
+    pub fn cluster_listen() -> SocketAddr {
+        SocketAddr::from(([0, 0, 0, 0], 7946))
+    }
+
+    pub fn cluster_interval() -> Duration {
+        Duration::from_secs(1)
+    }
+
     pub fn acme_ca() -> String {
         String::from("https://acme-v02.api.letsencrypt.org/directory")
     }
@@ -7877,6 +7963,81 @@ endpoint = \"http://consul.service:8500\"\ntoken = \"secret\"\n\
         for section in ["[consul]\n", "[etcd]\n", "[nomad]\n", "[kubernetes]\n"] {
             assert!(IncludedConfig::from_toml(section).is_err(), "{section}");
         }
+    }
+
+    #[test]
+    fn cluster_section_has_defaults_and_validates() {
+        assert_eq!(Config::from_toml("").expect("valid").cluster, None);
+        let secret = "0123456789abcdef";
+        let text = format!("[cluster]\npeers = [\"tasks.rxh:7946\"]\nsecret = \"{secret}\"\n");
+        let config = Config::from_toml(&text).expect("valid");
+        let cluster = config.cluster.as_ref().expect("set");
+        assert_eq!(cluster.listen, "0.0.0.0:7946".parse().expect("address"));
+        assert_eq!(cluster.interval, Duration::from_secs(1));
+        assert_eq!(cluster.peers, ["tasks.rxh:7946"]);
+
+        let text = format!(
+            "[cluster]\nlisten = \"127.0.0.1:9000\"\n\
+             peers = [\"10.0.0.2:9000\", \"[::1]:9000\", \"rxh-peers.default.svc:9000\"]\n\
+             secret = \"{secret}\"\ninterval = \"250ms\"\n"
+        );
+        let config = Config::from_toml(&text).expect("valid");
+        let cluster = config.cluster.as_ref().expect("set");
+        assert_eq!(cluster.listen, "127.0.0.1:9000".parse().expect("address"));
+        assert_eq!(cluster.interval, Duration::from_millis(250));
+        assert_eq!(cluster.peers.len(), 3);
+        let round_trip =
+            Config::from_toml(&toml::to_string(&config).expect("serializes")).expect("round trip");
+        assert_eq!(round_trip.cluster, config.cluster);
+
+        let mut redacted = cluster.clone();
+        redacted.redact();
+        assert_eq!(redacted.secret, "***");
+
+        let peers = "peers = [\"a:1\"]\n";
+        for (text, reason) in [
+            (
+                format!("[cluster]\n{peers}secret = \"short\"\n"),
+                "cluster: secret must have at least 16 characters",
+            ),
+            (format!("[cluster]\n{peers}"), "missing field `secret`"),
+            (
+                format!("[cluster]\nsecret = \"{secret}\"\n"),
+                "missing field `peers`",
+            ),
+            (
+                format!("[cluster]\npeers = []\nsecret = \"{secret}\"\n"),
+                "cluster: peers cannot be empty",
+            ),
+            (
+                format!("[cluster]\npeers = [\"rxh\"]\nsecret = \"{secret}\"\n"),
+                "cluster: peer must be host:port, got \"rxh\"",
+            ),
+            (
+                format!("[cluster]\npeers = [\"rxh:0\"]\nsecret = \"{secret}\"\n"),
+                "cluster: peer must be host:port",
+            ),
+            (
+                format!("[cluster]\npeers = [\":7946\"]\nsecret = \"{secret}\"\n"),
+                "cluster: peer must be host:port",
+            ),
+            (
+                format!("[cluster]\n{peers}secret = \"{secret}\"\ninterval = \"0s\"\n"),
+                "cluster: interval must be longer than 0s",
+            ),
+            (
+                format!("[cluster]\n{peers}secret = \"{secret}\"\nlisten = \"nope\"\n"),
+                "invalid",
+            ),
+            (
+                format!("[cluster]\n{peers}secret = \"{secret}\"\nredis = \"x\"\n"),
+                "unknown field",
+            ),
+        ] {
+            let err = Config::from_toml(&text).expect_err(&text).to_string();
+            assert!(err.contains(reason), "{text}: {err}");
+        }
+        assert!(IncludedConfig::from_toml(&format!("[cluster]\n{peers}")).is_err());
     }
 
     #[test]

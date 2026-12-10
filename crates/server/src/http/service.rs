@@ -66,7 +66,7 @@ pub(crate) struct Site {
     pub(crate) ip_deny: Vec<IpNet>,
 
     /// Server `rate_limit`, shared by the routes of the site.
-    pub(crate) rate_limit: Option<RateLimiter>,
+    pub(crate) rate_limit: Option<Arc<RateLimiter>>,
 
     /// Server `basic_auth` and `forward_auth`, for the routes without their
     /// own.
@@ -127,7 +127,7 @@ pub(crate) struct Route {
     pub(crate) ip_allow: Vec<IpNet>,
     pub(crate) ip_deny: Vec<IpNet>,
     /// Entry `rate_limit`, on top of the site's.
-    pub(crate) rate_limit: Option<RateLimiter>,
+    pub(crate) rate_limit: Option<Arc<RateLimiter>>,
     /// Entry `basic_auth` and `forward_auth`, each replacing the site's.
     pub(crate) basic_auth: Option<BasicAuth>,
     pub(crate) forward_auth: Option<ForwardAuth>,
@@ -220,6 +220,19 @@ impl Site {
         routes: &mut Vec<Route>,
     ) -> Result<(), Error> {
         let by = server.name.clone().unwrap_or_else(|| local.to_string());
+        // Named the same on every instance of a cluster that runs this
+        // configuration.
+        let site_id = server
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("server[{server_index}]"));
+        let rate_limiter = |limit: &Option<config::RateLimit>, id: String| {
+            let limiter = Arc::new(RateLimiter::new(limit.as_ref()?, registry.cluster()));
+            if let Some(cluster) = registry.cluster() {
+                cluster.register(id, &limiter);
+            }
+            Some(limiter)
+        };
         let forward_auth = |settings: &Option<config::ForwardAuth>, label: &str| {
             let built = settings
                 .as_ref()
@@ -236,7 +249,7 @@ impl Site {
             trusted_proxies: server.trusted_proxies.clone(),
             ip_allow: server.ip_allow.clone(),
             ip_deny: server.ip_deny.clone(),
-            rate_limit: server.rate_limit.as_ref().map(RateLimiter::new),
+            rate_limit: rate_limiter(&server.rate_limit, site_id.clone()),
             basic_auth: server.basic_auth.as_ref().map(BasicAuth::new),
             forward_auth: forward_auth(&server.forward_auth, "")?,
             security_headers: server.security_headers,
@@ -340,7 +353,10 @@ impl Site {
                 encode: pattern.encode.clone(),
                 ip_allow: pattern.ip_allow.clone(),
                 ip_deny: pattern.ip_deny.clone(),
-                rate_limit: pattern.rate_limit.as_ref().map(RateLimiter::new),
+                rate_limit: rate_limiter(
+                    &pattern.rate_limit,
+                    format!("{site_id}/match[{pattern_index}]"),
+                ),
                 basic_auth: pattern.basic_auth.as_ref().map(BasicAuth::new),
                 forward_auth: forward_auth(
                     &pattern.forward_auth,

@@ -53,7 +53,7 @@ pub(crate) enum Body<'a> {
 }
 
 /// Sections that are tables, in display order; "top" is the bare keys of the root.
-pub(crate) const SECTIONS: [&str; 10] = [
+pub(crate) const SECTIONS: [&str; 11] = [
     "top",
     "admin",
     "log",
@@ -64,6 +64,7 @@ pub(crate) const SECTIONS: [&str; 10] = [
     "etcd",
     "nomad",
     "kubernetes",
+    "cluster",
 ];
 
 const TOP: &str = SECTIONS[0];
@@ -759,6 +760,19 @@ forward = "@api"
             serde_json::to_value(&included[1]).unwrap()["kind"],
             json!("server")
         );
+    }
+
+    #[test]
+    fn cluster_is_a_section() {
+        let document = parse(&format!(
+            "{BASE}\n[cluster]\npeers = [\"tasks.rxh:7946\"]\nsecret = \"{{env.S}}\"\n"
+        ));
+        let cluster = entity(&document, Kind::Section, "cluster");
+        assert_eq!(
+            cluster.value,
+            json!({"peers": ["tasks.rxh:7946"], "secret": "{env.S}"})
+        );
+        assert!(check_section("cluster").is_ok());
     }
 
     #[test]
