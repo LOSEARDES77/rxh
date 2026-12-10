@@ -227,14 +227,14 @@ A release people can run without reading the source.
 ## Near future plans
 
 - [] GeoIP rules.
+- [] Docker integration
 - [] State shared between several RXH instances (rate limits, sticky tables,
   health), through gossip or Redis. For clustering
 - [] Profile Guided optimizations (PGO)
 - [] FastCGI transport.
 - [] Scripting to transform requests
   - Maybe use Plugins or WASM middleware.
-- [] Beat Nginx
-- [] Docker integration
+- [] Beat Nginx in performance
 
 ## Far future
 
