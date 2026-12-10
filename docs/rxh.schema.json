@@ -647,6 +647,11 @@
           ],
           "default": "15s"
         },
+        "tls_listen": {
+          "description": "Address of the HTTPS servers made from `rxh.http.host` options with\n`rxh.http.tls=auto`.",
+          "type": "string",
+          "default": "0.0.0.0:443"
+        },
         "token": {
           "description": "ACL token sent to Consul (`X-Consul-Token`) or Nomad\n(`X-Nomad-Token`), or bearer token sent to the Kubernetes API. Not\naccepted by `[etcd]`.",
           "type": [
@@ -935,6 +940,11 @@
             }
           ],
           "default": "15s"
+        },
+        "tls_listen": {
+          "description": "Address of the HTTPS servers made from `rxh.http.host` labels with\n`rxh.http.tls=auto`.",
+          "type": "string",
+          "default": "0.0.0.0:443"
         }
       },
       "additionalProperties": false

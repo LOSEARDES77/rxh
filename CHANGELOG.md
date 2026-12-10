@@ -4,6 +4,15 @@
 
 ### Added
 
+- Docker labels for what used to need a server of the file in front:
+  `rxh.http.tls=auto` serves the hosts of a container over HTTPS on the new
+  `[docker] tls_listen` (default `0.0.0.0:443`) with ACME certificates, and
+  redirects plain HTTP to it; `rxh.health.uri` and `rxh.health.interval`
+  set the active health check of the pool; `rxh.weight` the weight of a
+  container; `rxh.network` the network it is reached on when it is on
+  several. The same options work from Consul, etcd and Nomad (with
+  `tls_listen` in their sections), `rxh.network` excepted.
+
 - `crates/server/build.rs` rebuilds the web UI (`bun run build` in
   `crates/server/ui`) when its sources change, so `cargo build` embeds the
   current dashboard. It runs `bun install --frozen-lockfile` first when

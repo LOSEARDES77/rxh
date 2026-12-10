@@ -2311,6 +2311,7 @@ therefore obtains new certificates instead of serving the old CA's.
 provider = "docker"      # or "podman", "swarm"
 endpoint = "unix:///var/run/docker.sock"
 listen = "0.0.0.0:80"
+tls_listen = "0.0.0.0:443"
 ```
 
 With a `[docker]` table the daemon asks Docker for the running containers
@@ -2325,6 +2326,7 @@ configuration file.
 | `endpoint` | `"unix:///var/run/docker.sock"`, `"unix:///run/podman/podman.sock"` with Podman | Engine API: `unix:///path/to/docker.sock` or `tcp://host:port` (plain TCP, for a socket proxy; TLS is not supported). |
 | `refresh` | `"15s"` | How often the Swarm services and tasks are listed. Unused by Docker and Podman, whose events are followed. |
 | `listen` | `"0.0.0.0:80"` | Address of the HTTP servers made from `rxh.http.host` labels. Servers of the file can listen on the same address. |
+| `tls_listen` | `"0.0.0.0:443"` | Address of the HTTPS servers made from `rxh.http.host` labels with `rxh.http.tls=auto`. On the address of `listen`, such routes are ignored. |
 
 Labels of a container:
 
@@ -2333,10 +2335,15 @@ Labels of a container:
 | `rxh.enable` | `true` to route to the container. Containers without it are never looked at. |
 | `rxh.http.host` | Host names of an HTTP route on `[docker] listen`, comma separated, exact or `*.example.com`. |
 | `rxh.http.port` | Container port of the HTTP route. May be left out when the container exposes exactly one TCP port. |
+| `rxh.http.tls` | `auto`: the hosts are served over HTTPS on `[docker] tls_listen` with certificates from [`[acme]`](#acme-automatic-https), like `tls = "auto"`, and plain HTTP requests for them on `[acme] http_port` are redirected to HTTPS. HTTP routes only. |
 | `rxh.tcp.listen` | Address of a `tcp` server for the container: `:5432` (every address) or `127.0.0.1:5432`. |
 | `rxh.tcp.port` | Container port of the TCP route, with the same default as `rxh.http.port`. |
 | `rxh.pool` | Name of the pool. Containers with the same pool are load balanced. Defaults to `PROJECT-SERVICE` for Docker Compose containers, so the replicas of a service share a pool, else to the container name. Letters, digits, `-`, `_` and `.`. |
 | `rxh.policy` | Load balancing policy of the pool, see [Policies](#policies). Default `weighted_round_robin`. |
+| `rxh.health.uri` | Path of the [active health check](#upstreamnamehealth-active-health-checks) of the pool, an HTTP `GET` that must answer `2xx`. |
+| `rxh.health.interval` | Time between two health checks, `30s` by default. Set alone, the check is a TCP connect. |
+| `rxh.weight` | Weight of the container in its pool for `weighted_round_robin`, `1` by default; `0` takes no new requests. |
+| `rxh.network` | Network the container is reached on, by name, when it is on several (Docker and Swarm). Without it, the first network by name. |
 | `rxh.groups` | `groups` of the server, comma separated: the admin API users whose roles grant View on one of them see it in `rxh status` and the dashboard (see [Permissions](#permissions)). Each name matches `[a-z0-9][a-z0-9_-]*`, 64 bytes at most, a repeat counted once. The groups of a pool are those of all its replicas: any container that joins the pool adds its groups to the server. The server stays read only for them: it is not in a file. |
 
 ```yaml
@@ -2350,7 +2357,11 @@ services:
       rxh.enable: "true"
       rxh.http.host: app.example.com
       rxh.http.port: "8080"
+      rxh.http.tls: auto
       rxh.policy: least_conn
+      rxh.health.uri: /health
+      rxh.health.interval: 5s
+      rxh.network: shop_front
       rxh.groups: web, customers
   db:
     image: postgres:16
@@ -2362,18 +2373,20 @@ services:
 Every pool becomes a server named `docker-POOL` and a pool whose members are
 the containers, at their IP address on the Docker network and the container
 port (published ports are not needed). Both show in `rxh status` and in the
-metrics, not in `rxh config`. A replica that starts or stops only changes the
-members of its pool; when a pool appears, disappears or changes its hosts,
-groups, address or policy the listeners are swapped as a reload does, without
-dropping connections.
+metrics, not in `rxh config`. A replica that starts or stops, or changes its
+weight, only changes the members of its pool; when a pool appears,
+disappears or changes its hosts, groups, address, policy, TLS or health
+check the listeners are swapped as a reload does, without dropping
+connections.
 
 - rxh must reach the container addresses: run it on the Docker host or in a
   container on the same Docker network. A container on several networks is
-  reached at its address on the first one by name; one with
-  `network_mode: host` at `127.0.0.1`.
+  reached at its address on the one `rxh.network` names, else on the first
+  one by name; one with `network_mode: host` at `127.0.0.1`.
 - A container is HTTP or TCP: `rxh.http.host` and `rxh.tcp.listen` cannot be
-  combined. The containers of a pool must agree on `rxh.policy` and
-  `rxh.tcp.listen`; their hosts and groups are merged.
+  combined. The containers of a pool must agree on `rxh.policy`,
+  `rxh.tcp.listen`, `rxh.http.tls` and `rxh.health.*`; their hosts and
+  groups are merged.
 - A container whose labels are wrong (unknown `rxh.*` label, missing port,
   invalid host, policy or group name), whose pool has the name of an `[upstream.NAME]`
   of the file, or whose server would make the configuration invalid is
@@ -2382,9 +2395,10 @@ dropping connections.
 - While Docker cannot be reached the last known containers stay routed and
   the connection is retried every 2 seconds. The daemon starts without
   Docker.
-- The routes are plain HTTP and cannot be tuned beyond the labels (no TLS,
-  health checks or header rules); put a server of the file in front for
-  those.
+- Beyond the labels the routes cannot be tuned (no header rules, rate
+  limits or authentication, no path rules); put a server of the file in
+  front for those. HTTPS needs `[acme]` reachable for the hosts, as any
+  `tls = "auto"` server.
 - The Docker socket gives control of the host. Prefer a socket proxy that
   only allows `GET /containers/json` and `GET /events` (`GET /services` and
   `GET /tasks` for Swarm).
@@ -2481,6 +2495,7 @@ another provider is ignored and reported.
 | `prefix` | `"rxh/"` | `[etcd]` only: where the instances are written. |
 | `ingress_class` | unset | `[kubernetes]` only, see [below](#kubernetes-ingress-and-gateway-api). |
 | `listen` | `"0.0.0.0:80"` | Address of the HTTP servers made from `rxh.http.host` options. |
+| `tls_listen` | `"0.0.0.0:443"` | Address of the HTTPS servers made from `rxh.http.host` options with `rxh.http.tls=auto`. Unused by `[kubernetes]`. |
 | `refresh` | `"15s"` | How often the catalog is listed. |
 
 ### Consul

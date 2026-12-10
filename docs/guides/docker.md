@@ -141,10 +141,15 @@ server named `docker-POOL`.
 | `rxh.enable` | `true` to route to the container. |
 | `rxh.http.host` | Host names of an HTTP route, comma separated, exact or `*.example.com`. |
 | `rxh.http.port` | Container port of the HTTP route; optional when the container exposes one port. |
+| `rxh.http.tls` | `auto` to serve the hosts over HTTPS with ACME certificates, see below. |
 | `rxh.tcp.listen` | Address of a TCP route instead: `:5432` or `127.0.0.1:5432`. |
 | `rxh.tcp.port` | Container port of the TCP route. |
 | `rxh.pool` | Pool name; containers with the same pool are balanced together. |
 | `rxh.policy` | Load balancing policy of the pool. |
+| `rxh.health.uri` | Path of the HTTP health check of the pool. |
+| `rxh.health.interval` | Time between health checks (TCP checks when set without the URI). |
+| `rxh.weight` | Weight of the container in its pool. |
+| `rxh.network` | Network to reach the container on, when it is on several. |
 
 Containers are reached at their address on the Docker network, so their
 ports do not need to be published, but RXH must run on the Docker host or in
@@ -202,11 +207,48 @@ DOCKER_GID=$(stat -c %g /var/run/docker.sock) docker compose up -d
 docker compose up -d --scale app=5     # the new replicas join the pool
 ```
 
-## HTTPS and tuning in front of the label routes
+## HTTPS from the labels
 
-Label routes are plain HTTP with the defaults of their pool: no TLS, health
-checks or header rules. For those, keep the label routes on an internal
-address and put a server of the file in front of them:
+`rxh.http.tls=auto` serves the hosts of a container over HTTPS on
+`[docker] tls_listen`, with certificates from Let's Encrypt or the CA of
+`[acme]`, and redirects plain HTTP requests for those hosts to HTTPS:
+
+```toml
+[acme]
+email = "ops@example.com"
+
+[docker]
+listen = "0.0.0.0:80"
+tls_listen = "0.0.0.0:443"
+```
+
+```yaml
+services:
+  app:
+    image: my-app
+    networks: [front, back]
+    labels:
+      rxh.enable: "true"
+      rxh.http.host: app.example.com
+      rxh.http.port: "8080"
+      rxh.http.tls: auto
+      rxh.health.uri: /health
+      rxh.health.interval: 5s
+      rxh.network: front
+```
+
+The HTTP-01 challenge needs port 80 reachable from the internet, as for
+any `tls = "auto"` server. `rxh.health.uri` removes a replica from the pool
+while its `/health` does not answer `2xx`, and `rxh.network` picks the
+network RXH shares with the container when it is on several. Compose
+prefixes network names with the project (`shop_front` for the `front`
+network of project `shop`): use the name `docker network ls` shows.
+
+## Tuning in front of the label routes
+
+Label routes cannot set header rules, rate limits, authentication or path
+rules. For those, keep the label routes on an internal address and put a
+server of the file in front of them:
 
 ```toml
 [acme]
