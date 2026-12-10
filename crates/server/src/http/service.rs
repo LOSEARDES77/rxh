@@ -28,6 +28,7 @@ use tokio::time::Instant;
 use crate::acme;
 use crate::error::Error;
 use crate::files::Files;
+use crate::geoip::CountryLists;
 use crate::http::auth::{BasicAuth, ForwardAuth};
 use crate::http::body::{self, Body, Guarded};
 use crate::http::cache::Cache;
@@ -64,6 +65,10 @@ pub(crate) struct Site {
     /// Server `ip_allow` and `ip_deny`, checked against the client IP.
     pub(crate) ip_allow: Vec<IpNet>,
     pub(crate) ip_deny: Vec<IpNet>,
+
+    /// Server `country_allow` and `country_deny`, checked against the
+    /// country of the client IP.
+    pub(crate) countries: CountryLists,
 
     /// Server `rate_limit`, shared by the routes of the site.
     pub(crate) rate_limit: Option<RateLimiter>,
@@ -126,6 +131,8 @@ pub(crate) struct Route {
     /// Entry `ip_allow` and `ip_deny`, on top of the site's.
     pub(crate) ip_allow: Vec<IpNet>,
     pub(crate) ip_deny: Vec<IpNet>,
+    /// Entry `country_allow` and `country_deny`, on top of the site's.
+    pub(crate) countries: CountryLists,
     /// Entry `rate_limit`, on top of the site's.
     pub(crate) rate_limit: Option<RateLimiter>,
     /// Entry `basic_auth` and `forward_auth`, each replacing the site's.
@@ -153,12 +160,15 @@ impl Route {
         }
     }
 
-    /// Returns true if the route or its site has an IP list or a rate limit.
+    /// Returns true if the route or its site has an IP or country list or a
+    /// rate limit.
     fn needs_client_ip(&self) -> bool {
         !(self.ip_allow.is_empty()
             && self.ip_deny.is_empty()
             && self.site.ip_allow.is_empty()
             && self.site.ip_deny.is_empty()
+            && self.countries.is_empty()
+            && self.site.countries.is_empty()
             && self.rate_limit.is_none()
             && self.site.rate_limit.is_none())
     }
@@ -173,10 +183,13 @@ impl Route {
             .find_map(|limiter| limiter.check(client, headers).err())
     }
 
-    /// Returns true if both the site and the route accept `client`.
+    /// Returns true if both the site and the route accept `client`, by its
+    /// address and by its country.
     fn permits(&self, client: IpAddr) -> bool {
         net::permitted(client, &self.site.ip_allow, &self.site.ip_deny)
             && net::permitted(client, &self.ip_allow, &self.ip_deny)
+            && self.site.countries.permits(client)
+            && self.countries.permits(client)
     }
 }
 
@@ -236,6 +249,11 @@ impl Site {
             trusted_proxies: server.trusted_proxies.clone(),
             ip_allow: server.ip_allow.clone(),
             ip_deny: server.ip_deny.clone(),
+            countries: CountryLists::new(
+                &server.country_allow,
+                &server.country_deny,
+                registry.geoip(),
+            ),
             rate_limit: server.rate_limit.as_ref().map(RateLimiter::new),
             basic_auth: server.basic_auth.as_ref().map(BasicAuth::new),
             forward_auth: forward_auth(&server.forward_auth, "")?,
@@ -340,6 +358,11 @@ impl Site {
                 encode: pattern.encode.clone(),
                 ip_allow: pattern.ip_allow.clone(),
                 ip_deny: pattern.ip_deny.clone(),
+                countries: CountryLists::new(
+                    &pattern.country_allow,
+                    &pattern.country_deny,
+                    registry.geoip(),
+                ),
                 rate_limit: pattern.rate_limit.as_ref().map(RateLimiter::new),
                 basic_auth: pattern.basic_auth.as_ref().map(BasicAuth::new),
                 forward_auth: forward_auth(

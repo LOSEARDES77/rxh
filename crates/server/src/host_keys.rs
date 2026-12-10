@@ -40,6 +40,8 @@ pub(crate) const ALLOWED: &[&str] = &[
     "alpn",
     "ip_allow",
     "ip_deny",
+    "country_allow",
+    "country_deny",
     "rate_limit.rate",
     "rate_limit.per",
     "rate_limit.burst",

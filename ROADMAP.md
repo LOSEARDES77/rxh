@@ -226,7 +226,7 @@ A release people can run without reading the source.
 
 ## Near future plans
 
-- [] GeoIP rules.
+- [x] GeoIP rules.
 - [] Docker integration
 - [] State shared between several RXH instances (rate limits, sticky tables,
   health), through gossip or Redis. For clustering

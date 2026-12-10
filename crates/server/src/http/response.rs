@@ -62,7 +62,8 @@ pub(crate) fn not_found() -> BoxResponse {
     plain(StatusCode::NOT_FOUND, "HTTP 404 NOT FOUND")
 }
 
-/// `403 Forbidden`: the client IP fails `ip_allow` or `ip_deny`.
+/// `403 Forbidden`: the client IP fails `ip_allow`, `ip_deny`,
+/// `country_allow` or `country_deny`.
 pub(crate) fn forbidden() -> BoxResponse {
     plain(StatusCode::FORBIDDEN, "HTTP 403 FORBIDDEN")
 }
