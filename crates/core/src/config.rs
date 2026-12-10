@@ -1392,6 +1392,11 @@ pub struct Docker {
     #[serde(default = "default::docker_listen")]
     pub listen: SocketAddr,
 
+    /// Address of the HTTPS servers made from `rxh.http.host` labels with
+    /// `rxh.http.tls=auto`.
+    #[serde(default = "default::docker_tls_listen")]
+    pub tls_listen: SocketAddr,
+
     /// How often the Swarm services and tasks are listed. Docker and Podman
     /// containers are followed through events instead.
     #[serde(default = "default::docker_refresh", with = "duration")]
@@ -1421,6 +1426,7 @@ impl Default for Docker {
             provider: ContainerProvider::default(),
             endpoint: None,
             listen: default::docker_listen(),
+            tls_listen: default::docker_tls_listen(),
             refresh: default::docker_refresh(),
         }
     }
@@ -1500,6 +1506,11 @@ pub struct Catalog {
     #[serde(default = "default::docker_listen")]
     pub listen: SocketAddr,
 
+    /// Address of the HTTPS servers made from `rxh.http.host` options with
+    /// `rxh.http.tls=auto`.
+    #[serde(default = "default::docker_tls_listen")]
+    pub tls_listen: SocketAddr,
+
     /// How often the catalog is listed.
     #[serde(default = "default::docker_refresh", with = "duration")]
     #[schemars(with = "DurationSchema")]
@@ -1554,6 +1565,7 @@ impl Default for Catalog {
             prefix: None,
             ingress_class: None,
             listen: default::docker_listen(),
+            tls_listen: default::docker_tls_listen(),
             refresh: default::docker_refresh(),
         }
     }
@@ -5454,6 +5466,10 @@ mod default {
         SocketAddr::from(([0, 0, 0, 0], 80))
     }
 
+    pub fn docker_tls_listen() -> SocketAddr {
+        SocketAddr::from(([0, 0, 0, 0], 443))
+    }
+
     pub fn acme_ca() -> String {
         String::from("https://acme-v02.api.letsencrypt.org/directory")
     }
@@ -7820,6 +7836,7 @@ mod tests {
         assert_eq!(docker.provider, ContainerProvider::Docker);
         assert_eq!(docker.endpoint(), "unix:///var/run/docker.sock");
         assert_eq!(docker.listen, "0.0.0.0:80".parse().expect("address"));
+        assert_eq!(docker.tls_listen, "0.0.0.0:443".parse().expect("address"));
         assert_eq!(docker.refresh, Duration::from_secs(15));
         let text = toml::to_string(&config).expect("serializes");
         assert_eq!(
@@ -7857,6 +7874,18 @@ mod tests {
         }
         assert!(Config::from_toml("[docker]\nlisten = \"80\"\n").is_err());
         assert!(Config::from_toml("[docker]\nnetwork = \"web\"\n").is_err());
+
+        let text = "[docker]\nlisten = \"127.0.0.1:8080\"\ntls_listen = \"127.0.0.1:8443\"\n";
+        let docker = Config::from_toml(text).expect("valid").docker.expect("set");
+        assert_eq!(
+            docker.tls_listen,
+            "127.0.0.1:8443".parse().expect("address")
+        );
+        assert!(Config::from_toml("[docker]\ntls_listen = \"443\"\n").is_err());
+        // Accepted: only the routes with `rxh.http.tls` use `tls_listen`,
+        // and one on the address of `listen` is ignored when planned.
+        Config::from_toml("[docker]\nlisten = \"0.0.0.0:443\"\n").expect("valid");
+        Config::from_toml("[kubernetes]\nlisten = \"0.0.0.0:443\"\n").expect("valid");
         assert!(IncludedConfig::from_toml("[docker]\n").is_err());
     }
 
@@ -7883,6 +7912,7 @@ mod tests {
             let catalog = config.catalog(kind).expect("enabled by the table");
             assert_eq!(catalog.endpoint(kind), endpoint);
             assert_eq!(catalog.listen, "0.0.0.0:80".parse().expect("address"));
+            assert_eq!(catalog.tls_listen, "0.0.0.0:443".parse().expect("address"));
             assert_eq!(catalog.refresh, Duration::from_secs(15));
         }
         assert_eq!(config.etcd.as_ref().expect("set").prefix(), "rxh/");

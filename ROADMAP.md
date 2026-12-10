@@ -227,7 +227,9 @@ A release people can run without reading the source.
 ## Near future plans
 
 - [x] GeoIP rules.
-- [] Docker integration
+- [x] Docker integration: HTTPS, health checks, weights and the network
+      from container labels (`rxh.http.tls`, `rxh.health.*`, `rxh.weight`,
+      `rxh.network`, `[docker] tls_listen`).
 - [] State shared between several RXH instances (rate limits, sticky tables,
   health), through gossip or Redis. For clustering
 - [] Profile Guided optimizations (PGO)
