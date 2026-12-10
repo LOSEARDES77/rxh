@@ -16,21 +16,26 @@
 # ACME storage and users paths use /etc/rxh when relative: set `[acme] storage = "/var/lib/rxh/certificates"` and `[admin]
 # users = "/var/lib/rxh/users.toml"`, and mount a volume on /var/lib/rxh to
 # keep them. The arguments are an `rxh` command, `run` by default.
+#
+# The binary is built with profile-guided optimization (dist/pgo.sh): the
+# build runs rxh-bench --quick on loopback against an instrumented rxh first.
 
 FROM rust:1-slim-bookworm AS build-gnu
+RUN rustup component add llvm-tools
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p rxh-cli \
+RUN bin=$(dist/pgo.sh) \
     && mkdir -p /out/data \
-    && cp target/release/rxh /out/rxh
+    && cp "$bin" /out/rxh
 
 FROM rust:1-alpine AS build-musl
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev bash \
+    && rustup component add llvm-tools
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p rxh-cli \
+RUN bin=$(dist/pgo.sh) \
     && mkdir -p /out/data \
-    && cp target/release/rxh /out/rxh
+    && cp "$bin" /out/rxh
 
 FROM scratch AS musl-binary
 COPY --from=build-musl /out/rxh /rxh

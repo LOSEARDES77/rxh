@@ -432,6 +432,47 @@ Why it is not the default:
 `crates/cli/tests/daemon.rs` checks that the daemon runs one runtime per CPU
 and that each keeps its own upstream connections.
 
+## Profile-guided optimization
+
+The release binaries and the Docker images are built with
+[`dist/pgo.sh`](../dist/pgo.sh): it builds RXH with `-Cprofile-generate`,
+runs `rxh-bench --quick` against it (every scenario, loopback only), merges
+the profiles with the `llvm-profdata` of the Rust toolchain and builds again
+with `-Cprofile-use`. `rxh-bench` stops RXH with `SIGTERM`, so every process
+exits through `main` and writes its profile.
+
+```bash
+rustup component add llvm-tools
+dist/pgo.sh                          # prints target/pgo/use/<host>/release/rxh
+dist/pgo.sh -s throughput -s tls -d 10   # train on other scenarios
+```
+
+Measured on 2026-12-10 (16 threads, x86_64 glibc, `rxh-bench -d 5`, 6
+scenarios, 3 alternating runs of each binary). Both binaries were built with
+the same `--target` and flags, one without the profile. The machine was busy
+with other builds (load average about 10), so requests per second are noisy;
+the CPU time RXH spends per request, read from `/proc/<pid>/stat` when the
+load stops, is not:
+
+| Scenario | CPU per request, without PGO | With PGO | Change | Req/s, without / with |
+|---|---:|---:|---:|---:|
+| `throughput` | 25.6 µs | 22.0 µs | -13.8% | 138 325 / 144 765 |
+| `tls` | 28.3 µs | 24.2 µs | -14.4% | 130 655 / 137 099 |
+| `http2` | 34.0 µs | 28.1 µs | -17.4% | 126 485 / 138 925 |
+| `tcp` | 10.7 µs | 10.2 µs | -4.5% | 276 218 / 278 972 |
+| `websocket` | 10.5 µs | 9.9 µs | -6.1% | 247 663 / 253 665 |
+| `large-body` | 1358 µs | 1349 µs | -0.7% | 4 411 / 4 449 |
+
+Every run of each binary stayed within 2% of its median. The HTTP path
+gains the most; layer 4 proxying and large bodies are bound by system calls
+and copies, which PGO does not change. The binary is 8% smaller (27.0 MiB
+against 29.3 MiB).
+
+The profile comes from the same benchmark that measures it, so these numbers
+favour PGO somewhat: a workload far from `rxh-bench` (many virtual hosts,
+compression, the admin API) gains less. Only x86_64 Linux with glibc was
+measured; the musl, aarch64 and macOS builds were not.
+
 ## Limits
 
 - One scenario: small `GET` requests, cleartext HTTP/1.1, keep-alive on both

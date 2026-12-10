@@ -44,6 +44,15 @@
 
 ### Changed
 
+- The release binaries and the Docker images are built with profile-guided
+  optimization (`dist/pgo.sh`, trained with `rxh-bench --quick`). RXH spends
+  14 to 17% less CPU per HTTP request (cleartext, TLS, HTTP/2) and 5% less
+  per TCP or WebSocket round trip; see
+  [profiling](docs/profiling.md#profile-guided-optimization). The Docker
+  build takes about twice as long.
+- `rxh-bench` stops a native proxy with `SIGTERM` and kills it only if it
+  still runs 5 seconds later, so an instrumented RXH writes its profile.
+
 - `dist/rxh.service` runs the daemon as root instead of `DynamicUser=yes`,
   with `Group=rxh`, `RuntimeDirectory=rxh`, `ReadWritePaths=/etc/rxh` and
   `InaccessiblePaths=` for `/etc/shadow`, `/etc/ssh`, `/root` and the like;

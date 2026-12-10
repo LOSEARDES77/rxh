@@ -232,7 +232,7 @@ A release people can run without reading the source.
       `rxh.network`, `[docker] tls_listen`).
 - [] State shared between several RXH instances (rate limits, sticky tables,
   health), through gossip or Redis. For clustering
-- [] Profile Guided optimizations (PGO)
+- [x] Profile Guided optimizations (PGO)
 - [] FastCGI transport.
 - [] Scripting to transform requests
   - Maybe use Plugins or WASM middleware.
