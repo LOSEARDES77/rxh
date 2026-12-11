@@ -14,6 +14,8 @@ export const layout: Record<
           "groups",
           "ip_allow",
           "ip_deny",
+          "country_allow",
+          "country_deny",
           "basic_auth",
           "forward_auth",
           "client_auth",
