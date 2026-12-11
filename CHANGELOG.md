@@ -12,7 +12,20 @@
   replica; `docs/guides/cluster.md` has a stack file and Kubernetes
   manifests. `[cluster]` appears in the dashboard settings and its secret is
   masked as `***`.
-
+- GeoIP rules: `[geoip] database = "GeoLite2-Country.mmdb"` loads a MaxMind
+  DB file, and `country_allow` and `country_deny` (two letter ISO codes)
+  accept or reject clients by country on servers of every protocol and on
+  `match` entries of `http` servers, like `ip_allow` and `ip_deny`: `403`,
+  closed connection or dropped datagram. The file is read at start and on
+  reload; a missing or corrupt file is a configuration error.
+- Docker labels for what used to need a server of the file in front:
+  `rxh.http.tls=auto` serves the hosts of a container over HTTPS on the new
+  `[docker] tls_listen` (default `0.0.0.0:443`) with ACME certificates, and
+  redirects plain HTTP to it; `rxh.health.uri` and `rxh.health.interval`
+  set the active health check of the pool; `rxh.weight` the weight of a
+  container; `rxh.network` the network it is reached on when it is on
+  several. The same options work from Consul, etcd and Nomad (with
+  `tls_listen` in their sections), `rxh.network` excepted.
 - `crates/server/build.rs` rebuilds the web UI (`bun run build` in
   `crates/server/ui`) when its sources change, so `cargo build` embeds the
   current dashboard. It runs `bun install --frozen-lockfile` first when
@@ -38,6 +51,16 @@
   `/dashboard`.
 
 ### Changed
+
+- The Linux release binaries (musl tarballs, `.deb`, `.rpm`) and the Docker
+  images are built with profile-guided optimization (`dist/pgo.sh`, trained
+  with `rxh-bench --quick`); the macOS binaries are not. Measured on x86_64
+  glibc, RXH spends 14 to 17% less CPU per HTTP request (cleartext, TLS,
+  HTTP/2) and 5% less per TCP or WebSocket round trip; see
+  [profiling](docs/profiling.md#profile-guided-optimization). The Docker
+  build takes about twice as long.
+- `rxh-bench` stops a native proxy with `SIGTERM` and kills it only if it
+  still runs 5 seconds later, so an instrumented RXH writes its profile.
 
 - `dist/rxh.service` runs the daemon as root instead of `DynamicUser=yes`,
   with `Group=rxh`, `RuntimeDirectory=rxh`, `ReadWritePaths=/etc/rxh` and

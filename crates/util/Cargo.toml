@@ -19,5 +19,8 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 
+[dev-dependencies]
+maxminddb.workspace = true
+
 [lints]
 workspace = true

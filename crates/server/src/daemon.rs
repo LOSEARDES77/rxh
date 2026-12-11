@@ -151,9 +151,9 @@ struct Generation {
 
 impl Generation {
     /// Starts `config` with routes to the Docker `containers`, and hands the
-    /// new HTTP/3 connections of `endpoints` to it. Relative `[acme]` paths
-    /// are joined to `base`. `admin` is the `[admin]` table in force, and
-    /// `cluster` the cluster the state is shared with.
+    /// new HTTP/3 connections of `endpoints` to it. Relative `[acme]` and
+    /// `[geoip]` paths are joined to `base`. `admin` is the `[admin]` table in
+    /// force, and `cluster` the cluster the state is shared with.
     #[allow(clippy::too_many_arguments)]
     async fn start(
         config: Config,
@@ -168,11 +168,14 @@ impl Generation {
         // What runs has the implicit HTTP to HTTPS redirect servers and the
         // Docker routes; what the admin API shows and edits is the
         // configuration as written.
-        let (mut effective, plan) = docker::plan(&config.with_https_redirects(), &containers);
+        let (mut effective, plan) = docker::plan(&config, &containers);
         // The admin API that listens is the one of the first configuration,
         // whatever `[admin]` a reload brings: that is the one to keep the
         // upstream connections away from.
         effective.admin = admin.clone();
+        if let Some(geoip) = &mut effective.geoip {
+            geoip.database = base.join(&geoip.database);
+        }
         let registry = Arc::new(Registry::build(&effective)?.with_cluster(cluster.cloned()));
         if let Some(cluster) = cluster {
             cluster.follow(&registry);
@@ -709,7 +712,7 @@ impl Daemon {
         stopped
     }
 
-    /// Directory relative `[acme]` paths are resolved against: the one of
+    /// Directory relative `[acme]` and `[geoip]` paths are resolved against: the one of
     /// the configuration file, else the current directory.
     fn base_dir(&self) -> &Path {
         self.config_path()
@@ -776,7 +779,7 @@ impl Daemon {
         if containers == generation.containers {
             return;
         }
-        let (_, plan) = docker::plan(&generation.config.with_https_redirects(), &containers);
+        let (_, plan) = docker::plan(&generation.config, &containers);
         docker::log_ignored(&plan.ignored, &generation.ignored);
         generation.ignored.clone_from(&plan.ignored);
         if plan.routes == generation.routes {
@@ -811,7 +814,7 @@ impl Daemon {
     ) -> Result<(), String> {
         // A server taking over the port of the challenge-only listener must
         // be able to bind it.
-        acme::release_challenge_port(&config.with_https_redirects()).await;
+        acme::release_challenge_port(&docker::plan(&config, &containers).0).await;
 
         let in_force = generation.admin.clone();
         if admin_differs(&config.admin, &in_force) {
@@ -845,7 +848,7 @@ impl Daemon {
                 // A UDP bind can require the old generation to stop first.
                 // Keep the unchanged TCP sockets alive across that gap, but
                 // release removed addresses that might conflict with new binds.
-                let (effective, _) = docker::plan(&config.with_https_redirects(), &containers);
+                let (effective, _) = docker::plan(&config, &containers);
                 let tcp_addresses: BTreeSet<_> = effective
                     .servers
                     .iter()

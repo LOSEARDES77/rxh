@@ -16,6 +16,7 @@ use crate::admin_guard::AdminGuard;
 use crate::cluster::Cluster;
 use crate::dynamic;
 use crate::error::Error;
+use crate::geoip::GeoIp;
 use crate::health;
 use crate::http::transport::Transport;
 use crate::per_core;
@@ -74,6 +75,8 @@ pub struct Registry {
     /// The `[cluster]` the rate limiters of the routes share their tokens
     /// with.
     cluster: Option<Arc<Cluster>>,
+    /// The `[geoip]` database, read once for every listener.
+    geoip: Option<Arc<GeoIp>>,
 }
 
 impl Registry {
@@ -131,9 +134,17 @@ impl Registry {
             }
         }
 
+        let geoip = config
+            .geoip
+            .as_ref()
+            .map(|geoip| GeoIp::open(&geoip.database).map(Arc::new))
+            .transpose()
+            .map_err(|err| Error::Config(ConfigError::Invalid(err)))?;
+
         Ok(Self {
             groups,
             guard,
+            geoip,
             cluster: None,
         })
     }
@@ -201,6 +212,11 @@ impl Registry {
     /// The cluster this registry was built for, see [`Registry::with_cluster`].
     pub(crate) fn cluster(&self) -> Option<&Cluster> {
         self.cluster.as_deref()
+    }
+
+    /// The `[geoip]` database, if the configuration has one.
+    pub(crate) fn geoip(&self) -> Option<&Arc<GeoIp>> {
+        self.geoip.as_ref()
     }
 
     /// Looks up a group by name.

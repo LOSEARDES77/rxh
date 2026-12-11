@@ -27,6 +27,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::acme;
 use crate::error::Error;
+use crate::geoip::CountryLists;
 use crate::http::headers;
 use crate::http::service::{Activity, Route, Service, Site};
 use crate::http3;
@@ -120,6 +121,9 @@ pub(crate) struct ConnectionContext {
     /// servers check theirs per request, after `X-Forwarded-For`.
     ip_allow: Vec<IpNet>,
     ip_deny: Vec<IpNet>,
+    /// `country_allow` and `country_deny` of a `tcp` server, checked on
+    /// accept like the IP lists.
+    countries: CountryLists,
     /// `max_connections_per_ip` and the open connections of each client.
     pub(crate) per_ip: Option<(usize, Mutex<HashMap<IpAddr, usize>>)>,
     match_timeout: Duration,
@@ -335,6 +339,11 @@ impl Server {
                     max_sessions: server.max_connections,
                     ip_allow: server.ip_allow.clone(),
                     ip_deny: server.ip_deny.clone(),
+                    countries: CountryLists::new(
+                        &server.country_allow,
+                        &server.country_deny,
+                        registry.geoip(),
+                    ),
                     log_name: Arc::clone(&log_name),
                     server: Arc::clone(&label),
                     logger: Arc::clone(&logger),
@@ -415,9 +424,19 @@ impl Server {
                     cert_resolver = Some(resolver);
                     acceptor
                 });
-                let (ip_allow, ip_deny) = match server.protocol {
-                    Protocol::Tcp => (server.ip_allow.clone(), server.ip_deny.clone()),
-                    Protocol::Http | Protocol::Udp => (Vec::new(), Vec::new()),
+                let (ip_allow, ip_deny, countries) = match server.protocol {
+                    Protocol::Tcp => (
+                        server.ip_allow.clone(),
+                        server.ip_deny.clone(),
+                        CountryLists::new(
+                            &server.country_allow,
+                            &server.country_deny,
+                            registry.geoip(),
+                        ),
+                    ),
+                    Protocol::Http | Protocol::Udp => {
+                        (Vec::new(), Vec::new(), CountryLists::default())
+                    }
                 };
                 let context = ConnectionContext {
                     tls,
@@ -433,6 +452,7 @@ impl Server {
                     trusted_proxies: server.trusted_proxies.clone(),
                     ip_allow,
                     ip_deny,
+                    countries,
                     per_ip: server
                         .max_connections_per_ip
                         .map(|max| (max, Mutex::default())),
@@ -865,6 +885,10 @@ async fn handle_connection(
     }
     if !net::permitted(peer.ip(), &context.ip_allow, &context.ip_deny) {
         eprintln!("{log_name} => {peer}: rejected by ip_allow or ip_deny, closing");
+        return;
+    }
+    if !context.countries.permits(peer.ip()) {
+        eprintln!("{log_name} => {peer}: rejected by country_allow or country_deny, closing");
         return;
     }
     // Closed without a log line: a client over its limit could flood it.

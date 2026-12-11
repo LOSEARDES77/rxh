@@ -1114,7 +1114,7 @@ match[0].forward.health.hooks"}`, with the path of the key. The keys of a
 | `listen` | Only addresses a server of the running configuration listens on, port `0` excluded: no new socket. |
 | `host` | Yes. A new host must have one, and a host that has one keeps one; blank names do not count. |
 | `http_host`, `path`, `uri`, `method`, `query`, `header`, `regexp`, `regexp_count`, `remote_ip`, `sni`, `alpn` | Yes: which requests the host takes. |
-| `ip_allow`, `ip_deny`, `rate_limit` | Yes: who reaches the host. |
+| `ip_allow`, `ip_deny`, `country_allow`, `country_deny`, `rate_limit` | Yes: who reaches the host. |
 | `forward` (a pool name, addresses, weighted pools) | Yes, except a `unix//` socket. |
 | `redirect`, `rewrite`, `request`, `response`, `cors`, `encode`, `security_headers` | Yes, every key they have today. |
 | `cache`: `enabled`, `ttl_seconds` | Yes. `max_entries`, `max_body_bytes`: no, the memory of the daemon. |
@@ -2311,6 +2311,7 @@ therefore obtains new certificates instead of serving the old CA's.
 provider = "docker"      # or "podman", "swarm"
 endpoint = "unix:///var/run/docker.sock"
 listen = "0.0.0.0:80"
+tls_listen = "0.0.0.0:443"
 ```
 
 With a `[docker]` table the daemon asks Docker for the running containers
@@ -2325,6 +2326,7 @@ configuration file.
 | `endpoint` | `"unix:///var/run/docker.sock"`, `"unix:///run/podman/podman.sock"` with Podman | Engine API: `unix:///path/to/docker.sock` or `tcp://host:port` (plain TCP, for a socket proxy; TLS is not supported). |
 | `refresh` | `"15s"` | How often the Swarm services and tasks are listed. Unused by Docker and Podman, whose events are followed. |
 | `listen` | `"0.0.0.0:80"` | Address of the HTTP servers made from `rxh.http.host` labels. Servers of the file can listen on the same address. |
+| `tls_listen` | `"0.0.0.0:443"` | Address of the HTTPS servers made from `rxh.http.host` labels with `rxh.http.tls=auto`. On the address of `listen`, such routes are ignored. |
 
 Labels of a container:
 
@@ -2333,10 +2335,15 @@ Labels of a container:
 | `rxh.enable` | `true` to route to the container. Containers without it are never looked at. |
 | `rxh.http.host` | Host names of an HTTP route on `[docker] listen`, comma separated, exact or `*.example.com`. |
 | `rxh.http.port` | Container port of the HTTP route. May be left out when the container exposes exactly one TCP port. |
+| `rxh.http.tls` | `auto`: the hosts are served over HTTPS on `[docker] tls_listen` with certificates from [`[acme]`](#acme-automatic-https), like `tls = "auto"`, and plain HTTP requests for them on `[acme] http_port` are redirected to HTTPS. HTTP routes only. |
 | `rxh.tcp.listen` | Address of a `tcp` server for the container: `:5432` (every address) or `127.0.0.1:5432`. |
 | `rxh.tcp.port` | Container port of the TCP route, with the same default as `rxh.http.port`. |
 | `rxh.pool` | Name of the pool. Containers with the same pool are load balanced. Defaults to `PROJECT-SERVICE` for Docker Compose containers, so the replicas of a service share a pool, else to the container name. Letters, digits, `-`, `_` and `.`. |
 | `rxh.policy` | Load balancing policy of the pool, see [Policies](#policies). Default `weighted_round_robin`. |
+| `rxh.health.uri` | Path of the [active health check](#upstreamnamehealth-active-health-checks) of the pool, an HTTP `GET` that must answer `2xx`. |
+| `rxh.health.interval` | Time between two health checks, `30s` by default. Set alone, the check is a TCP connect. |
+| `rxh.weight` | Weight of the container in its pool for `weighted_round_robin`, `1` by default; `0` takes no new requests. |
+| `rxh.network` | Network the container is reached on, by name, when it is on several (Docker and Swarm). Without it, the first network by name. |
 | `rxh.groups` | `groups` of the server, comma separated: the admin API users whose roles grant View on one of them see it in `rxh status` and the dashboard (see [Permissions](#permissions)). Each name matches `[a-z0-9][a-z0-9_-]*`, 64 bytes at most, a repeat counted once. The groups of a pool are those of all its replicas: any container that joins the pool adds its groups to the server. The server stays read only for them: it is not in a file. |
 
 ```yaml
@@ -2350,7 +2357,11 @@ services:
       rxh.enable: "true"
       rxh.http.host: app.example.com
       rxh.http.port: "8080"
+      rxh.http.tls: auto
       rxh.policy: least_conn
+      rxh.health.uri: /health
+      rxh.health.interval: 5s
+      rxh.network: shop_front
       rxh.groups: web, customers
   db:
     image: postgres:16
@@ -2362,18 +2373,20 @@ services:
 Every pool becomes a server named `docker-POOL` and a pool whose members are
 the containers, at their IP address on the Docker network and the container
 port (published ports are not needed). Both show in `rxh status` and in the
-metrics, not in `rxh config`. A replica that starts or stops only changes the
-members of its pool; when a pool appears, disappears or changes its hosts,
-groups, address or policy the listeners are swapped as a reload does, without
-dropping connections.
+metrics, not in `rxh config`. A replica that starts or stops, or changes its
+weight, only changes the members of its pool; when a pool appears,
+disappears or changes its hosts, groups, address, policy, TLS or health
+check the listeners are swapped as a reload does, without dropping
+connections.
 
 - rxh must reach the container addresses: run it on the Docker host or in a
   container on the same Docker network. A container on several networks is
-  reached at its address on the first one by name; one with
-  `network_mode: host` at `127.0.0.1`.
+  reached at its address on the one `rxh.network` names, else on the first
+  one by name; one with `network_mode: host` at `127.0.0.1`.
 - A container is HTTP or TCP: `rxh.http.host` and `rxh.tcp.listen` cannot be
-  combined. The containers of a pool must agree on `rxh.policy` and
-  `rxh.tcp.listen`; their hosts and groups are merged.
+  combined. The containers of a pool must agree on `rxh.policy`,
+  `rxh.tcp.listen`, `rxh.http.tls` and `rxh.health.*`; their hosts and
+  groups are merged.
 - A container whose labels are wrong (unknown `rxh.*` label, missing port,
   invalid host, policy or group name), whose pool has the name of an `[upstream.NAME]`
   of the file, or whose server would make the configuration invalid is
@@ -2382,9 +2395,10 @@ dropping connections.
 - While Docker cannot be reached the last known containers stay routed and
   the connection is retried every 2 seconds. The daemon starts without
   Docker.
-- The routes are plain HTTP and cannot be tuned beyond the labels (no TLS,
-  health checks or header rules); put a server of the file in front for
-  those.
+- Beyond the labels the routes cannot be tuned (no header rules, rate
+  limits or authentication, no path rules); put a server of the file in
+  front for those. HTTPS needs `[acme]` reachable for the hosts, as any
+  `tls = "auto"` server.
 - The Docker socket gives control of the host. Prefer a socket proxy that
   only allows `GET /containers/json` and `GET /events` (`GET /services` and
   `GET /tasks` for Swarm).
@@ -2481,6 +2495,7 @@ another provider is ignored and reported.
 | `prefix` | `"rxh/"` | `[etcd]` only: where the instances are written. |
 | `ingress_class` | unset | `[kubernetes]` only, see [below](#kubernetes-ingress-and-gateway-api). |
 | `listen` | `"0.0.0.0:80"` | Address of the HTTP servers made from `rxh.http.host` options. |
+| `tls_listen` | `"0.0.0.0:443"` | Address of the HTTPS servers made from `rxh.http.host` options with `rxh.http.tls=auto`. Unused by `[kubernetes]`. |
 | `refresh` | `"15s"` | How often the catalog is listed. |
 
 ### Consul
@@ -3158,6 +3173,7 @@ socket, except that `http` servers listing the same address share one socket
 | `http3` | unset | Serve HTTP/3 on the UDP port of each `listen` address, see [HTTP/3](#http3). Unset means on for `http` servers with `tls`. `true` makes a UDP port that cannot be bound a start error. `false` turns HTTP/3 off. |
 | `trusted_proxies` | `[]` | CIDR ranges (or `"private_ranges"`) allowed to set `X-Forwarded-*` and the client IP. With `proxy_protocol_in`, also the only peers allowed to send a PROXY header (any peer when empty). |
 | `ip_allow`, `ip_deny` | `[]` | CIDR ranges or addresses of the clients this server accepts and rejects, on every protocol, see [IP allow and deny lists](#ip-allow-and-deny-lists). |
+| `country_allow`, `country_deny` | `[]` | Two letter codes of the countries this server accepts and rejects, on every protocol. Need `[geoip]`, see [Country allow and deny lists](#country-allow-and-deny-lists-geoip). |
 | `rate_limit` | | `{ rate, per, burst, key }`: requests each client may send, see [Rate limits](#rate-limits) (http only). |
 | `basic_auth` | | `{ users, realm }`: ask for a user name and password, see [Basic auth](#basic-auth) (http only). |
 | `forward_auth` | | `{ url, copy_headers, timeout }`: let an external service (Authelia, Authentik, oauth2-proxy) decide, see [Forward auth](#forward-auth) (http only). |
@@ -3616,6 +3632,7 @@ match = [
 | `query` | `{ key = "value" }`: same for query parameters (not percent decoded); `"*"` only requires the key. |
 | `remote_ip` | List of CIDR ranges the directly connected peer must belong to. |
 | `ip_allow`, `ip_deny` | Client IP lists of this route, on top of the server's; a request the route matches but its lists reject gets `403`, see [IP allow and deny lists](#ip-allow-and-deny-lists). |
+| `country_allow`, `country_deny` | Country lists of this route, on top of the server's, answering `403` the same way, see [Country allow and deny lists](#country-allow-and-deny-lists-geoip). |
 | `rate_limit` | Rate limit of this route, on top of the server's, see [Rate limits](#rate-limits). |
 | `basic_auth`, `forward_auth` | Authentication of this route, each replacing the server's, see [Authentication](#authentication). |
 | `forward` / `serve` / `redirect` | Action, exactly one. `serve` is a directory or a [file server table](#file-server), `redirect` a target or `{ to, status }`, see [Rewrites and redirects](#rewrites-and-redirects). |
@@ -3694,6 +3711,56 @@ listen = "0.0.0.0:5432"
 protocol = "tcp"
 ip_allow = ["10.0.0.0/8"]
 forward = "10.0.0.5:5432"
+```
+
+### Country allow and deny lists (GeoIP)
+
+`country_allow` and `country_deny` take two letter ISO 3166-1 country codes
+(`"ES"`, `"fr"`: any case, kept in uppercase). They work like the IP lists:
+same places (servers on every protocol, `match` entries of `http` servers),
+same client IP (see the table above, `X-Forwarded-For` from
+`trusted_proxies` included), same answer to a rejected client (`403`,
+closed connection, dropped datagram). A client is accepted when its country
+is in no `country_deny` entry and, if `country_allow` is not empty, in
+`country_allow`. A client must pass the IP lists and the country lists.
+
+The country comes from the `[geoip]` database, which these keys require:
+
+| Key | Default | Description |
+|---|---|---|
+| `database` | required | Path of a MaxMind DB file with `country.iso_code` records: GeoLite2 or GeoIP2 Country or City, or a DB-IP country or city file. Relative to the directory of the main configuration file. |
+
+- The file is read into memory at start and on every reload. A missing or
+  corrupt file stops the start, and a reload with one keeps the running
+  configuration. rxh does not download or update it: run `geoipupdate`
+  (or your own job) and then `rxh reload`.
+- Addresses without a country in the database fail `country_allow` and
+  pass `country_deny`. This covers private, loopback and link-local
+  clients: with `country_allow`, put such servers behind `trusted_proxies`
+  so the real client IP is looked up, or keep `country_allow` off them.
+- The country is the one of the address (`country`), not the one of the
+  network owner (`registered_country`).
+
+```toml
+[geoip]
+database = "/var/lib/GeoIP/GeoLite2-Country.mmdb"
+
+[[server]]
+listen = "0.0.0.0:443"
+tls = "auto"
+host = "shop.example.com"
+country_deny = ["KP"]
+match = [
+    # The admin panel from Spain and Portugal only.
+    { uri = "/admin", country_allow = ["ES", "PT"], forward = "@admin" },
+    { forward = "@web" },
+]
+
+[[server]]
+listen = "0.0.0.0:25565"
+protocol = "tcp"
+country_allow = ["ES", "FR", "DE"]
+forward = "10.0.0.7:25565"
 ```
 
 ### Rate limits
@@ -4081,8 +4148,8 @@ error_pages = { "404" = "/srv/errors/404.html", "503" = "/srv/errors/maintenance
 - An exact code wins over its class; a status with no page keeps the
   default plain text body.
 - The pages cover what rxh answers on its own: `404` when no route
-  matches, `403` from `ip_allow` and `ip_deny`, `429` from `rate_limit`,
-  `401` from `basic_auth`, `413` from `max_body_size`, `400` for invalid
+  matches, `403` from `ip_allow`, `ip_deny`, `country_allow` and
+  `country_deny`, `429` from `rate_limit`, `401` from `basic_auth`, `413` from `max_body_size`, `400` for invalid
   requests, `502`, `503` and `504` when no backend can be reached or
   answers in time, and the `404`, `405` and `400` of the file server.
 - Responses of a backend, of a `forward_auth` service and the `416` of

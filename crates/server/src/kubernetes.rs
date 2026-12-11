@@ -279,6 +279,7 @@ fn endpoint(
         name,
         labels,
         address: address.parse().ok(),
+        networks: BTreeMap::new(),
         ports,
         published: BTreeMap::new(),
         service: None,

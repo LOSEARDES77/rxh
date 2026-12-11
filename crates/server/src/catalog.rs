@@ -197,6 +197,7 @@ fn instance(
         name,
         labels,
         address: address.parse().ok(),
+        networks: BTreeMap::new(),
         ports: if port == 0 { Vec::new() } else { vec![port] },
         published: BTreeMap::new(),
         service: Some(service),
