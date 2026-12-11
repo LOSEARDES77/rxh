@@ -84,6 +84,14 @@
   `CAP_NET_BIND_SERVICE` for ports below 1024, instead of `IO error:
   Permission denied`.
 
+### Security
+
+- `serde_json` 1.0.157 fixes RUSTSEC-2026-0649 (a `RawValue` read from a map
+  skipped JSON validation), RUSTSEC-2026-0650 (deeply nested input could
+  overflow the stack) and RUSTSEC-2026-0659 (a `bool` map key could give a
+  non-UTF-8 error message). `serde` 1.0.230 and `pin-project-lite` 0.2.19
+  replace yanked releases. The fuzz lockfile gets the same versions.
+
 ## 0.3.0 (2026-11-23)
 
 Caddy parity for HTTP routing, upstream transports, timeouts, observability,
