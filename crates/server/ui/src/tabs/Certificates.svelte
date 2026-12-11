@@ -114,7 +114,7 @@
   </div>
 
   {#if sorted.length > 0}
-    <div class="scroll">
+    <div class="scroll table-card">
       <table class="list">
         <thead>
           <tr>
@@ -138,19 +138,19 @@
               <td class="number">
                 {certificate.days_left}
                 {#if certificate.days_left < 0}
-                  <strong class="bad">expired</strong>
+                  <strong class="pill bad">expired</strong>
                 {:else if certificate.days_left < 30}
-                  <strong class="bad">expires soon</strong>
+                  <strong class="pill warn">expires soon</strong>
                 {/if}
               </td>
-              <td>{certificate.ocsp_stapled ? "stapled" : "not stapled"}</td>
+              <td><span class={["pill", certificate.ocsp_stapled ? "ok" : ""]}>{certificate.ocsp_stapled ? "stapled" : "not stapled"}</span></td>
             </tr>
           {/each}
         </tbody>
       </table>
     </div>
   {:else if read}
-    <p class="muted">No TLS certificate is served.</p>
+    <p class="card muted empty">No TLS certificate is served.</p>
   {/if}
 
   <section class="card" aria-labelledby="acme-title">
@@ -180,16 +180,13 @@
 <style>
   .card {
     margin-top: 1.5rem;
-    padding: 0.75rem 1rem;
-    border: 1px solid var(--border);
-    border-radius: 6px;
   }
 
   header {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
-    gap: 0.25rem 1rem;
+    align-items: center;
+    gap: 0.4rem 0.75rem;
   }
 
   h2 {
@@ -203,5 +200,9 @@
 
   .card p {
     margin: 0.5rem 0 0;
+  }
+
+  .number .pill {
+    margin-left: 0.4rem;
   }
 </style>

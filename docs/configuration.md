@@ -1556,7 +1556,11 @@ prints it on its `dashboard` line.
 listen = "127.0.0.1:2019"   # then open http://127.0.0.1:2019/dashboard
 ```
 
-Six tabs (Users only for an administrator, see [Accounts](#accounts)):
+Six sections, listed in a column beside the page (a row above it on a
+narrow screen; the arrow keys move between them). Users is only for an
+administrator, see [Accounts](#accounts). The foot of the column shows the
+version, the uptime and the name of the configuration file (its path on
+hover):
 
 | Tab | Shows | Changes |
 |---|---|---|

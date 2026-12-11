@@ -222,7 +222,7 @@
   {/if}
 {/snippet}
 
-<section class="editor" aria-labelledby="{id}-title">
+<section class="editor card" aria-labelledby="{id}-title">
   <h2 id="{id}-title">{title}</h2>
 
   {#if failure}
@@ -233,7 +233,7 @@
       {/if}
       {#if failure.status === 409 && key !== undefined}
         <p>Reading again replaces what is typed here with what the file holds now.</p>
-        <button type="button" onclick={readAgain}>Read again</button>
+        <button type="button" class="button" onclick={readAgain}>Read again</button>
       {/if}
     </div>
   {/if}
@@ -295,28 +295,25 @@
 
   <div class="actions">
     {#if writable}
-      <button type="button" class="primary" disabled={busy} onclick={save}>Save and reload</button>
+      <button type="button" class="button primary" disabled={busy} onclick={save}>Save and reload</button>
     {/if}
-    <button type="button" disabled={busy} onclick={cancel}>{writable ? "Cancel" : "Close"}</button>
+    <button type="button" class="button" disabled={busy} onclick={cancel}>{writable ? "Cancel" : "Close"}</button>
     {#if removable && !(kind === "section" && key === "top")}
-      <button type="button" class="danger" disabled={busy} onclick={remove}>Delete</button>
+      <button type="button" class="button danger" disabled={busy} onclick={remove}>Delete</button>
     {/if}
   </div>
 </section>
 
 <style>
-  h2 {
-    margin: 0 0 0.5rem;
-    font-size: 1.1rem;
-    overflow-wrap: anywhere;
+  .editor {
+    max-width: 60rem;
+    padding: 1.25rem 1.5rem;
   }
 
-  .failure {
-    margin: 0.5rem 0;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--danger);
-    border-radius: 6px;
-    color: var(--danger);
+  h2 {
+    margin: 0 0 0.75rem;
+    font-size: 1.2rem;
+    overflow-wrap: anywhere;
   }
 
   .failure p {
@@ -326,45 +323,68 @@
     overflow-wrap: anywhere;
   }
 
+  /* "Form | TOML" reads as one switch; the radios stay for the keyboard and the tests. */
   .mode {
-    display: flex;
-    gap: 1rem;
-    margin: 0.5rem 0;
+    display: inline-flex;
+    margin: 0 0 0.75rem;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+  }
+
+  .mode label {
+    position: relative;
+    padding: 0.2rem 0.9rem;
+    border-radius: var(--radius-small);
+    color: var(--muted);
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .mode input {
+    position: absolute;
+    opacity: 0;
+  }
+
+  .mode label:has(input:checked) {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow);
+  }
+
+  .mode label:has(input:focus-visible) {
+    box-shadow: var(--ring);
   }
 
   .name,
   .toml {
     display: grid;
-    gap: 0.2rem;
-    margin: 0.5rem 0;
+    gap: 0.3rem;
+    margin: 0.5rem 0 0.75rem;
   }
 
-  input[type="text"],
-  textarea {
-    width: 100%;
-    padding: 0.3rem 0.45rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--background);
-    color: inherit;
-    font: inherit;
+  .name label,
+  .toml label {
+    font-weight: 500;
   }
 
   .name input {
     max-width: 28rem;
   }
 
-  textarea {
-    font-family: ui-monospace, monospace;
-  }
-
   fieldset,
   .group {
     min-width: 0;
     margin: 0.75rem 0;
-    padding: 0.25rem 0.75rem 0.5rem;
+    padding: 0.5rem 1rem 0.75rem;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius);
+  }
+
+  legend {
+    padding: 0 0.35rem;
+    font-weight: 600;
   }
 
   .all {
@@ -374,34 +394,24 @@
   }
 
   summary {
-    padding: 0.25rem 0;
+    padding: 0.35rem 0;
     font-weight: 600;
-    cursor: pointer;
   }
 
   .actions {
+    position: sticky;
+    bottom: 0;
     display: flex;
     flex-wrap: wrap;
     gap: 0.5rem;
-    margin-top: 1rem;
-  }
-
-  button {
-    padding: 0.35rem 0.8rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    margin: 1rem -1.5rem -1.25rem;
+    padding: 0.85rem 1.5rem;
+    border-top: 1px solid var(--border);
+    border-radius: 0 0 var(--radius) var(--radius);
     background: var(--surface);
-    cursor: pointer;
-  }
-
-  .primary {
-    border-color: var(--accent);
-    color: var(--accent);
   }
 
   .danger {
     margin-left: auto;
-    border-color: var(--danger);
-    color: var(--danger);
   }
 </style>

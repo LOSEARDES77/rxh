@@ -202,7 +202,7 @@
 {:else}
   {#if files?.editable && (admin || creatable.length > 0)}
     <div class="toolbar">
-      <button type="button" class="button" onclick={create}>New host</button>
+      <button type="button" class="button primary" onclick={create}>New host</button>
       {#if files.files.length > 1}
         <label for="host-file">in file</label>
         <select id="host-file" aria-label="File of a new host" bind:value={file}>
@@ -216,7 +216,7 @@
     <p class="notice">No configuration file: read only</p>
   {/if}
 
-  <div class="scroll">
+  <div class="scroll table-card">
     <table class="list">
       <thead>
         <tr>
@@ -246,12 +246,11 @@
             <td>{target(value)}</td>
             <td>{tls(value.tls)}</td>
             <td
-              class={["state", { bad: text !== "listening" }]}
               title={text === "unknown"
                 ? "The listen address of the file is a placeholder or port 0: its listener cannot be told apart"
                 : undefined}
             >
-              {text}
+              <span class={["pill", text === "listening" ? "ok" : "bad"]}>{text}</span>
             </td>
             {@render source(fileOf(entity.file)?.path ?? "")}
             <td class="actions">
@@ -285,7 +284,7 @@
             <td>{server.protocol}</td>
             <td>—</td>
             <td>—</td>
-            <td class={["state", { bad: server.state !== "listening" }]}>{server.state}</td>
+            <td><span class={["pill", server.state === "listening" ? "ok" : "bad"]}>{server.state}</span></td>
             <td>
               {#if unsure && server.name === null}
                 <span
@@ -304,7 +303,7 @@
           </tr>
         {/each}
         {#if files && hosts.length + others.length === 0}
-          <tr><td colspan="10" class="muted">No host.</td></tr>
+          <tr><td colspan="10" class="muted empty">No host.</td></tr>
         {/if}
       </tbody>
     </table>
@@ -312,8 +311,7 @@
 {/if}
 
 <style>
-  code,
-  .state {
+  code {
     white-space: nowrap;
   }
 

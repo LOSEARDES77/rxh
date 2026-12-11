@@ -62,6 +62,16 @@
 - `rxh-bench` stops a native proxy with `SIGTERM` and kills it only if it
   still runs 5 seconds later, so an instrumented RXH writes its profile.
 
+- The dashboard has a new look: the sections are a column of icons and
+  names beside the page (a row that scrolls on a narrow screen, where the
+  arrow keys follow the layout), the page names its section with a line on
+  what it is for, version, uptime and configuration file sit at the foot of
+  the column, and the figures of Overview are cards. States are coloured
+  pills that keep their word (`healthy`, `ready`, `drain`, `listening`),
+  each form has one filled primary button, the Ready / Drain / Maintenance
+  choice and the Overview range are joined switches, and the save bar of an
+  editor stays in view while scrolling. Light and dark themes were redone;
+  no font, icon or script is loaded from another site.
 - `dist/rxh.service` runs the daemon as root instead of `DynamicUser=yes`,
   with `Group=rxh`, `RuntimeDirectory=rxh`, `ReadWritePaths=/etc/rxh` and
   `InaccessiblePaths=` for `/etc/shadow`, `/etc/ssh`, `/root` and the like;

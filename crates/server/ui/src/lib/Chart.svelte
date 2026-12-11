@@ -91,7 +91,7 @@
   figure {
     margin: 0;
     /* Series differ by dash pattern as well as colour. */
-    --s0: #2557c7;
+    --s0: #3b5bdb;
     --s1: #1b8a5a;
     --s2: #8a5cc7;
     --s3: #c77a1b;
@@ -111,8 +111,7 @@
   .plot svg {
     display: block;
     width: 100%;
-    height: 10rem;
-    border-left: 1px solid var(--border);
+    height: 12rem;
   }
 
   .axis {
@@ -159,9 +158,11 @@
   .empty {
     display: grid;
     place-items: center;
-    height: 10rem;
+    height: 12rem;
     margin: 0;
-    border: 1px dashed var(--border);
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-small);
+    background: var(--surface-2);
     color: var(--muted);
   }
 

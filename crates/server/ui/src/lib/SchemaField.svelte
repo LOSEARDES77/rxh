@@ -470,28 +470,12 @@
     font-size: 0.8rem;
   }
 
-  input,
-  select,
-  textarea {
-    width: 100%;
-    padding: 0.3rem 0.45rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--background);
-    color: inherit;
-    font: inherit;
-  }
-
-  textarea {
-    font-family: ui-monospace, monospace;
-  }
-
   fieldset {
     min-width: 0;
     margin: 0.75rem 0;
-    padding: 0.25rem 0.75rem 0.5rem;
+    padding: 0.4rem 0.9rem 0.6rem;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius);
   }
 
   .row {
@@ -509,13 +493,21 @@
     margin-top: 0.5rem;
   }
 
+  /* The look of `.button` in app.css, for the buttons drawn by the schema. */
   button {
     justify-self: start;
-    padding: 0.3rem 0.7rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    min-height: 2rem;
+    padding: 0.25rem 0.75rem;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-small);
     background: var(--surface);
+    font-weight: 500;
     cursor: pointer;
+  }
+
+  button:hover {
+    border-color: var(--muted);
+    background: var(--hover);
   }
 
   .help {

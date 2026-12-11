@@ -183,7 +183,7 @@
       </button>
     {/if}
     {#if oncancel}
-      <button type="button" onclick={oncancel}>{form === "setup" ? "Not now" : "Cancel"}</button>
+      <button type="button" class="button" onclick={oncancel}>{form === "setup" ? "Not now" : "Cancel"}</button>
     {/if}
     {#if view !== "https"}
       <button type="submit" class="primary" disabled={busy}>
@@ -202,7 +202,11 @@
 
   h2 {
     margin: 0;
-    font-size: 1.1rem;
+    font-size: 1.25rem;
+  }
+
+  label {
+    font-weight: 500;
   }
 
   p {
@@ -214,13 +218,6 @@
     gap: 0.2rem;
   }
 
-  input {
-    width: 100%;
-    padding: 0.4rem 0.5rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--surface);
-  }
 
   .hint {
     color: var(--muted);
@@ -239,27 +236,6 @@
     gap: 0.5rem;
   }
 
-  button {
-    padding: 0.4rem 0.9rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--surface);
-    cursor: pointer;
-  }
-
-  .primary {
-    border-color: var(--accent);
-    background: var(--accent);
-    color: var(--background);
-  }
-
-  a.primary {
-    padding: 0.4rem 0.9rem;
-    border: 1px solid var(--accent);
-    border-radius: 4px;
-    text-align: center;
-    text-decoration: none;
-  }
 
   p a {
     overflow-wrap: anywhere;

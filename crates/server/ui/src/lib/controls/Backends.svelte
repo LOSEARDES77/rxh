@@ -128,10 +128,6 @@
     flex: 1 1 14rem;
     min-width: 0;
     max-width: 24rem;
-    padding: 0.3rem 0.45rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--background);
   }
 
   .weight {
