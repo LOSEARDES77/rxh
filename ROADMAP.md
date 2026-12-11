@@ -230,8 +230,11 @@ A release people can run without reading the source.
 - [x] Docker integration: HTTPS, health checks, weights and the network
       from container labels (`rxh.http.tls`, `rxh.health.*`, `rxh.weight`,
       `rxh.network`, `[docker] tls_listen`).
-- [] State shared between several RXH instances (rate limits, sticky tables,
-  health), through gossip or Redis. For clustering
+- [x] State shared between several RXH instances, for clustering:
+      `[cluster]` sends rate limit tokens and passive health failures to
+      the peers over signed UDP, found by DNS (Docker Swarm `tasks.*`,
+      Kubernetes headless Services; `docs/guides/cluster.md`). Sticky
+      tables are not needed: the `cookie` and hash policies already agree.
 - [x] Profile Guided optimizations (PGO)
 - [] FastCGI transport.
 - [] Scripting to transform requests
