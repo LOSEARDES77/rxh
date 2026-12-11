@@ -50,7 +50,7 @@ ulimit -Sn 8192 2>/dev/null || true
 LLVM_PROFILE_FILE="$dir/profiles/rxh-%p-%m.profraw" \
     ./target/release/rxh-bench --rxh "$dir/generate/$target/release/rxh" \
     --no-caddy "$@" >&2 || echo "rxh-bench exited with $?, keeping the profiles" >&2
-if ! find "$dir/profiles" -name '*.profraw' -size +0 | grep -q .; then
+if [[ -z $(find "$dir/profiles" -name '*.profraw' -size +0 -print -quit) ]]; then
     echo "the training wrote no profile" >&2
     exit 1
 fi

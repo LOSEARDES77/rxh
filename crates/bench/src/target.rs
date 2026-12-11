@@ -336,8 +336,9 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// `-Cprofile-generate` writes its PGO profile only then (`dist/pgo.sh`).
 fn stop(child: &mut Child, grace: Duration) {
     if let Some(pid) = child.id() {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+        // The shell builtin: images without procps have no kill binary.
+        let _ = std::process::Command::new("sh")
+            .args(["-c", "kill -TERM \"$1\"", "kill", &pid.to_string()])
             .stderr(Stdio::null())
             .status();
         let deadline = Instant::now() + grace;

@@ -434,8 +434,8 @@ and that each keeps its own upstream connections.
 
 ## Profile-guided optimization
 
-The release binaries and the Docker images are built with
-[`dist/pgo.sh`](../dist/pgo.sh): it builds RXH with `-Cprofile-generate`,
+The Linux release binaries and the Docker images are built with
+[`dist/pgo.sh`](../dist/pgo.sh) (the macOS binaries are not): it builds RXH with `-Cprofile-generate`,
 runs `rxh-bench --quick` against it (every scenario, loopback only), merges
 the profiles with the `llvm-profdata` of the Rust toolchain and builds again
 with `-Cprofile-use`. `rxh-bench` stops RXH with `SIGTERM`, so every process
