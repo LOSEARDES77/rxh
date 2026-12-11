@@ -191,7 +191,7 @@
   {/if}
 </dl>
 
-<div class="range" role="group" aria-label="Range">
+<div class="range segmented" role="group" aria-label="Range">
   {#each RANGES as choice (choice.seconds)}
     <button type="button" aria-pressed={range === choice.seconds} onclick={() => (range = choice.seconds)}
       >{choice.label}</button
@@ -200,18 +200,18 @@
 </div>
 
 <div class="charts">
-  <section>
+  <section class="card">
     <h2>Requests per second, by status class</h2>
     <Chart series={byClass} unit="req/s" />
   </section>
-  <section>
+  <section class="card">
     <h2>Latency p50, p95, p99</h2>
     <Chart series={latency} unit="ms" />
   </section>
 </div>
 
-<div class="scroll">
-<table>
+<div class="scroll table-card">
+<table class="list">
   <caption>
     {admin
       ? "Averages over the range; latency is the mean for pools and p95 for servers."
@@ -264,7 +264,7 @@
 </div>
 
 {#if expiring.length}
-  <section class="certificates">
+  <section class="certificates card">
     <h2>Certificates expiring within 30 days</h2>
     <ul>
       {#each expiring as certificate, index (index)}
@@ -278,95 +278,77 @@
 {/if}
 
 <style>
-  .failure {
-    color: var(--danger);
+  .totals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+    gap: 0.75rem;
+    margin: 0 0 1.25rem;
   }
 
-  .totals {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.75rem 2.5rem;
-    margin: 0 0 1rem;
+  .totals div {
+    padding: 0.9rem 1.1rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow);
   }
 
   .totals dt {
     color: var(--muted);
-    font-size: 0.85rem;
+    font-size: 0.8rem;
+    font-weight: 500;
   }
 
   .totals dd {
-    margin: 0;
-    font-size: 1.5rem;
+    margin: 0.2rem 0 0;
+    font-size: 1.75rem;
+    font-weight: 600;
+    line-height: 1.2;
     font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
   }
 
   .range {
-    display: flex;
-    gap: 0.25rem;
-    margin-bottom: 0.75rem;
-  }
-
-  .range button {
-    padding: 0.2rem 0.7rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--surface);
-    cursor: pointer;
-  }
-
-  .range button[aria-pressed="true"] {
-    border-color: var(--accent);
-    color: var(--accent);
-    font-weight: 600;
+    margin-bottom: 1rem;
   }
 
   .charts {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr));
-    gap: 1.5rem;
-    margin-bottom: 1.5rem;
+    gap: 1rem;
+    margin-bottom: 1rem;
+  }
+
+  .charts .card {
+    margin: 0;
   }
 
   h2 {
-    margin: 0 0 0.5rem;
-    font-size: 1rem;
-  }
-
-  table {
-    border-collapse: collapse;
-    width: 100%;
-    font-variant-numeric: tabular-nums;
+    margin: 0 0 0.75rem;
+    font-size: 0.95rem;
+    font-weight: 600;
   }
 
   caption {
     caption-side: bottom;
-    padding-top: 0.4rem;
+    padding: 0.6rem 1rem;
+    border-top: 1px solid var(--border);
     color: var(--muted);
-    font-size: 0.85rem;
+    font-size: 0.8rem;
     text-align: left;
   }
 
-  th,
-  td {
-    padding: 0.35rem 0.75rem 0.35rem 0;
-    border-bottom: 1px solid var(--border);
+  table.list th,
+  table.list td {
     text-align: right;
   }
 
-  th:first-child {
+  table.list th:first-child {
     text-align: left;
   }
 
-  thead th {
-    color: var(--muted);
-    font-weight: normal;
-  }
-
-  .scroll {
-    overflow-x: auto;
-  }
-
-  .certificates {
-    margin-top: 1.5rem;
+  .certificates ul {
+    margin: 0;
+    padding-left: 1.2rem;
   }
 </style>

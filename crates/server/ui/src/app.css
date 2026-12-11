@@ -1,26 +1,69 @@
+/*
+ * Design tokens and the shared look of the page. Components keep only their
+ * layout in scoped styles; inputs, buttons, tables, cards and pills are styled
+ * here once, so every tab looks and behaves the same.
+ */
 :root {
-  --background: #ffffff;
-  --surface: #f4f5f7;
-  --text: #1c1e21;
-  --muted: #5f6670;
-  --border: #d8dbe0;
-  --accent: #2557c7;
-  --danger: #b3261e;
+  --background: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f0f2f5;
+  --hover: #eceff3;
+  --text: #16191d;
+  --muted: #5d6570;
+  --border: #dde1e6;
+  --border-strong: #c5cbd3;
+  --accent: #3b5bdb;
+  --accent-hover: #2f4bc2;
+  --accent-soft: #e8edff;
+  --on-accent: #ffffff;
+  --ok: #1f8a4c;
+  --ok-soft: #e3f5ea;
+  --warn: #a35f00;
+  --warn-soft: #fdf0dc;
+  --danger: #c4302b;
+  --danger-soft: #fde8e7;
+  --radius: 8px;
+  --radius-small: 6px;
+  --shadow: 0 1px 2px rgb(16 24 40 / 6%), 0 1px 3px rgb(16 24 40 / 8%);
+  --shadow-raised: 0 12px 32px rgb(16 24 40 / 18%);
+  --ring: 0 0 0 3px rgb(59 91 219 / 28%);
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
   color-scheme: light dark;
-  font-family: system-ui, sans-serif;
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    "Helvetica Neue",
+    sans-serif;
   font-size: 15px;
   line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #15171a;
-    --surface: #1f2226;
-    --text: #e6e8eb;
-    --muted: #9aa1aa;
-    --border: #353a40;
-    --accent: #7ea3ff;
-    --danger: #ff8a80;
+    --background: #0f1115;
+    --surface: #171a20;
+    --surface-2: #1d2128;
+    --hover: #232831;
+    --text: #e7e9ee;
+    --muted: #949cab;
+    --border: #2a2f38;
+    --border-strong: #3a414d;
+    --accent: #7c9bff;
+    --accent-hover: #9ab2ff;
+    --accent-soft: #1f2a4d;
+    --on-accent: #0b1020;
+    --ok: #4cc987;
+    --ok-soft: #133224;
+    --warn: #f0b05a;
+    --warn-soft: #3a2a12;
+    --danger: #ff7b72;
+    --danger-soft: #3d1a1a;
+    --shadow: 0 1px 2px rgb(0 0 0 / 40%);
+    --shadow-raised: 0 16px 40px rgb(0 0 0 / 55%);
+    --ring: 0 0 0 3px rgb(124 155 255 / 35%);
   }
 }
 
@@ -34,35 +77,190 @@ body {
   color: var(--text);
 }
 
+h1,
+h2,
+h3 {
+  letter-spacing: -0.01em;
+}
+
+a {
+  color: var(--accent);
+}
+
 button,
-input {
+input,
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
 
 code {
-  font-family: ui-monospace, monospace;
+  font-family: var(--mono);
+  font-size: 0.9em;
 }
 
-/* Shared by the tabs and the hand made form controls. */
-.button {
-  padding: 0.3rem 0.7rem;
-  border: 1px solid var(--border);
-  border-radius: 4px;
+:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+/* Text fields, the same in every form. */
+input:not([type="checkbox"], [type="radio"]),
+select,
+textarea {
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
   background: var(--surface);
+  transition:
+    border-color 0.12s,
+    box-shadow 0.12s;
+}
+
+input:not([type="checkbox"], [type="radio"]):hover,
+select:hover,
+textarea:hover {
+  border-color: var(--muted);
+}
+
+input:not([type="checkbox"], [type="radio"]):focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+input[readonly],
+textarea[readonly] {
+  background: var(--surface-2);
+}
+
+textarea {
+  font-family: var(--mono);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  width: 1rem;
+  height: 1rem;
+  margin: 0 0.15rem 0 0;
+  accent-color: var(--accent);
+  vertical-align: -0.15em;
+}
+
+fieldset {
+  border-color: var(--border);
+}
+
+summary {
   cursor: pointer;
 }
 
+/* Buttons: secondary by default, `.primary` for the one action of a form, `.danger` for removal. */
+.button,
+button.primary,
+a.primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  min-height: 2.25rem;
+  padding: 0.35rem 0.85rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.12s,
+    border-color 0.12s,
+    color 0.12s;
+}
+
+.button:hover {
+  border-color: var(--muted);
+  background: var(--hover);
+}
+
+.button.primary,
+button.primary,
+a.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.button.primary:hover,
+button.primary:hover,
+a.primary:hover {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+}
+
+.button.danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  color: var(--danger);
+}
+
+.button.danger:hover {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.button:disabled,
+button.primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* A pressed button in a row of choices reads as the current one. */
 .button[aria-pressed="true"] {
   border-color: var(--accent);
+  background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
   cursor: default;
 }
 
-.button.danger {
-  border-color: var(--danger);
-  color: var(--danger);
+/* Buttons joined into one control, for a choice between a few values. */
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.segmented button {
+  min-height: 1.9rem;
+  padding: 0.2rem 0.8rem;
+  border: none;
+  border-radius: var(--radius-small);
+  background: none;
+  color: var(--muted);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.segmented button:hover {
+  color: var(--text);
+}
+
+.segmented button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  cursor: default;
 }
 
 .choices,
@@ -70,49 +268,106 @@ code {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.25rem 1rem;
+  gap: 0.35rem 1rem;
   margin: 0.4rem 0;
 }
 
 .toolbar {
-  gap: 0.5rem;
+  gap: 0.6rem;
   margin: 0 0 1rem;
 }
 
 .toolbar select {
+  width: auto;
   /* A long path must not make the page wider than a phone. */
   max-width: 100%;
-  padding: 0.3rem 0.45rem;
+}
+
+.choices label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+/* Panels. */
+.card {
+  margin: 0 0 1rem;
+  padding: 1rem 1.15rem;
   border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--background);
-  color: inherit;
-  font: inherit;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
 }
 
 .notice,
 .failure {
   margin: 0 0 1rem;
-  padding: 0.5rem 0.75rem;
+  padding: 0.6rem 0.85rem;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-left-width: 3px;
+  border-radius: var(--radius-small);
   background: var(--surface);
 }
 
+.notice {
+  border-left-color: var(--accent);
+}
+
 .failure {
-  border-color: var(--danger);
-  background: none;
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
   color: var(--danger);
   white-space: pre-wrap;
 }
 
 .badge {
-  padding: 0.05rem 0.45rem;
+  display: inline-block;
+  padding: 0.05rem 0.5rem;
   border: 1px solid var(--border);
   border-radius: 999px;
+  background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
+  font-weight: 500;
   white-space: nowrap;
+}
+
+/* A state with a coloured dot; the word is always there, the colour only helps. */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.1rem 0.55rem 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pill::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: currentcolor;
+}
+
+.pill.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.pill.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.pill.bad {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .muted {
@@ -130,6 +385,20 @@ code {
   overflow-x: auto;
 }
 
+/* A table that is a panel of its own, or that reaches the edges of its card. */
+.table-card {
+  margin: 0 0 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.card > .scroll {
+  margin: 0.75rem -1.15rem -1rem;
+  border-top: 1px solid var(--border);
+}
+
 table.list {
   border-collapse: collapse;
   width: 100%;
@@ -138,17 +407,32 @@ table.list {
 
 table.list th,
 table.list td {
-  padding: 0.4rem 1rem 0.4rem 0;
+  padding: 0.6rem 1rem;
   border-bottom: 1px solid var(--border);
   text-align: left;
-  vertical-align: top;
+  vertical-align: middle;
+}
+
+table.list tbody tr:last-child > * {
+  border-bottom: none;
+}
+
+table.list tbody tr:hover {
+  background: var(--hover);
 }
 
 table.list thead th {
+  background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.85rem;
-  font-weight: normal;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   white-space: nowrap;
+}
+
+table.list tbody th {
+  font-weight: 600;
 }
 
 table.list .number {
@@ -156,7 +440,6 @@ table.list .number {
 }
 
 table.list .actions {
-  padding-right: 0;
   white-space: nowrap;
 }
 
@@ -164,8 +447,34 @@ table.list .actions .button + .button {
   margin-left: 0.35rem;
 }
 
+dialog {
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-raised);
+}
+
+dialog::backdrop {
+  background: rgb(10 12 16 / 55%);
+}
+
 .visually-hidden {
   position: absolute;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}
+
+/* "Nothing here yet", in a table cell or a card of its own. */
+.empty {
+  padding: 1.75rem 1rem;
+  color: var(--muted);
+  text-align: center;
 }

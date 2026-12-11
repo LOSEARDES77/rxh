@@ -265,6 +265,26 @@ test("the_tab_is_absent_without_admin", async () => {
   expect(screen.getByRole("tab", { name: "Users" }).getAttribute("aria-selected")).toBe("true");
 });
 
+test("the_column_of_sections_moves_with_up_and_down", async () => {
+  daemon(ANA);
+  render(App);
+  const list = await screen.findByRole("tablist");
+  // Without `matchMedia` the sections are the column beside the page.
+  expect(list.getAttribute("aria-orientation")).toBe("vertical");
+  const selected = (name: string) => screen.getByRole("tab", { name }).getAttribute("aria-selected");
+
+  await fireEvent.keyDown(screen.getByRole("tab", { name: "Overview" }), { key: "ArrowDown" });
+  await waitFor(() => expect(selected("Hosts")).toBe("true"));
+  expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Hosts" }));
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Hosts");
+
+  await fireEvent.keyDown(screen.getByRole("tab", { name: "Hosts" }), { key: "ArrowUp" });
+  await waitFor(() => expect(selected("Overview")).toBe("true"));
+  // Up from the first one goes round to the last.
+  await fireEvent.keyDown(screen.getByRole("tab", { name: "Overview" }), { key: "ArrowUp" });
+  await waitFor(() => expect(selected("Users")).toBe("true"));
+});
+
 test("sign_out_returns_to_the_sign_in_form", async () => {
   const { fetch } = daemon(ANA);
   render(App);

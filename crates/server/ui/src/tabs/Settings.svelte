@@ -201,7 +201,7 @@
     <p class="notice">No configuration file: read only</p>
   {/if}
 
-  <section aria-labelledby="sections-title">
+  <section class="card" aria-labelledby="sections-title">
     <h2 id="sections-title">Sections</h2>
     <div class="scroll">
       <table class="list sections">
@@ -249,7 +249,7 @@
   </section>
 
   {#if files?.editable}
-    <section aria-labelledby="files-title">
+    <section class="card" aria-labelledby="files-title">
       <h2 id="files-title">Files</h2>
       <p class="muted">
         Secrets show as <code>***</code>; leave them so to keep what is stored.
@@ -283,7 +283,7 @@
           <div>
             <button
               type="button"
-              class="button"
+              class="button primary"
               aria-label="Save and reload {file.path}"
               onclick={() => saveFile(file.index)}
             >
@@ -295,7 +295,7 @@
     </section>
   {/if}
 
-  <section aria-labelledby="daemon-title">
+  <section class="card" aria-labelledby="daemon-title">
     <h2 id="daemon-title">Daemon</h2>
     <dl class="daemon">
       <dt><button type="button" class="button" disabled={busy} onclick={reload}>Reload</button></dt>
@@ -332,13 +332,17 @@
 </dialog>
 
 <style>
-  section {
-    margin-bottom: 1.5rem;
-  }
-
   h2 {
     margin: 0 0 0.5rem;
     font-size: 1.1rem;
+  }
+
+  section > p {
+    margin: 0 0 0.75rem;
+  }
+
+  dialog {
+    max-width: min(30rem, calc(100vw - 2rem));
   }
 
   /* The buttons are taller than the text of the row. */
@@ -368,25 +372,6 @@
     overflow-wrap: anywhere;
   }
 
-  textarea,
-  input {
-    width: 100%;
-    padding: 0.3rem 0.45rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--background);
-    color: inherit;
-    font: inherit;
-  }
-
-  textarea {
-    font-family: ui-monospace, monospace;
-  }
-
-  textarea[readonly] {
-    background: var(--surface);
-  }
-
   .daemon {
     display: grid;
     grid-template-columns: auto 1fr;
@@ -397,18 +382,6 @@
 
   .daemon dd {
     margin: 0;
-  }
-
-  dialog {
-    max-width: min(30rem, calc(100vw - 2rem));
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--background);
-    color: var(--text);
-  }
-
-  dialog::backdrop {
-    background: rgb(0 0 0 / 40%);
   }
 
   dialog form {
@@ -426,8 +399,4 @@
     gap: 0.5rem;
   }
 
-  .button:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
 </style>

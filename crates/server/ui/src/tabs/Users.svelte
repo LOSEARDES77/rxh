@@ -294,7 +294,7 @@
         <p class="failure" role="alert">{refusals["new-user"]}</p>
       {/if}
       <div class="form-actions">
-        <button type="submit" class="button">Add user</button>
+        <button type="submit" class="button primary">Add user</button>
         <button type="button" class="button" onclick={() => (adding = undefined)}>Cancel</button>
       </div>
     </form>
@@ -302,7 +302,7 @@
     <div class="toolbar">
       <button
         type="button"
-        class="button"
+        class="button primary"
         id="new-user"
         onclick={() => {
           delete refusals["new-user"];
@@ -323,13 +323,13 @@
         <p class="failure" role="alert">{refusals.password}</p>
       {/if}
       <div class="form-actions">
-        <button type="submit" class="button">Set password</button>
+        <button type="submit" class="button primary">Set password</button>
         <button type="button" class="button" onclick={() => (passwordFor = undefined)}>Cancel</button>
       </div>
     </form>
   {/if}
 
-  <div class="scroll">
+  <div class="scroll table-card">
     <table class="list">
       <thead>
         <tr>
@@ -496,15 +496,15 @@
           id="add-grant"
           onclick={addGrant}>Add grant</button
         >
-        <button type="submit" class="button">Save role</button>
+        <button type="submit" class="button primary">Save role</button>
         <button type="button" class="button" onclick={() => (editing = undefined)}>Cancel</button>
       </div>
     </form>
   {:else}
     <div class="toolbar">
-      <button type="button" class="button" id="new-role" onclick={() => edit()}>New role</button>
+      <button type="button" class="button primary" id="new-role" onclick={() => edit()}>New role</button>
     </div>
-    <div class="scroll">
+    <div class="scroll table-card">
       <table class="list">
         <thead>
           <tr>
@@ -553,7 +553,7 @@
 
 <style>
   section {
-    margin-bottom: 1.5rem;
+    margin-bottom: 1.25rem;
   }
 
   h2 {
@@ -573,9 +573,11 @@
     gap: 0.6rem;
     max-width: 40rem;
     margin-bottom: 1rem;
-    padding: 0.75rem;
+    padding: 1rem 1.15rem;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow);
   }
 
   .form > label {
@@ -600,18 +602,6 @@
     padding: 0.25rem 0.75rem 0.5rem;
     border: 1px solid var(--border);
     border-radius: 6px;
-  }
-
-  input[type="text"],
-  input[type="password"],
-  select {
-    width: 100%;
-    padding: 0.3rem 0.45rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--background);
-    color: inherit;
-    font: inherit;
   }
 
   /* The checkboxes take their own lines in the table of a role. */
@@ -701,8 +691,4 @@
     margin: 0;
   }
 
-  .button:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
 </style>

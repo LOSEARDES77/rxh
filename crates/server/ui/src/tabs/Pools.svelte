@@ -127,7 +127,7 @@
 {:else}
   {#if files?.editable}
     <div class="toolbar">
-      <button type="button" class="button" onclick={() => (editing = { kind: "upstream", file })}>
+      <button type="button" class="button primary" onclick={() => (editing = { kind: "upstream", file })}>
         New pool
       </button>
       {#if files.files.length > 1}
@@ -154,8 +154,8 @@
           <span class="badge" title="Not in a configuration file: inline, or made by a provider">runtime</span>
         {/if}
         {#if card.pool}
-          <span>policy <code>{typeof card.pool.policy === "string" ? card.pool.policy : JSON.stringify(card.pool.policy)}</code></span>
-          {#if card.pool.queued > 0}<span>{card.pool.queued} queued</span>{/if}
+          <span class="badge">policy <code>{typeof card.pool.policy === "string" ? card.pool.policy : JSON.stringify(card.pool.policy)}</code></span>
+          {#if card.pool.queued > 0}<span class="pill warn">{card.pool.queued} queued</span>{/if}
         {:else}
           <span class="badge">not running</span>
         {/if}
@@ -186,17 +186,17 @@
               {#each pool.upstreams as backend (backend.address)}
                 <tr>
                   <th scope="row"><code>{backend.address}</code></th>
-                  <td class={{ bad: !backend.healthy }}>{health(backend)}</td>
-                  <td class={{ bad: backend.state !== "ready" }}>{backend.state}</td>
+                  <td><span class={["pill", backend.healthy ? "ok" : "bad"]}>{health(backend)}</span></td>
+                  <td><span class={["pill", backend.state === "ready" ? "ok" : "warn"]}>{backend.state}</span></td>
                   <td class="number">{backend.weight}</td>
                   <td class="number">{backend.num_requests}</td>
                   <td class="number">{backend.total_requests}</td>
                   <td class="number">{backend.fails}</td>
                   <td class="actions">
+                    <div class="segmented">
                     {#each STATES as choice (choice.state)}
                       <button
                         type="button"
-                        class="button"
                         aria-label="{choice.text} {backend.address} until restart"
                         aria-pressed={backend.state === choice.state}
                         title="{choice.text}: {choice.effect}. Lasts until rxh restarts; the file is not changed."
@@ -205,10 +205,11 @@
                         {choice.text}
                       </button>
                     {/each}
+                    </div>
                   </td>
                 </tr>
               {:else}
-                <tr><td colspan="8" class="muted">No backend.</td></tr>
+                <tr><td colspan="8" class="muted empty">No backend.</td></tr>
               {/each}
             </tbody>
           </table>
@@ -216,28 +217,20 @@
       {/if}
     </section>
   {:else}
-    {#if files}<p class="muted">No pool.</p>{/if}
+    {#if files}<p class="card muted empty">No pool.</p>{/if}
   {/each}
 {/if}
 
 <style>
-  .card {
-    margin-bottom: 1rem;
-    padding: 0.75rem 1rem;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-  }
-
   header {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
-    gap: 0.25rem 1rem;
-    margin-bottom: 0.25rem;
+    align-items: center;
+    gap: 0.4rem 0.75rem;
   }
 
   h2 {
-    margin: 0;
+    margin: 0 0.25rem 0 0;
     font-size: 1.1rem;
     overflow-wrap: anywhere;
   }
