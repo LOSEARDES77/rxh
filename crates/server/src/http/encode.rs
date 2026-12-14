@@ -130,6 +130,8 @@ pub(crate) fn apply(
             .boxed(),
     };
     parts.headers.remove(header::CONTENT_LENGTH);
+    // Byte ranges of the original are not ranges of the compressed body.
+    parts.headers.remove(header::ACCEPT_RANGES);
     parts.headers.insert(
         header::CONTENT_ENCODING,
         HeaderValue::from_static(encoding.token()),
@@ -155,6 +157,20 @@ mod tests {
         assert!(!accepts("gzip;q=0, *", Encoding::Gzip));
         assert!(accepts("GZIP;q=0.5", Encoding::Gzip));
         assert!(!accepts("", Encoding::Gzip));
+    }
+
+    #[test]
+    fn encoded_responses_lose_length_and_ranges() {
+        let mut response = BoxResponse::new(crate::http::body::full("hello"));
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+
+        let encoded = apply(response, &[Encoding::Gzip], "gzip");
+        assert_eq!(encoded.headers()[header::CONTENT_ENCODING], "gzip");
+        assert!(!encoded.headers().contains_key(header::CONTENT_LENGTH));
+        assert!(!encoded.headers().contains_key(header::ACCEPT_RANGES));
     }
 
     #[test]

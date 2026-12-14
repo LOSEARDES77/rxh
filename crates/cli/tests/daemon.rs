@@ -49,7 +49,10 @@ async fn try_get_path(address: SocketAddr, path: &str) -> Option<String> {
         .await
         .ok()?;
     tokio::task::spawn(connection);
-    let request = hyper::Request::get(path).body(Empty::<Bytes>::new()).ok()?;
+    let request = hyper::Request::get(path)
+        .header(hyper::header::HOST, address.to_string())
+        .body(Empty::<Bytes>::new())
+        .ok()?;
     let response = sender.send_request(request).await.ok()?;
     let body = response.into_body().collect().await.ok()?.to_bytes();
     Some(String::from_utf8_lossy(&body).into_owned())

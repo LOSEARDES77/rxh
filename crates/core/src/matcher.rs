@@ -151,13 +151,19 @@ pub struct MatchInput<'a> {
 }
 
 impl MatchInput<'_> {
-    /// Host of the request: the `Host` header, else the URI authority.
+    /// Host of the request: the URI authority (an absolute-form target, or
+    /// HTTP/2 `:authority`), which wins over `Host` (RFC 9112 section
+    /// 3.2.2), else the `Host` header.
     #[must_use]
     pub fn host(&self) -> Option<&str> {
-        self.headers
-            .get(http::header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .or_else(|| self.uri.authority().map(|authority| authority.as_str()))
+        self.uri
+            .authority()
+            .map(|authority| authority.as_str())
+            .or_else(|| {
+                self.headers
+                    .get(http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+            })
     }
 }
 
@@ -394,6 +400,13 @@ mod tests {
         assert!(check(&m, "GET", "http://a.test/", &[]));
         assert!(!check(&m, "GET", "/", &[("host", "b.test")]));
         assert!(!check(&m, "GET", "/", &[]));
+    }
+
+    #[test]
+    fn absolute_form_authority_wins_over_host() {
+        let m = matcher("host = \"a.test\"");
+        assert!(check(&m, "GET", "http://a.test/x", &[("host", "b.test")]));
+        assert!(!check(&m, "GET", "http://b.test/x", &[("host", "a.test")]));
     }
 
     #[test]

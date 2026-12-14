@@ -329,8 +329,13 @@ pub async fn udp_echo(tag: &'static str) -> SocketAddr {
 /// Sends `request` on a new connection and returns status, headers and body.
 pub async fn send(
     address: SocketAddr,
-    request: Request<Empty<Bytes>>,
+    mut request: Request<Empty<Bytes>>,
 ) -> (StatusCode, HeaderMap, Bytes) {
+    // HTTP/1.1 requires it, and this low-level client does not add it.
+    if !request.headers().contains_key(hyper::header::HOST) {
+        let host = address.to_string().parse().expect("valid host");
+        request.headers_mut().insert(hyper::header::HOST, host);
+    }
     let stream = TcpStream::connect(address)
         .await
         .expect("proxy accepts connections");

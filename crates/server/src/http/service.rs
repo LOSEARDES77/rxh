@@ -541,6 +541,8 @@ impl Service {
         let sampled = trace.as_ref().is_some_and(Trace::is_sampled);
         let method = request.method().clone();
         let uri = request.uri().clone();
+        // Missing or repeated `Host` gets 400 and no route (RFC 9112 section 3.2).
+        let host_ok = headers::check_host(request.version(), &uri, request.headers_mut());
 
         let input = MatchInput {
             method: &method,
@@ -551,6 +553,7 @@ impl Service {
         let route = self
             .routes
             .iter()
+            .filter(|_| host_ok)
             .find(|route| route.matcher.matches(&input));
 
         let server = route.map_or(&*self.log_name, |route| &*route.site.by);
@@ -618,6 +621,7 @@ impl Service {
             .is_some_and(|limit| declared > limit as u64);
 
         let mut response = match route {
+            None if !host_ok => response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST"),
             None => response::not_found(),
             Some(_) if forbidden => response::forbidden(),
             Some(_) if retry_after.is_some() => {

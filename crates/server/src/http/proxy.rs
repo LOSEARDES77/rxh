@@ -58,6 +58,12 @@ pub(crate) async fn forward(
     let upgrade = !h2c
         && !matches!(request.version(), Version::HTTP_2 | Version::HTTP_3)
         && headers::requested_upgrade(request.headers()).is_some();
+    // The backend reads a body before it switches protocols, and the proxy
+    // only tunnels what comes after the head: refused rather than sent with
+    // a length its bytes would not match.
+    if upgrade && !hyper::body::Body::is_end_stream(request.body()) {
+        return response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST");
+    }
 
     let cache_key = route
         .cache
@@ -79,7 +85,11 @@ pub(crate) async fn forward(
     let (mut parts, incoming) = request.into_parts();
     // An upgrade the proxy will not carry out (HTTP/2, HTTP/3) must not be
     // asked of the backend.
-    if !upgrade {
+    if upgrade {
+        // Sent without a body: no length that would make the backend wait
+        // for bytes (a `Content-Length: 0` says nothing more).
+        parts.headers.remove(header::CONTENT_LENGTH);
+    } else {
         parts.headers.remove(header::UPGRADE);
     }
     let forwarding = Forwarding {
@@ -726,16 +736,17 @@ pub(crate) fn set_backend_host<B>(request: &mut Request<B>, address: &str) {
     }
 }
 
+/// Host the request was routed on: the URI authority, else `Host`.
 fn host<B>(request: &Request<B>) -> String {
     request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str())
         .or_else(|| {
             request
-                .uri()
-                .authority()
-                .map(|authority| authority.as_str())
+                .headers()
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
         })
         .unwrap_or_default()
         .to_owned()

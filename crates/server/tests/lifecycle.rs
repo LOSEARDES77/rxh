@@ -50,7 +50,10 @@ async fn graceful_shutdown_serves_open_connections() {
             .await
             .unwrap();
         tokio::task::spawn(connection);
-        let request = Request::get("/hello").body(Empty::<Bytes>::new()).unwrap();
+        let request = Request::get("/hello")
+            .header("host", "localhost")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
         let response = sender.send_request(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(

@@ -3,8 +3,8 @@
 //! Requests get hop-by-hop headers removed (RFC 9110 section 7.6.1), the
 //! `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` headers set
 //! like Caddy does, an RFC 7239 `Forwarded` header and a `Via` entry. Client
-//! supplied `X-Forwarded-*` values are only kept when the peer is listed in
-//! `trusted_proxies`.
+//! supplied `X-Forwarded-*`, `X-Real-IP` and `Forwarded` values are only kept
+//! when the peer is listed in `trusted_proxies`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,7 +30,21 @@ const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host")
 const X_FORWARDED_METHOD: HeaderName = HeaderName::from_static("x-forwarded-method");
 const X_FORWARDED_URI: HeaderName = HeaderName::from_static("x-forwarded-uri");
 
-const HOP_BY_HOP: [HeaderName; 9] = [
+/// Client address headers rxh does not set. They are dropped when the peer
+/// is not trusted, so a client cannot hand its own values to the backend.
+const UNTRUSTED_CLIENT_HEADERS: [HeaderName; 4] = [
+    HeaderName::from_static("x-real-ip"),
+    HeaderName::from_static("x-forwarded-port"),
+    HeaderName::from_static("x-forwarded-prefix"),
+    HeaderName::from_static("x-forwarded-server"),
+];
+
+/// Headers a `Connection` token may not remove: the proxy routes on `Host`
+/// and frames bodies with `Content-Length` (`Transfer-Encoding` is always
+/// removed and rebuilt).
+const END_TO_END: [HeaderName; 2] = [header::HOST, header::CONTENT_LENGTH];
+
+const HOP_BY_HOP: [HeaderName; 10] = [
     header::CONNECTION,
     HeaderName::from_static("proxy-connection"),
     HeaderName::from_static("keep-alive"),
@@ -40,6 +54,8 @@ const HOP_BY_HOP: [HeaderName; 9] = [
     header::TRAILER,
     header::TRANSFER_ENCODING,
     header::UPGRADE,
+    // Only meaningful with `Upgrade: h2c`, which is never forwarded.
+    HeaderName::from_static("http2-settings"),
 ];
 
 /// Connection facts needed to rewrite a request.
@@ -167,24 +183,40 @@ fn apply_rules(
     }
 }
 
-/// Real client IP: the left-most `X-Forwarded-For` entry when the peer is a
-/// trusted proxy, otherwise the peer itself. Returns the IP and whether the
-/// peer is trusted.
+/// Real client IP. When the peer is a trusted proxy, `X-Forwarded-For` is
+/// read from the right and the first address that is not in `trusted` is
+/// the client, like Nginx `real_ip_recursive`: entries left of it were
+/// written by the client and prove nothing. An entry that is not an IP ends
+/// the walk at the last trusted address; when every entry is trusted the
+/// left-most one is the client. Otherwise the client is the peer itself.
+/// Returns the IP and whether the peer is trusted.
 pub(crate) fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> (IpAddr, bool) {
-    if !trusted.iter().any(|net| net.contains(peer)) {
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|net| net.contains(ip));
+    if !is_trusted(peer) {
         return (peer, false);
     }
 
-    let forwarded = headers
-        .get(&X_FORWARDED_FOR)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .and_then(|first| first.trim().parse().ok());
-
-    (forwarded.unwrap_or(peer), true)
+    let mut client = peer;
+    for line in headers.get_all(&X_FORWARDED_FOR).iter().rev() {
+        let Ok(line) = line.to_str() else {
+            return (client, true);
+        };
+        for entry in line.split(',').rev() {
+            let Ok(ip) = entry.trim().parse::<IpAddr>() else {
+                return (client, true);
+            };
+            client = ip;
+            if !is_trusted(ip) {
+                return (client, true);
+            }
+        }
+    }
+    (client, true)
 }
 
-/// Returns the `Upgrade` value if the client asked for a protocol upgrade.
+/// Returns the `Upgrade` value if the client asked for a protocol upgrade
+/// the proxy carries out. `h2c` is dropped from it: a backend switching a
+/// pooled connection to HTTP/2 would take requests past routing and auth.
 pub(crate) fn requested_upgrade(headers: &HeaderMap) -> Option<HeaderValue> {
     let wants_upgrade = headers
         .get_all(header::CONNECTION)
@@ -192,14 +224,25 @@ pub(crate) fn requested_upgrade(headers: &HeaderMap) -> Option<HeaderValue> {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
-    if wants_upgrade {
-        headers.get(header::UPGRADE).cloned()
-    } else {
-        None
+    if !wants_upgrade {
+        return None;
     }
+    let protocols: Vec<&str> = headers
+        .get_all(header::UPGRADE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|protocol| !protocol.is_empty() && !protocol.eq_ignore_ascii_case("h2c"))
+        .collect();
+    if protocols.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&protocols.join(", ")).ok()
 }
 
-/// Removes hop-by-hop headers, including those listed in `Connection`.
+/// Removes hop-by-hop headers, including those listed in `Connection`. A
+/// `Connection` token never removes `Host` or `Content-Length`.
 pub(crate) fn remove_hop_by_hop(headers: &mut HeaderMap) {
     let listed: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
@@ -207,6 +250,7 @@ pub(crate) fn remove_hop_by_hop(headers: &mut HeaderMap) {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .filter(|name| !END_TO_END.contains(name))
         .collect();
 
     for name in listed {
@@ -215,6 +259,25 @@ pub(crate) fn remove_hop_by_hop(headers: &mut HeaderMap) {
     for name in HOP_BY_HOP {
         headers.remove(name);
     }
+}
+
+/// Checks the `Host` of a request before it is routed, and makes it agree
+/// with the request target. Returns false for a request to answer with
+/// `400 Bad Request`: one with several `Host` lines, or an HTTP/1.1 one
+/// without `Host` (RFC 9112 section 3.2). HTTP/1.0 may omit it. When the
+/// target has an authority (absolute form, HTTP/2 `:authority`) it replaces
+/// `Host` (RFC 9112 section 3.2.2).
+pub(crate) fn check_host(version: Version, uri: &Uri, headers: &mut HeaderMap) -> bool {
+    let count = headers.get_all(header::HOST).iter().count();
+    if count > 1 || (count == 0 && version == Version::HTTP_11) {
+        return false;
+    }
+    if let Some(authority) = uri.authority()
+        && let Ok(value) = HeaderValue::from_str(authority.as_str())
+    {
+        headers.insert(header::HOST, value);
+    }
+    true
 }
 
 /// Rewrites the headers of a request about to be sent upstream.
@@ -258,12 +321,12 @@ pub(crate) fn prepare_request(
     );
 }
 
-/// Sets `Host` from the URI when the request has none, and returns the host
-/// the client asked for (`local` when it named none).
+/// Makes `Host` the host the request was routed on, and returns it: the
+/// authority of the URI when it has one (absolute form, HTTP/2
+/// `:authority`), else the `Host` header, else `local` (HTTP/1.0 without
+/// `Host`, which reaches the backend as HTTP/1.1 and so needs one).
 fn ensure_host(headers: &mut HeaderMap, uri: &Uri, local: SocketAddr) -> HeaderValue {
-    // HTTP/2 clients send `:authority` instead of `Host`.
-    if !headers.contains_key(header::HOST)
-        && let Some(authority) = uri.authority()
+    if let Some(authority) = uri.authority()
         && let Ok(value) = HeaderValue::from_str(authority.as_str())
     {
         headers.insert(header::HOST, value);
@@ -272,7 +335,12 @@ fn ensure_host(headers: &mut HeaderMap, uri: &Uri, local: SocketAddr) -> HeaderV
     // A clone shares the bytes of the request head: the host name is not copied.
     match headers.get(header::HOST) {
         Some(value) if value.to_str().is_ok() => value.clone(),
-        _ => HeaderValue::from_str(&local.to_string()).expect("a socket address is visible ASCII"),
+        _ => {
+            let value = HeaderValue::from_str(&local.to_string())
+                .expect("a socket address is visible ASCII");
+            headers.insert(header::HOST, value.clone());
+            value
+        }
     }
 }
 
@@ -336,6 +404,11 @@ fn set_x_forwarded(
     if !(forwarding.trusted && headers.contains_key(&X_FORWARDED_HOST)) {
         headers.insert(X_FORWARDED_HOST, host.clone());
     }
+    if !forwarding.trusted {
+        for name in UNTRUSTED_CLIENT_HEADERS {
+            headers.remove(name);
+        }
+    }
 }
 
 /// RFC 7239 `Forwarded` header.
@@ -353,10 +426,11 @@ fn set_forwarded(
         .unwrap_or(forwarding.by);
     let host = host.to_str().expect("prepare_request checked the host");
 
+    // Only a trusted proxy's elements are kept: a client's would be believed.
     set_built(
         headers,
         header::FORWARDED,
-        forwarding.rules.forwarded.extend,
+        forwarding.rules.forwarded.extend && forwarding.trusted,
         |element| {
             element.push_str("for=");
             push_node(element, forwarding.peer);
@@ -555,7 +629,12 @@ mod tests {
         let rules = RequestHeaders::default();
         let trusted_nets = IpNet::private_ranges();
         let mut headers = HeaderMap::new();
-        headers.insert(X_FORWARDED_FOR, "1.2.3.4".parse().unwrap());
+        // The client wrote 6.6.6.6, the front proxy appended the address it
+        // saw (1.2.3.4) and an inner proxy its own peer (10.0.0.9).
+        headers.insert(
+            X_FORWARDED_FOR,
+            "6.6.6.6, 1.2.3.4, 10.0.0.9".parse().unwrap(),
+        );
 
         let (client, trusted) = client_ip("10.0.0.2".parse().unwrap(), &headers, &trusted_nets);
         assert_eq!(client, "1.2.3.4".parse::<IpAddr>().unwrap());
@@ -566,7 +645,194 @@ mod tests {
             client,
             &forwarding(&rules, trusted),
         );
-        assert_eq!(headers[&X_FORWARDED_FOR], "1.2.3.4, 10.0.0.2");
+        assert_eq!(
+            headers[&X_FORWARDED_FOR],
+            "6.6.6.6, 1.2.3.4, 10.0.0.9, 10.0.0.2"
+        );
+    }
+
+    #[test]
+    fn client_ip_is_the_right_most_untrusted_entry() {
+        let trusted = IpNet::private_ranges();
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let client = |lines: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append(X_FORWARDED_FOR, line.parse().unwrap());
+            }
+            client_ip(peer, &headers, &trusted).0.to_string()
+        };
+
+        // Every line counts, the last one is the closest proxy.
+        assert_eq!(client(&["6.6.6.6", "1.2.3.4, 10.0.0.9"]), "1.2.3.4");
+        // Every entry trusted: the left-most one.
+        assert_eq!(client(&["10.0.0.7, 10.0.0.9"]), "10.0.0.7");
+        // Garbage stops the walk at the last trusted address.
+        assert_eq!(client(&["6.6.6.6, garbage, 10.0.0.9"]), "10.0.0.9");
+        assert_eq!(client(&["garbage"]), "10.0.0.2");
+        assert_eq!(client(&[]), "10.0.0.2");
+        // An untrusted peer is the client whatever it sends.
+        let mut headers = HeaderMap::new();
+        headers.insert(X_FORWARDED_FOR, "1.2.3.4".parse().unwrap());
+        assert_eq!(
+            client_ip("8.8.8.8".parse().unwrap(), &headers, &trusted),
+            ("8.8.8.8".parse().unwrap(), false)
+        );
+    }
+
+    #[test]
+    fn h2c_is_never_an_upgrade() {
+        let upgrade = |connection: &str, upgrade: &[&str]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONNECTION, connection.parse().unwrap());
+            for value in upgrade {
+                headers.append(header::UPGRADE, value.parse().unwrap());
+            }
+            requested_upgrade(&headers)
+        };
+        assert_eq!(upgrade("Upgrade, HTTP2-Settings", &["h2c"]), None);
+        assert_eq!(
+            upgrade("upgrade", &["H2C, websocket"]).unwrap(),
+            "websocket"
+        );
+        assert_eq!(upgrade("upgrade", &["h2c", "foo"]).unwrap(), "foo");
+        assert_eq!(upgrade("keep-alive", &["websocket"]), None);
+
+        let rules = RequestHeaders::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "example.com".parse().unwrap());
+        headers.insert(
+            header::CONNECTION,
+            "Upgrade, HTTP2-Settings".parse().unwrap(),
+        );
+        headers.insert(header::UPGRADE, "h2c".parse().unwrap());
+        headers.insert(
+            "http2-settings",
+            "AAMAAABkAAQCAAAAAAIAAAAA".parse().unwrap(),
+        );
+        prepare_request(
+            &mut headers,
+            Version::HTTP_11,
+            &Uri::from_static("/"),
+            "10.0.0.2".parse().unwrap(),
+            &forwarding(&rules, false),
+        );
+        assert!(!headers.contains_key(header::UPGRADE));
+        assert!(!headers.contains_key(header::CONNECTION));
+        assert!(!headers.contains_key("http2-settings"));
+    }
+
+    #[test]
+    fn connection_tokens_cannot_remove_end_to_end_headers() {
+        let rules = RequestHeaders::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "example.com".parse().unwrap());
+        headers.insert(header::CONTENT_LENGTH, "5".parse().unwrap());
+        headers.insert(
+            header::CONNECTION,
+            "Host, Content-Length, x-hop".parse().unwrap(),
+        );
+        headers.insert("x-hop", "1".parse().unwrap());
+        prepare_request(
+            &mut headers,
+            Version::HTTP_11,
+            &Uri::from_static("/"),
+            "10.0.0.2".parse().unwrap(),
+            &forwarding(&rules, false),
+        );
+        assert_eq!(headers[header::HOST], "example.com");
+        assert_eq!(headers[header::CONTENT_LENGTH], "5");
+        assert_eq!(headers[&X_FORWARDED_HOST], "example.com");
+        assert!(!headers.contains_key("x-hop"));
+    }
+
+    #[test]
+    fn host_must_be_single_and_required_in_http_1_1() {
+        let check = |version: Version, uri: &'static str, hosts: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for host in hosts {
+                headers.append(header::HOST, host.parse().unwrap());
+            }
+            let ok = check_host(version, &Uri::from_static(uri), &mut headers);
+            ok.then(|| headers[header::HOST].to_str().unwrap().to_owned())
+        };
+        assert_eq!(check(Version::HTTP_11, "/", &["a"]).as_deref(), Some("a"));
+        assert_eq!(check(Version::HTTP_11, "/", &[]), None);
+        assert_eq!(check(Version::HTTP_11, "/", &["a", "b"]), None);
+        assert_eq!(check(Version::HTTP_10, "/", &["a", "b"]), None);
+        let mut headers = HeaderMap::new();
+        assert!(check_host(
+            Version::HTTP_10,
+            &Uri::from_static("/"),
+            &mut headers
+        ));
+        assert!(check_host(
+            Version::HTTP_2,
+            &Uri::from_static("https://h2.example/"),
+            &mut headers
+        ));
+        assert_eq!(headers[header::HOST], "h2.example");
+        // The authority of an absolute-form target wins over `Host`.
+        assert_eq!(
+            check(Version::HTTP_11, "http://other.example/x", &["x"]).as_deref(),
+            Some("other.example")
+        );
+    }
+
+    #[test]
+    fn absolute_form_authority_replaces_host() {
+        let rules = RequestHeaders::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "x".parse().unwrap());
+        prepare_request(
+            &mut headers,
+            Version::HTTP_11,
+            &Uri::from_static("http://other.example:8080/x"),
+            "10.0.0.2".parse().unwrap(),
+            &forwarding(&rules, false),
+        );
+        assert_eq!(headers[header::HOST], "other.example:8080");
+        assert_eq!(headers[&X_FORWARDED_HOST], "other.example:8080");
+    }
+
+    #[test]
+    fn untrusted_client_address_headers_are_dropped() {
+        let rules = RequestHeaders::default();
+        let names = [
+            "x-real-ip",
+            "x-forwarded-port",
+            "x-forwarded-prefix",
+            "x-forwarded-server",
+        ];
+        let request = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, "example.com".parse().unwrap());
+            for name in names {
+                headers.insert(name, "6.6.6.6".parse().unwrap());
+            }
+            headers
+        };
+
+        let mut untrusted = request();
+        prepare_request(
+            &mut untrusted,
+            Version::HTTP_11,
+            &Uri::from_static("/"),
+            "10.0.0.2".parse().unwrap(),
+            &forwarding(&rules, false),
+        );
+        let mut trusted = request();
+        prepare_request(
+            &mut trusted,
+            Version::HTTP_11,
+            &Uri::from_static("/"),
+            "10.0.0.2".parse().unwrap(),
+            &forwarding(&rules, true),
+        );
+        for name in names {
+            assert!(!untrusted.contains_key(name), "{name} from a client");
+            assert_eq!(trusted[name], "6.6.6.6", "{name} from a trusted proxy");
+        }
     }
 
     #[test]
@@ -714,12 +980,26 @@ mod tests {
 
         rules.forwarded.extend = true;
         rules.forwarded.by = Some("my proxy".into());
+        // A client's own elements are never extended.
+        let mut untrusted = headers.clone();
+        prepare_request(
+            &mut untrusted,
+            Version::HTTP_11,
+            &Uri::from_static("/"),
+            "10.0.0.2".parse().unwrap(),
+            &forwarding(&rules, false),
+        );
+        assert_eq!(
+            untrusted[header::FORWARDED],
+            "for=\"10.0.0.2:5000\";by=\"my proxy\";host=example.com;proto=http"
+        );
+
         prepare_request(
             &mut headers,
             Version::HTTP_11,
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
-            &forwarding(&rules, false),
+            &forwarding(&rules, true),
         );
         assert_eq!(
             headers[header::FORWARDED],
@@ -739,6 +1019,8 @@ mod tests {
             &forwarding(&rules, false),
         );
         assert_eq!(headers[&X_FORWARDED_HOST], "127.0.0.1:8080");
+        // The backend gets HTTP/1.1, which needs a `Host`.
+        assert_eq!(headers[header::HOST], "127.0.0.1:8080");
         assert_eq!(headers[header::VIA], "1.0 edge");
     }
 
