@@ -24,7 +24,9 @@
 //! Issuance state is process wide, so it survives reloads: an order runs in
 //! a detached task (with a deadline) that a reload does not abort, a name is
 //! never ordered twice at once, and a name whose order failed at a CA waits
-//! [`RETRY_INTERVAL`] before the next one there, whichever generation asks.
+//! before the next one there, whichever generation asks: [`RETRY_INTERVAL`]
+//! after the first failure, twice as long after each next one, at most
+//! [`MAX_RETRY_INTERVAL`], until an order succeeds.
 //! Rounds that stop before contacting the CA (port problems) start no
 //! backoff. The generation that did not order a certificate picks it up from
 //! the storage. The challenge-only listener is process wide too; a reload
@@ -81,6 +83,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Time before retrying a name after a failed issuance, well under the CA
 /// rate limits for failed validations.
 const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Longest time between two failed orders for a name.
+const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Time between checks while another generation's order for a name runs.
 const IN_FLIGHT_POLL: Duration = Duration::from_secs(10);
@@ -241,9 +246,30 @@ struct Issuance {
 struct Attempt {
     /// Per name, whatever the CA: two orders would race on the same files.
     in_flight: bool,
-    /// CA directory URL and time of the last failed order. The backoff only
-    /// applies to that CA, so switching `ca` retries at once.
-    failed: Option<(String, Instant)>,
+    /// The last failed orders. The backoff only applies to their CA, so
+    /// switching `ca` retries at once.
+    failed: Option<Failure>,
+}
+
+#[derive(Debug)]
+struct Failure {
+    /// CA directory URL.
+    ca: String,
+    /// Time of the last failed order.
+    at: Instant,
+    /// Failed orders in a row at `ca`.
+    count: u32,
+}
+
+impl Failure {
+    /// Time to wait after the last failed order: [`RETRY_INTERVAL`] doubled
+    /// for each failure in a row, at most [`MAX_RETRY_INTERVAL`].
+    fn delay(&self) -> Duration {
+        let doublings = self.count.saturating_sub(1).min(16);
+        RETRY_INTERVAL
+            .saturating_mul(1 << doublings)
+            .min(MAX_RETRY_INTERVAL)
+    }
 }
 
 /// Answer of [`Issuance::claim`].
@@ -281,12 +307,12 @@ impl Issuance {
         if attempt.in_flight {
             return Claim::InFlight;
         }
-        if let Some((failed_ca, failed_at)) = &attempt.failed
-            && failed_ca == ca
+        if let Some(failure) = &attempt.failed
+            && failure.ca == ca
         {
-            let elapsed = now.saturating_duration_since(*failed_at);
-            if elapsed < RETRY_INTERVAL {
-                return Claim::BackingOff(RETRY_INTERVAL - elapsed);
+            let elapsed = now.saturating_duration_since(failure.at);
+            if elapsed < failure.delay() {
+                return Claim::BackingOff(failure.delay() - elapsed);
             }
         }
         attempt.in_flight = true;
@@ -298,7 +324,17 @@ impl Issuance {
         attempt.in_flight = false;
         match outcome {
             Outcome::Succeeded => attempt.failed = None,
-            Outcome::Failed => attempt.failed = Some((ca.to_owned(), now)),
+            Outcome::Failed => {
+                let count = match &attempt.failed {
+                    Some(failure) if failure.ca == ca => failure.count.saturating_add(1),
+                    Some(_) | None => 1,
+                };
+                attempt.failed = Some(Failure {
+                    ca: ca.to_owned(),
+                    at: now,
+                    count,
+                });
+            }
             Outcome::NotAttempted => {}
         }
     }
@@ -1213,6 +1249,39 @@ mod tests {
         assert_eq!(issuance.claim("b.test", CA, start), Claim::Granted);
         issuance.finish("b.test", CA, Outcome::Succeeded, start);
         assert_eq!(issuance.claim("b.test", CA, start), Claim::Granted);
+    }
+
+    #[test]
+    fn failed_orders_back_off_exponentially_up_to_a_day() {
+        const CA: &str = "https://ca.test/dir";
+        let mut issuance = Issuance::default();
+        let mut now = Instant::now();
+        let hour = Duration::from_secs(60 * 60);
+        for expected in [1, 2, 4, 8, 16, 24, 24] {
+            assert_eq!(issuance.claim("a.test", CA, now), Claim::Granted);
+            issuance.finish("a.test", CA, Outcome::Failed, now);
+            assert_eq!(
+                issuance.claim("a.test", CA, now),
+                Claim::BackingOff(hour * expected)
+            );
+            now += hour * expected;
+        }
+        // A success starts again from the first delay.
+        assert_eq!(issuance.claim("a.test", CA, now), Claim::Granted);
+        issuance.finish("a.test", CA, Outcome::Succeeded, now);
+        assert_eq!(issuance.claim("a.test", CA, now), Claim::Granted);
+        issuance.finish("a.test", CA, Outcome::Failed, now);
+        assert_eq!(issuance.claim("a.test", CA, now), Claim::BackingOff(hour));
+
+        // So does a failure at another CA.
+        now += hour;
+        let other = "https://other.test/dir";
+        assert_eq!(issuance.claim("a.test", other, now), Claim::Granted);
+        issuance.finish("a.test", other, Outcome::Failed, now);
+        assert_eq!(
+            issuance.claim("a.test", other, now),
+            Claim::BackingOff(hour)
+        );
     }
 
     #[test]

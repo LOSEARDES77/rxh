@@ -38,7 +38,7 @@ use crate::per_core;
 use crate::registry::Registry;
 use crate::session::Sessions;
 use crate::systemd;
-use crate::tls::AdminTls;
+use crate::tls::{self, AdminTls};
 use crate::upgrade::{self, Lease};
 
 fn read_file(path: &Path) -> Result<String, Error> {
@@ -116,6 +116,9 @@ fn admin_differs(next: &Admin, in_force: &Admin) -> bool {
 #[derive(Debug, Clone)]
 pub struct Daemon {
     source: Source,
+    /// Gets one byte once every listener is bound, see
+    /// [`Daemon::notify_ready`].
+    ready: Option<Arc<std::fs::File>>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +360,7 @@ impl Daemon {
     pub fn new(config_path: impl Into<PathBuf>) -> Self {
         Self {
             source: Source::File(config_path.into()),
+            ready: None,
         }
     }
 
@@ -366,7 +370,17 @@ impl Daemon {
     pub fn from_config(config: Config) -> Self {
         Self {
             source: Source::Memory(Box::new(config)),
+            ready: None,
         }
+    }
+
+    /// Writes one byte to `pipe` once every listener is bound, as systemd
+    /// gets `READY=1`. A process waiting on the other end that reads end of
+    /// file instead knows that the daemon failed to start.
+    #[must_use]
+    pub fn notify_ready(mut self, pipe: impl Into<std::fs::File>) -> Self {
+        self.ready = Some(Arc::new(pipe.into()));
+        self
     }
 
     /// Runs until `SIGTERM`, `SIGINT` or `POST /stop`. `SIGHUP` and
@@ -457,16 +471,27 @@ impl Daemon {
             oidc,
         });
 
+        // The certificate files of `[admin] tls` are followed like those of
+        // the servers.
+        let _admin_certificates = admin_state.tls.as_ref().map(|tls| {
+            AbortOnDrop(tokio::task::spawn(tls::watch_files(Arc::clone(
+                &tls.resolver,
+            ))))
+        });
+
         let admin_listener: Option<(AbortOnDrop, Lease)> = if admin_settings.enabled {
-            let listener = admin::Listener::bind(&admin_settings.listen).await.map_err(|err| {
-                io::Error::new(
-                    err.kind(),
-                    format!(
-                        "admin API on {}: {err} (is another rxh running? set [admin] listen or enabled = false)",
-                        admin_settings.listen
-                    ),
-                )
-            })?;
+            let listener = admin::Listener::bind(&admin_settings.listen)
+                .await
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!(
+                            "admin API on {}: {err} ({})",
+                            admin_settings.listen,
+                            bind_hint(err.kind())
+                        ),
+                    )
+                })?;
             match &admin_settings.listen {
                 AdminListen::Tcp(address) => {
                     let scheme = if admin_state.tls.is_some() {
@@ -525,6 +550,12 @@ impl Daemon {
         systemd::warn_unused();
         systemd::notify("READY=1\nSTATUS=Running");
         upgrade::ready();
+        if let Some(pipe) = &self.ready {
+            use std::io::Write;
+            if let Err(err) = (&**pipe).write_all(b"1") {
+                eprintln!("Main => Cannot tell `rxh start` that the daemon runs: {err}");
+            }
+        }
         // Outcome of the hot binary upgrade in progress.
         let mut upgrading: Option<JoinHandle<Result<(), String>>> = None;
         let mut successor: u32 = 0;
@@ -951,6 +982,18 @@ async fn placeholder(endpoints: &Endpoints, admin: &Admin) -> Result<Generation,
 
 struct AbortOnDrop(JoinHandle<()>);
 
+/// What to check when the admin API cannot bind, by the error `kind`.
+fn bind_hint(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::AddrInUse => "is another rxh running? set [admin] listen or enabled = false",
+        io::ErrorKind::PermissionDenied => {
+            "ports below 1024 need the capability CAP_NET_BIND_SERVICE or a lower \
+             net.ipv4.ip_unprivileged_port_start; else set [admin] listen to another port"
+        }
+        _ => "set [admin] listen or enabled = false",
+    }
+}
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -1005,6 +1048,14 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn bind_errors_hint_at_their_cause() {
+        assert!(bind_hint(io::ErrorKind::AddrInUse).contains("another rxh"));
+        let denied = bind_hint(io::ErrorKind::PermissionDenied);
+        assert!(denied.contains("CAP_NET_BIND_SERVICE"), "{denied}");
+        assert!(!denied.contains("another rxh"), "{denied}");
+    }
 
     fn write(dir: &Path, name: &str, text: &str) {
         let path = dir.join(name);

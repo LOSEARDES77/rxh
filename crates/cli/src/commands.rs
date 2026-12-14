@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rxh_core::config::{Action, Admin, AdminListen, Forward, Policy};
+use rxh_core::config::{Action, Admin, AdminListen, Config, Forward, Policy};
 use rxh_core::deprecation;
 use rxh_core::pool::BackendState;
 use rxh_server::edit::{Edit, PoolSpec, SaveError, ServiceSpec};
@@ -28,6 +28,18 @@ const SYSTEM_CONFIG: &str = "/etc/rxh/rxh.toml";
 /// The configuration file: `--config`, else `rxh.toml` of the current
 /// directory, else the one of the installed service when it exists.
 pub(crate) fn config_path(cli: &Cli) -> PathBuf {
+    config_choice(cli).used
+}
+
+/// The configuration file picked, and the one of the service when it exists
+/// but the one of the current directory wins over it.
+pub(crate) struct ConfigChoice {
+    pub(crate) used: PathBuf,
+    pub(crate) ignored: Option<PathBuf>,
+}
+
+/// [`config_path`], with the file it leaves aside.
+pub(crate) fn config_choice(cli: &Cli) -> ConfigChoice {
     #[cfg(unix)]
     let system = Some(Path::new(SYSTEM_CONFIG));
     #[cfg(not(unix))]
@@ -35,26 +47,82 @@ pub(crate) fn config_path(cli: &Cli) -> PathBuf {
     config_path_in(cli.config.as_deref(), Path::new(DEFAULT_CONFIG), system)
 }
 
-/// [`config_path`] with the file of the current directory, `local`, and the
-/// one of the service, `system`, given.
-fn config_path_in(config: Option<&Path>, local: &Path, system: Option<&Path>) -> PathBuf {
+/// [`config_choice`] with the file of the current directory, `local`, and
+/// the one of the service, `system`, given.
+fn config_path_in(config: Option<&Path>, local: &Path, system: Option<&Path>) -> ConfigChoice {
+    let choice = |used: &Path, ignored: Option<&Path>| ConfigChoice {
+        used: used.to_owned(),
+        ignored: ignored.map(Path::to_owned),
+    };
     if let Some(path) = config {
-        return path.to_owned();
+        return choice(path, None);
     }
     match system {
-        Some(system) if !local.exists() && system.exists() => system.to_owned(),
-        Some(_) | None => local.to_owned(),
+        Some(system) if system.exists() && local.exists() => choice(local, Some(system)),
+        Some(system) if system.exists() => choice(system, None),
+        Some(_) | None => choice(local, None),
     }
+}
+
+/// The `[admin]` table of the configuration file at `path`, the default
+/// one when the file does not exist.
+///
+/// # Errors
+///
+/// Fails when the file exists but cannot be read or parsed: the defaults
+/// would reach another daemon, or none.
+fn admin_settings(path: &Path) -> Result<Admin, String> {
+    let err = match rxh_server::load_config(path) {
+        Ok(config) => return Ok(config.admin),
+        Err(err) => err,
+    };
+    if matches!(path.try_exists(), Ok(false)) {
+        return Ok(Admin::default());
+    }
+    // Placeholders may name secrets that only the environment of the daemon
+    // holds, and a file the daemon refuses is for the daemon to report: the
+    // file as written still says where the daemon listens.
+    let text = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let mut admin = Config::parse(&text)
+        .map_err(|_| format!("{}: {err}", path.display()))?
+        .admin;
+    if admin
+        .token
+        .as_deref()
+        .is_some_and(|token| token.contains("{env.") || token.contains("{file."))
+    {
+        admin.token = None;
+    }
+    Ok(admin)
 }
 
 /// Client of the daemon. Address: `--admin`, else `[admin] socket` of the
 /// config file when the socket exists, else `[admin] listen`, else the
 /// default. Token: `--admin-token`, else `[admin] token` of the config file,
 /// which is never sent to another daemon.
-pub(crate) fn admin_client(cli: &Cli) -> AdminClient {
-    let admin: Admin = rxh_server::load_config(&config_path(cli))
-        .map(|config| config.admin)
-        .unwrap_or_default();
+///
+/// # Errors
+///
+/// Fails when the configuration file exists but cannot be read or parsed,
+/// unless `--admin` names the daemon: it reports what is wrong with the file.
+pub(crate) fn admin_client(cli: &Cli) -> Result<AdminClient, String> {
+    match admin_settings(&config_path(cli)) {
+        Ok(admin) => Ok(client_of(cli, admin)),
+        Err(_) if cli.admin.is_some() => Ok(client_of(cli, Admin::default())),
+        Err(err) => Err(err),
+    }
+}
+
+/// [`admin_client`] that falls back to the defaults when the file is
+/// broken, for commands that only use a daemon that runs that very file
+/// ([`runs_on`]) and report the errors of the file themselves.
+pub(crate) fn lenient_admin_client(cli: &Cli) -> AdminClient {
+    client_of(cli, admin_settings(&config_path(cli)).unwrap_or_default())
+}
+
+/// The client of the daemon whose `[admin]` table is `admin`, see
+/// [`admin_client`].
+fn client_of(cli: &Cli, admin: Admin) -> AdminClient {
     let socket = admin
         .socket
         .as_ref()
@@ -75,7 +143,16 @@ pub(crate) fn admin_client(cli: &Cli) -> AdminClient {
 
 /// Runs a client command.
 pub(crate) async fn execute(cli: &Cli, command: Command) -> Result<(), String> {
-    let client = admin_client(cli);
+    // Commands that only read the file report its errors themselves.
+    match command {
+        Command::Validate => return validate(&config_path(cli)),
+        Command::Policies => {
+            policies();
+            return Ok(());
+        }
+        _ => {}
+    }
+    let client = admin_client(cli)?;
 
     match command {
         Command::Run
@@ -95,13 +172,9 @@ pub(crate) async fn execute(cli: &Cli, command: Command) -> Result<(), String> {
         Command::Upgrade => upgrade(cli, &client).await,
         Command::Status { json } => status(&client, json).await,
         Command::Top { interval, count } => crate::top::run(&client, interval, count).await,
-        Command::Validate => validate(&config_path(cli)),
+        Command::Validate | Command::Policies => unreachable!("handled above"),
         Command::Cert(CertCommand::List { json }) => cert_list(&client, json).await,
         Command::Cert(CertCommand::Reload) => cert_reload(&client).await,
-        Command::Policies => {
-            policies();
-            Ok(())
-        }
         Command::Upstream(command) => upstream(cli, &client, command).await,
         Command::Pool(command) => pool(cli, &client, command).await,
         Command::Service(command) => service(cli, &client, command).await,
@@ -493,13 +566,9 @@ async fn config_show(cli: &Cli, client: &AdminClient, json: bool) -> Result<(), 
         Ok(config) => config,
         Err(ClientError::Unreachable(_)) => {
             let path = editable_config(cli, client).await;
-            let mut config = rxh_server::load_config(&path).map_err(|err| err.to_string())?;
+            let config = rxh_server::load_config(&path).map_err(|err| err.to_string())?;
             // The secrets the daemon masks in `GET /config`.
-            config.admin.redact();
-            if let Some(dns) = &mut config.acme.dns {
-                dns.redact();
-            }
-            serde_json::to_value(config).map_err(|err| err.to_string())?
+            rxh_server::masked_config(&config).map_err(|err| err.to_string())?
         }
         Err(err) => return Err(err.to_string()),
     };
@@ -942,17 +1011,51 @@ serve = "/srv/www"
         let local = dir.path().join("rxh.toml");
         let system = dir.path().join("etc-rxh.toml");
         let given = Path::new("given.toml");
-        let path = |config| config_path_in(config, &local, Some(&system));
+        let path = |config| config_path_in(config, &local, Some(&system)).used;
+        let ignored = |config| config_path_in(config, &local, Some(&system)).ignored;
 
         // Neither exists: the local file, to be created.
         assert_eq!(path(None), local);
+        assert_eq!(ignored(None), None);
         std::fs::write(&system, "").expect("write");
         assert_eq!(path(None), system);
+        assert_eq!(ignored(None), None);
         std::fs::write(&local, "").expect("write");
         assert_eq!(path(None), local, "the directory wins");
+        assert_eq!(
+            ignored(None),
+            Some(system.clone()),
+            "and the service file is named"
+        );
         assert_eq!(path(Some(given)), given, "--config wins");
+        assert_eq!(ignored(Some(given)), None, "a file given is no surprise");
         std::fs::remove_file(&local).expect("remove");
-        assert_eq!(config_path_in(None, &local, None), local);
+        assert_eq!(config_path_in(None, &local, None).used, local);
+    }
+
+    #[test]
+    fn admin_settings_report_a_broken_file_and_default_a_missing_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rxh.toml");
+        assert_eq!(
+            admin_settings(&path).expect("missing file").listen,
+            Admin::default().listen
+        );
+
+        std::fs::write(&path, "[admin\nlisten = 1").expect("write");
+        let err = admin_settings(&path).expect_err("unparseable file");
+        assert!(err.contains("rxh.toml"), "{err}");
+
+        // A secret of the daemon does not keep the CLI from its address.
+        std::fs::write(
+            &path,
+            "[admin]\nlisten = \"127.0.0.1:2999\"\ntoken = \"{env.RXH_TEST_UNSET_TOKEN}\"\n\
+             [[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"{env.RXH_TEST_UNSET}\"\n",
+        )
+        .expect("write");
+        let admin = admin_settings(&path).expect("placeholders without values");
+        assert_eq!(admin.listen.to_string(), "127.0.0.1:2999");
+        assert_eq!(admin.token, None, "a placeholder is not a token");
     }
 
     #[test]

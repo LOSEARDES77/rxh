@@ -151,6 +151,76 @@ fn the_service_writes_its_configuration_and_shares_the_socket_with_a_group() {
     );
 }
 
+/// The sandbox of the service beyond the file system: `systemd-analyze
+/// security` rates it 2.7 instead of 6.5.
+#[test]
+fn the_service_is_sandboxed() {
+    let service = fs::read_to_string(dist("rxh.service")).unwrap();
+    for line in [
+        "PrivateTmp=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectControlGroups=yes",
+        "ProtectProc=invisible",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+        "SystemCallFilter=@system-service",
+        "SystemCallArchitectures=native",
+        "RestrictNamespaces=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        // Not 0077: the group rxh reads what the daemon writes.
+        "UMask=0027",
+        "TimeoutStopSec=90s",
+    ] {
+        assert!(service.contains(&format!("\n{line}\n")), "{line}");
+    }
+}
+
+/// Every image binds ports below 1024 as UID 65532 through the file
+/// capability, and the binary of the packages has none.
+#[test]
+fn image_binaries_may_bind_privileged_ports() {
+    let dockerfile = fs::read_to_string(dist("Dockerfile")).unwrap();
+    let stages: Vec<&str> = dockerfile.split("\nFROM ").skip(1).collect();
+    let stage = |name: &str| {
+        stages
+            .iter()
+            .find(|stage| {
+                stage
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .ends_with(&format!(" AS {name}"))
+            })
+            .unwrap_or_else(|| panic!("no stage {name}"))
+    };
+    for (build, capable) in [("build-gnu", "/out/rxh"), ("build-musl", "/out/image/rxh")] {
+        assert!(
+            stage(build).contains(&format!("setcap cap_net_bind_service=+ep {capable}")),
+            "{build}"
+        );
+    }
+    for (image, copied) in [
+        (
+            "debian",
+            "COPY --from=build-gnu /out/rxh /usr/local/bin/rxh",
+        ),
+        (
+            "distroless",
+            "COPY --from=build-gnu /out/rxh /usr/local/bin/rxh",
+        ),
+        (
+            "alpine",
+            "COPY --from=build-musl /out/image/rxh /usr/local/bin/rxh",
+        ),
+    ] {
+        assert!(stage(image).contains(copied), "{image}");
+        assert!(stage(image).contains("USER 65532:65532"), "{image}");
+    }
+    assert!(stage("musl-binary").contains("COPY --from=build-musl /out/rxh /rxh"));
+}
+
 #[test]
 fn package_configuration_runs_only_the_admin_api() {
     let output = rxh_validate(&dist("rxh.toml"));

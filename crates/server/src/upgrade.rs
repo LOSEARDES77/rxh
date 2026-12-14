@@ -18,16 +18,20 @@
 //! connection is refused and the backlog is never dropped. If the new process
 //! exits before it is ready the pipe closes without the byte and the old one
 //! keeps serving. Linux only.
+//!
+//! Refused when the process runs as PID 1, as in a container without an
+//! init: the kernel kills every process of the namespace when PID 1 exits,
+//! the new one included.
 
 #[cfg(target_os = "linux")]
-pub use linux::is_upgrade;
+pub(crate) use linux::{Lease, lease, ready, spawn, take};
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Lease, handed_over, lease, ready, spawn, take};
+pub use linux::{handed_over, is_upgrade};
 
 #[cfg(not(target_os = "linux"))]
-pub use other::is_upgrade;
+pub(crate) use other::{Lease, lease, ready, spawn};
 #[cfg(not(target_os = "linux"))]
-pub(crate) use other::{Lease, handed_over, lease, ready, spawn};
+pub use other::{handed_over, is_upgrade};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -92,9 +96,11 @@ mod linux {
         env::var_os(ENV).is_some()
     }
 
-    /// Whether the new process took over, so what it now owns (the admin
-    /// socket file) must be left alone on the way out.
-    pub(crate) fn handed_over() -> bool {
+    /// Whether a new process took over in a hot binary upgrade, so what it
+    /// now owns (the admin socket and PID files) must be left alone on the
+    /// way out.
+    #[must_use]
+    pub fn handed_over() -> bool {
         HANDED_OVER.load(Ordering::Relaxed)
     }
 
@@ -170,6 +176,7 @@ mod linux {
     /// sockets. Returns the process ID and a blocking wait for the outcome,
     /// which must run: it reaps a process that fails.
     pub(crate) fn spawn() -> io::Result<(u32, impl FnOnce() -> Result<(), String> + Send)> {
+        refuse_init(std::process::id())?;
         let mut arguments = env::args_os();
         let program = arguments
             .next()
@@ -228,6 +235,18 @@ mod linux {
         }))
     }
 
+    /// Fails when `pid` is 1: once this process exits, the kernel kills
+    /// every process of its PID namespace, the new one too.
+    fn refuse_init(pid: u32) -> io::Result<()> {
+        if pid == 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "running as PID 1 (a container): restart the container instead",
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     mod tests {
         use std::net::TcpListener;
@@ -268,6 +287,13 @@ mod linux {
         }
 
         #[test]
+        fn pid_1_refuses_to_upgrade() {
+            let err = refuse_init(1).expect_err("PID 1 dying kills the new process");
+            assert!(err.to_string().contains("restart the container"), "{err}");
+            assert!(refuse_init(2).is_ok());
+        }
+
+        #[test]
         fn nothing_is_received_without_a_previous_process() {
             assert!(!is_upgrade());
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -295,7 +321,9 @@ mod other {
         false
     }
 
-    pub(crate) fn handed_over() -> bool {
+    /// Hot binary upgrades are Linux only.
+    #[must_use]
+    pub fn handed_over() -> bool {
         false
     }
 

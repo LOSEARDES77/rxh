@@ -17,16 +17,20 @@ pub(crate) enum DaemonSignal {
 
 /// Forks into the background, writing the PID file and redirecting output to
 /// `log_file`. Must run before the Tokio runtime starts, while the process
-/// has a single thread.
+/// has a single thread. Returns, in the daemon, the pipe to write one byte
+/// to once it serves ([`rxh_server::Daemon::notify_ready`]).
 ///
 /// The PID file is locked here, in the foreground, so a second daemon with
 /// the same PID file fails with a visible error; the daemon keeps the lock
 /// until it exits. The PID is written before this process exits.
+///
+/// The foreground process waits for that byte and exits with success. If
+/// the daemon exits first it returns the error the daemon logged.
 #[cfg(unix)]
-pub(crate) fn daemonize(pid_file: &Path, log_file: &Path) -> io::Result<()> {
+pub(crate) fn daemonize(pid_file: &Path, log_file: &Path) -> io::Result<fs::File> {
     use std::fs::TryLockError;
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::process;
 
     for path in [pid_file, log_file] {
@@ -54,8 +58,12 @@ pub(crate) fn daemonize(pid_file: &Path, log_file: &Path) -> io::Result<()> {
         TryLockError::Error(err) => err,
     })?;
     let null = OpenOptions::new().read(true).open("/dev/null")?;
+    let logged_before = log.metadata()?.len();
+    // Close-on-exec: a new process of a hot upgrade does not get it.
+    let (mut ready, ready_writer) = io::pipe()?;
 
     if let Some(child) = fork()? {
+        drop(ready_writer);
         let mut status = 0;
         // SAFETY: `status` is a valid out pointer and `child` is our child.
         if unsafe { libc::waitpid(child, &mut status, 0) } < 0 {
@@ -64,8 +72,20 @@ pub(crate) fn daemonize(pid_file: &Path, log_file: &Path) -> io::Result<()> {
         if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
             return Err(io::Error::other("the background process failed to start"));
         }
-        process::exit(0);
+        // One byte once the daemon serves; end of file when it exits first.
+        let mut byte = [0; 1];
+        if ready.read(&mut byte)? == 1 {
+            process::exit(0);
+        }
+        // Nobody holds it any more.
+        let _ = fs::remove_file(pid_file);
+        return Err(io::Error::other(format!(
+            "the daemon stopped while starting: {} (log {})",
+            last_error(log_file, logged_before),
+            log_file.display()
+        )));
     }
+    drop(ready);
 
     // First child: leave the terminal's session, then fork again so the
     // daemon is not a session leader and never reacquires a terminal.
@@ -108,7 +128,25 @@ pub(crate) fn daemonize(pid_file: &Path, log_file: &Path) -> io::Result<()> {
     // The lock lasts as long as the descriptor stays open: keep it for the
     // daemon's lifetime. It is close-on-exec, like every std file.
     std::mem::forget(pid);
-    Ok(())
+    // A copy stays open until the process exits, after `main` logged why:
+    // the foreground process reads the log on end of file.
+    std::mem::forget(ready_writer.try_clone()?);
+    Ok(fs::File::from(OwnedFd::from(ready_writer)))
+}
+
+/// The last error line `log_file` got after its first `from` bytes: the one
+/// `main` writes when the daemon fails.
+#[cfg(unix)]
+fn last_error(log_file: &Path, from: u64) -> String {
+    let text = fs::read(log_file).unwrap_or_default();
+    let start = usize::try_from(from).unwrap_or(usize::MAX).min(text.len());
+    let written = String::from_utf8_lossy(&text[start..]);
+    let mut lines = written.lines().rev().map(str::trim);
+    let errors = lines.clone().find_map(|line| line.strip_prefix("rxh: "));
+    errors
+        .or_else(|| lines.find(|line| !line.is_empty()))
+        .unwrap_or("no error was logged")
+        .to_owned()
 }
 
 /// Makes the PID file name this process once the daemon it replaces (hot
@@ -154,15 +192,18 @@ fn fork() -> io::Result<Option<libc::pid_t>> {
 
 /// Background mode needs `fork`, which only exists on Unix.
 #[cfg(not(unix))]
-pub(crate) fn daemonize(_pid_file: &Path, _log_file: &Path) -> io::Result<()> {
+pub(crate) fn daemonize(_pid_file: &Path, _log_file: &Path) -> io::Result<fs::File> {
     Err(io::Error::other(
         "`rxh start` is only supported on unix, use `rxh run` with a service manager",
     ))
 }
 
-/// Sends `signal` to the process in `pid_file`.
+/// Sends `signal` to the process in `pid_file`, if a daemon still holds the
+/// lock on the file: else the PID may name any process by now.
 #[cfg(unix)]
 pub(crate) fn signal(pid_file: &Path, signal: DaemonSignal) -> io::Result<i32> {
+    use std::fs::TryLockError;
+
     let text = fs::read_to_string(pid_file)?;
     let pid: i32 = text.trim().parse().map_err(|err| {
         io::Error::new(
@@ -175,6 +216,18 @@ pub(crate) fn signal(pid_file: &Path, signal: DaemonSignal) -> io::Result<i32> {
             io::ErrorKind::InvalidData,
             format!("bad PID {pid} in {}", pid_file.display()),
         ));
+    }
+
+    // A shared lock is refused while the daemon holds its exclusive one.
+    match fs::File::open(pid_file)?.try_lock_shared() {
+        Err(TryLockError::WouldBlock) => {}
+        Ok(()) => {
+            return Err(io::Error::other(format!(
+                "stale PID file {}: no rxh daemon holds it, so process {pid} was not signalled",
+                pid_file.display()
+            )));
+        }
+        Err(TryLockError::Error(err)) => return Err(err),
     }
 
     let raw = match signal {
@@ -237,15 +290,53 @@ mod tests {
         }
     }
 
+    /// Locks `path` as the daemon does, for as long as the result lives.
+    fn hold(path: &Path) -> fs::File {
+        let file = fs::File::open(path).expect("open");
+        file.try_lock().expect("lock");
+        file
+    }
+
     #[test]
-    fn stale_pid_reports_the_kill_error() {
+    fn a_gone_process_reports_the_kill_error() {
         let mut child = Command::new("true").spawn().expect("spawn");
         let pid = child.id();
         child.wait().expect("wait");
         let (_dir, path) = pid_file(&pid.to_string());
+        let _lock = hold(&path);
 
         let err = signal(&path, DaemonSignal::Terminate).expect_err("process is gone");
         assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[test]
+    fn a_pid_file_no_daemon_holds_is_stale() {
+        let mut child = Command::new("sleep").arg("30").spawn().expect("spawn");
+        let (_dir, path) = pid_file(&child.id().to_string());
+
+        let err = signal(&path, DaemonSignal::Terminate).expect_err("unlocked file");
+        assert!(err.to_string().contains("stale PID file"), "{err}");
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "the process must not be signalled"
+        );
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+    }
+
+    #[test]
+    fn the_log_tells_why_the_daemon_stopped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("rxh.log");
+        fs::write(&log, "rxh: an older failure\nMain => Starting\n").expect("write");
+        let from = fs::metadata(&log).expect("metadata").len();
+        assert_eq!(last_error(&log, from), "no error was logged");
+        fs::write(
+            &log,
+            "rxh: an older failure\nMain => Starting\nrxh: IO error: Address in use\n\n",
+        )
+        .expect("write");
+        assert_eq!(last_error(&log, from), "IO error: Address in use");
     }
 
     #[test]
@@ -273,6 +364,7 @@ mod tests {
             }
             let mut child = command.spawn().expect("spawn");
             let (_dir, path) = pid_file(&format!("{}\n", child.id()));
+            let _lock = hold(&path);
 
             let pid = signal(&path, daemon_signal).expect("signal sent");
             assert_eq!(u32::try_from(pid).expect("positive"), child.id());

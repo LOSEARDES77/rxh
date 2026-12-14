@@ -23,7 +23,7 @@ pub(crate) fn execute(cli: &Cli, command: UserCommand) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|err| err.to_string())?;
-    let client = commands::admin_client(cli);
+    let client = commands::lenient_admin_client(cli);
     if let Some(daemon) = runtime.block_on(commands::daemon_config(&client))?
         && commands::runs_on(cli, &daemon)
     {

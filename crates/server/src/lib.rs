@@ -69,4 +69,4 @@ pub use rxh_core::{VERSION, config, pool};
 pub use secret::masked_config;
 pub use server::{Replica, Server, ShutdownState, State};
 pub use tls::CertResolver;
-pub use upgrade::is_upgrade;
+pub use upgrade::{handed_over, is_upgrade};

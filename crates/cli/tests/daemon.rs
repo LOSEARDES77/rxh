@@ -970,6 +970,10 @@ async fn start_reload_and_stop_through_the_pid_file() {
     }
     assert!(!is_alive(pid), "daemon exited on SIGTERM");
     assert!(try_get(web).await.is_none(), "listener closed");
+    assert!(
+        !dir.join("run/nested/rxh.pid").exists(),
+        "the daemon removes its PID file on the way out"
+    );
 
     // The daemon's output went to the log file.
     let log = std::fs::read_to_string(dir.join("logs/rxh.log")).expect("log file");
@@ -1214,7 +1218,7 @@ async fn cert_commands_list_and_reload() {
 }
 
 #[test]
-fn config_show_without_a_daemon_masks_the_admin_secrets() {
+fn config_show_without_a_daemon_masks_the_secrets() {
     let directory = tempfile::tempdir().expect("temp dir");
     let dir = directory.path();
     let admin = free_address();
@@ -1224,19 +1228,27 @@ fn config_show_without_a_daemon_masks_the_admin_secrets() {
             "[admin]\nlisten = \"{admin}\"\ntoken = \"file-token-0123456789\"\n\
              public_url = \"http://{admin}\"\n\
              [admin.oidc]\nissuer = \"https://id.example.com/\"\nclient_id = \"rxh\"\n\
-             client_secret = \"oidc-client-secret\"\n"
+             client_secret = \"oidc-client-secret\"\n\
+             [upstream.sticky]\nbackends = [\"127.0.0.1:1\"]\npolicy = \"cookie\"\n\
+             secret = \"cookie-secret\"\n\
+             health = {{ uri = \"/up\", headers = {{ Authorization = \"Bearer {{file.probe}}\" }} }}\n"
         ),
     )
     .expect("write");
+    std::fs::write(dir.join("probe"), "probe-credential\n").expect("write");
     // Nothing listens on `admin`: the command reads the file.
     for args in [&["config", "show"][..], &["config", "show", "--json"]] {
         let shown = assert_success(&rxh_bare(dir, args));
         assert!(shown.contains("id.example.com/"), "{shown}");
         assert!(shown.contains("***"), "{shown}");
-        assert!(
-            !shown.contains("file-token-0123456789") && !shown.contains("oidc-client-secret"),
-            "{shown}"
-        );
+        for secret in [
+            "file-token-0123456789",
+            "oidc-client-secret",
+            "cookie-secret",
+            "probe-credential",
+        ] {
+            assert!(!shown.contains(secret), "{secret}: {shown}");
+        }
     }
 }
 
@@ -2668,5 +2680,118 @@ fn a_socket_in_a_directory_this_user_may_not_search_says_how_to_get_access() {
         std::fs::read_to_string(directory.path().join("rxh.toml")).expect("read"),
         config,
         "the files are not edited"
+    );
+}
+
+/// A `sleep 30` that is killed when dropped.
+#[cfg(unix)]
+fn bystander() -> Daemon {
+    Daemon(Command::new("sleep").arg("30").spawn().expect("sleep runs"))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pid_file_no_daemon_holds_is_not_signalled() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    std::fs::write(dir.join("rxh.toml"), "[admin]\nenabled = false\n").expect("write");
+    let mut bystander = bystander();
+    std::fs::write(dir.join("rxh.pid"), bystander.0.id().to_string()).expect("write");
+
+    // Nothing answers on the admin address, so the PID file is tried.
+    let unused_admin = free_address();
+    for command in ["stop", "reload", "upgrade"] {
+        let stderr = stderr_of(&rxh(dir, unused_admin, &[command, "--pid-file", "rxh.pid"]));
+        assert!(stderr.contains("stale PID file"), "{command}: {stderr}");
+    }
+    assert!(
+        bystander.0.try_wait().expect("try_wait").is_none(),
+        "the process named in the file is left alone"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_configuration_is_reported_instead_of_using_the_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    std::fs::write(dir.join("rxh.toml"), "[admin\nlisten = 1\n").expect("write");
+    let mut bystander = bystander();
+    std::fs::write(dir.join("rxh.pid"), bystander.0.id().to_string()).expect("write");
+
+    for command in ["stop", "reload", "upgrade", "status"] {
+        let stderr = stderr_of(&rxh_bare(dir, &[command, "--pid-file", "rxh.pid"]));
+        assert!(stderr.starts_with("rxh: rxh.toml: "), "{command}: {stderr}");
+        assert!(stderr.contains("TOML parse error"), "{command}: {stderr}");
+    }
+    assert!(bystander.0.try_wait().expect("try_wait").is_none());
+
+    // `validate` still explains the file itself.
+    let stderr = stderr_of(&rxh_bare(dir, &["validate"]));
+    assert!(stderr.contains("TOML parse error"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn start_fails_when_the_daemon_cannot_listen() {
+    let squatter = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let busy = squatter.local_addr().expect("address");
+    let backend = free_address();
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    std::fs::write(
+        dir.join("rxh.toml"),
+        format!(
+            "[admin]\nenabled = false\n[[server]]\nlisten = \"{busy}\"\nforward = \"{backend}\"\n"
+        ),
+    )
+    .expect("write");
+
+    let output = rxh_bare(
+        dir,
+        &["start", "--pid-file", "rxh.pid", "--log-file", "rxh.log"],
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("the daemon stopped while starting"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&busy.to_string()), "{stderr}");
+    assert!(stderr.contains("rxh.log"), "{stderr}");
+    assert!(!dir.join("rxh.pid").exists(), "no daemon, no PID file");
+}
+
+#[test]
+fn run_names_the_configuration_file_it_uses() {
+    use std::io::{BufRead, BufReader};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let admin = free_address();
+    std::fs::write(
+        dir.join("rxh.toml"),
+        format!("[admin]\nlisten = \"{admin}\"\n"),
+    )
+    .expect("write");
+    let mut daemon = Daemon(
+        Command::new(RXH)
+            .current_dir(dir)
+            .env_remove("RXH_CONFIG")
+            .arg("run")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("daemon starts"),
+    );
+    let stdout = daemon.0.stdout.take().expect("stdout");
+    let first = BufReader::new(stdout)
+        .lines()
+        .next()
+        .expect("a line")
+        .expect("UTF-8");
+    let expected = dir.join("rxh.toml");
+    assert_eq!(
+        first,
+        format!("Main => Configuration file {}", expected.display())
     );
 }

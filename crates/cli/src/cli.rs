@@ -40,7 +40,9 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "ADDR", env = "RXH_INIT_ADMIN")]
     pub(crate) init_admin: Option<SocketAddr>,
 
-    /// PID file of a daemon started with `rxh start`.
+    /// PID file of a daemon started with `rxh start`, which locks it while it
+    /// runs and removes it on exit. `stop`, `reload` and `upgrade` use it
+    /// without the admin API, and refuse a file no daemon holds.
     #[arg(
         long,
         global = true,
@@ -58,7 +60,8 @@ pub(crate) enum Command {
     /// Run in the foreground (default).
     Run,
 
-    /// Start as a background daemon.
+    /// Start as a background daemon. Returns once it serves, or fails with
+    /// the error it logged.
     Start {
         /// Log file. Defaults to the PID file with a `.log` extension.
         #[arg(long, value_name = "FILE")]

@@ -28,7 +28,7 @@ fn main() -> ExitCode {
     let mut cli = Cli::parse();
 
     let result = match cli.command.take() {
-        None | Some(Command::Run) => run(&cli),
+        None | Some(Command::Run) => run(&cli, None),
         Some(Command::Start { log_file }) => start(&cli, log_file),
         Some(Command::FileServer {
             listen,
@@ -71,9 +71,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs the daemon in the foreground.
-fn run(cli: &Cli) -> Result<(), String> {
-    let path = commands::config_path(cli);
+/// Runs the daemon in the foreground. With `ready`, writes one byte to it
+/// once every listener is bound.
+fn run(cli: &Cli, ready: Option<fs::File>) -> Result<(), String> {
+    let commands::ConfigChoice {
+        used: path,
+        ignored,
+    } = commands::config_choice(cli);
     if let Some(listen) = cli.init_admin
         && first_run::write_if_missing(&path, listen)?
     {
@@ -82,12 +86,27 @@ fn run(cli: &Cli) -> Result<(), String> {
             path.display()
         );
     }
+    let shown = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+    println!("Main => Configuration file {}", shown.display());
+    if let Some(ignored) = ignored {
+        eprintln!(
+            "Main => Warning: {} is ignored, {} comes first; delete {} or set RXH_CONFIG \
+             (--config) to use the other one",
+            ignored.display(),
+            shown.display(),
+            shown.display()
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|err| err.to_string())?;
+    let mut daemon = rxh_server::Daemon::new(path);
+    if let Some(ready) = ready {
+        daemon = daemon.notify_ready(ready);
+    }
     runtime
-        .block_on(rxh_server::Daemon::new(path).run())
+        .block_on(daemon.run())
         .map_err(|err| err.to_string())
 }
 
@@ -243,7 +262,7 @@ fn start(cli: &Cli, log_file: Option<PathBuf>) -> Result<(), String> {
     // its output on the same log, and the admin address is busy on purpose.
     if rxh_server::is_upgrade() {
         process::take_over_pid_file(&cli.pid_file).map_err(|err| err.to_string())?;
-        return run(cli);
+        return run_background(cli, None);
     }
 
     // Fail in the foreground, where the user can see it, if another daemon
@@ -272,7 +291,17 @@ fn start(cli: &Cli, log_file: Option<PathBuf>) -> Result<(), String> {
         cli.pid_file.display(),
         log_file.display()
     );
-    process::daemonize(&cli.pid_file, &log_file).map_err(|err| err.to_string())?;
+    let ready = process::daemonize(&cli.pid_file, &log_file).map_err(|err| err.to_string())?;
 
-    run(cli)
+    run_background(cli, Some(ready))
+}
+
+/// [`run`] in the daemon `rxh start` made, which removes its PID file on the
+/// way out unless a new process took over (hot binary upgrade).
+fn run_background(cli: &Cli, ready: Option<fs::File>) -> Result<(), String> {
+    let outcome = run(cli, ready);
+    if !rxh_server::handed_over() {
+        let _ = fs::remove_file(&cli.pid_file);
+    }
+    outcome
 }

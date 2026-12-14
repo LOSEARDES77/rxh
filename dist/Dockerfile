@@ -11,11 +11,20 @@
 # Run:    docker run -p 80:80 -p 443:443 -p 81:81 -v rxh-data:/var/lib/rxh rxh
 #
 # Every variant runs as UID 65532 with /var/lib/rxh, owned by that user, as
-# working directory. The configuration is /etc/rxh/rxh.toml when mounted
-# there, else /var/lib/rxh/rxh.toml. When neither exists, the first run
+# working directory. The binary has the file capability
+# cap_net_bind_service, so it binds ports 80, 443 and 81 whatever
+# net.ipv4.ip_unprivileged_port_start is (--network host, Kubernetes,
+# Podman). With --cap-drop ALL add it back (--cap-add NET_BIND_SERVICE):
+# without it in the bounding set the binary does not start at all.
+#
+# The configuration is /var/lib/rxh/rxh.toml when it exists, else
+# /etc/rxh/rxh.toml when mounted there; the start logs the file used, and
+# warns when both exist. When neither exists, the first run
 # (RXH_INIT_ADMIN) writes /var/lib/rxh/rxh.toml with only the admin API on
 # https://0.0.0.0:81 and a self-signed certificate: create the first user
 # with the setup code of `docker logs` and add the servers on the dashboard.
+# To mount /etc/rxh/rxh.toml later, delete /var/lib/rxh/rxh.toml from the
+# volume, or set RXH_CONFIG=/etc/rxh/rxh.toml.
 # Mount a volume on /var/lib/rxh to keep the configuration, the users and
 # the certificates. Relative listener TLS files and static roots use the
 # working directory; ACME storage and users paths use the directory of the
@@ -36,25 +45,33 @@ COPY crates/server/ui/ ./
 RUN bun run build
 
 FROM rust:1-slim-bookworm AS build-gnu
-RUN rustup component add llvm-tools
-WORKDIR /src
-COPY . .
-COPY --from=ui /ui/dist crates/server/ui/dist
-ENV RXH_SKIP_UI_BUILD=1
-RUN bin=$(dist/pgo.sh) \
-    && mkdir -p /out/data \
-    && cp "$bin" /out/rxh
-
-FROM rust:1-alpine AS build-musl
-RUN apk add --no-cache musl-dev bash \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libcap2-bin \
+    && rm -rf /var/lib/apt/lists/* \
     && rustup component add llvm-tools
 WORKDIR /src
 COPY . .
 COPY --from=ui /ui/dist crates/server/ui/dist
 ENV RXH_SKIP_UI_BUILD=1
+# COPY --from keeps the capability (an extended attribute) in the images.
 RUN bin=$(dist/pgo.sh) \
     && mkdir -p /out/data \
-    && cp "$bin" /out/rxh
+    && cp "$bin" /out/rxh \
+    && setcap cap_net_bind_service=+ep /out/rxh
+
+FROM rust:1-alpine AS build-musl
+RUN apk add --no-cache musl-dev bash libcap-utils \
+    && rustup component add llvm-tools
+WORKDIR /src
+COPY . .
+COPY --from=ui /ui/dist crates/server/ui/dist
+ENV RXH_SKIP_UI_BUILD=1
+# The binary of the packages, /out/rxh, stays without the capability.
+RUN bin=$(dist/pgo.sh) \
+    && mkdir -p /out/data /out/image \
+    && cp "$bin" /out/rxh \
+    && cp "$bin" /out/image/rxh \
+    && setcap cap_net_bind_service=+ep /out/image/rxh
 
 FROM scratch AS musl-binary
 COPY --from=build-musl /out/rxh /rxh
@@ -70,7 +87,7 @@ ENTRYPOINT ["/usr/local/bin/rxh"]
 CMD ["run"]
 
 FROM alpine:3 AS alpine
-COPY --from=build-musl /out/rxh /usr/local/bin/rxh
+COPY --from=build-musl /out/image/rxh /usr/local/bin/rxh
 COPY --from=build-musl --chown=65532:65532 /out/data /var/lib/rxh
 ENV RXH_INIT_ADMIN=0.0.0.0:81
 EXPOSE 80 443 81

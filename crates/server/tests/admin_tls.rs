@@ -217,3 +217,23 @@ async fn a_missing_admin_certificate_stops_the_start_with_the_file_name() {
         "nothing listens after a failed start"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_admin_certificate_is_served_without_a_reload() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let first = write_certificate(dir.path());
+    let (config_path, admin) = write_config(dir.path());
+    let _daemon = util::admin::start(&config_path, admin).await;
+    assert_eq!(served(admin, &[&first]).await, first);
+
+    let second = write_certificate(dir.path());
+    let both = [&first, &second];
+    // The files are checked every 5 seconds.
+    for _ in 0..150 {
+        if served(admin, &both).await == second {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the new admin certificate was not served within 15 seconds");
+}
