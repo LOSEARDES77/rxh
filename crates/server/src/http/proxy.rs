@@ -2,6 +2,7 @@
 //! response back and feeds passive health checks.
 
 use std::mem;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -258,6 +259,8 @@ pub(crate) async fn forward(
     let mut retry_permit: Option<RetryPermit> = None;
     // A request is hedged once, on its first attempt.
     let mut hedge_delay = settings.hedge_delay;
+    // Backends the request failed on, passed over by its retries.
+    let mut tried: Vec<Arc<Upstream>> = Vec::new();
 
     // Loops for retries, and when a pooled connection turned out to be closed
     // before the request was written, which is safe for any method.
@@ -270,10 +273,11 @@ pub(crate) async fn forward(
             secure: site.tls,
         };
 
-        let dialed = upstream::connect_with_retries(
+        let dialed = upstream::connect_avoiding(
             &group.pool,
             &context,
             &mut retry_permit,
+            &mut tried,
             |upstream: Arc<Upstream>| async move {
                 transport.connect(upstream.address(), preface).await
             },
@@ -344,6 +348,7 @@ pub(crate) async fn forward(
                 selection
                     .upstream
                     .record_response(unwanted.status().as_u16(), started.elapsed());
+                tried.push(Arc::clone(&selection.upstream));
                 round_trip_retries -= 1;
                 tokio::time::sleep(settings.try_interval).await;
                 outgoing = rebuild(replay.as_ref().expect("guard checked replay"));
@@ -373,6 +378,7 @@ pub(crate) async fn forward(
                         if in_budget(round_trip_retries)
                             && group.pool.allow_retry(&mut retry_permit) =>
                     {
+                        tried.push(Arc::clone(&selection.upstream));
                         round_trip_retries -= 1;
                         tokio::time::sleep(settings.try_interval).await;
                         outgoing = rebuild(head);
@@ -543,14 +549,12 @@ impl Exchange<'_> {
         context: &SelectContext<'_>,
         first: &Arc<Upstream>,
     ) -> Option<(Selection, RequestGuard)> {
-        let pool = &self.group.pool;
-        for _ in 0..pool.upstreams().len() {
-            let acquired = pool.try_acquire(context)?;
-            if !Arc::ptr_eq(&acquired.0.upstream, first) {
-                return Some(acquired);
-            }
-        }
-        None
+        let acquired = self
+            .group
+            .pool
+            .try_acquire_avoiding(context, slice::from_ref(first))?;
+        // The pool falls back to `first` when no other backend is available.
+        (!Arc::ptr_eq(&acquired.0.upstream, first)).then_some(acquired)
     }
 }
 
