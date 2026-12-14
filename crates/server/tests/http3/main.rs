@@ -210,9 +210,12 @@ fn get_request() -> Request<Bytes> {
         .unwrap()
 }
 
-/// Writes `config` and an `[admin]` table on `admin` to `path`.
+/// Writes `config` and an `[admin]` table on `admin` to `path`, with the
+/// HTTP to HTTPS redirect of the TLS servers on a free port instead of 80.
 fn write_config(path: &Path, admin: SocketAddr, config: &str) {
-    let text = format!("{config}\n[admin]\nlisten = \"{admin}\"\n");
+    let http_port = rxh_test_util::free_address().port();
+    let text =
+        format!("{config}\n[acme]\nhttp_port = {http_port}\n[admin]\nlisten = \"{admin}\"\n");
     std::fs::write(path, text).unwrap();
 }
 

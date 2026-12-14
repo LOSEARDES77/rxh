@@ -113,7 +113,8 @@ async fn hsts_is_sent_over_tls() {
     let address = free_address();
     util::spawn(&format!(
         "[[server]]\nlisten = \"{address}\"\nforward = \"{backend}\"\n\
-         security_headers = \"strict\"\ntls = {{ cert = {cert:?}, key = {key:?} }}"
+         security_headers = \"strict\"\nhttps_redirect = false\n\
+         tls = {{ cert = {cert:?}, key = {key:?} }}"
     ));
 
     let mut roots = RootCertStore::empty();

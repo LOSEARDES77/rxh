@@ -85,7 +85,9 @@ async fn sni_selects_the_certificate() {
 
     util::spawn(&format!(
         "[[server]]\nlisten = \"{address}\"\nhost = \"a.test\"\nforward = \"{a}\"\n{tls_a}\n\
-         [[server]]\nlisten = \"{address}\"\nhost = \"b.test\"\nforward = \"{b}\"\n{tls_b}\n"
+         https_redirect = false\n\
+         [[server]]\nlisten = \"{address}\"\nhost = \"b.test\"\nforward = \"{b}\"\n{tls_b}\n\
+         https_redirect = false\n"
     ));
 
     // Only the b.test certificate is trusted, so the handshake fails unless

@@ -3239,7 +3239,7 @@
           ]
         },
         "response_header_timeout": {
-          "description": "Time from sending a request to receiving the response headers\nbefore the client gets `504` (Caddy `response_header_timeout`).",
+          "description": "Time from sending a request to receiving the response headers\nbefore the client gets `504` (Caddy `response_header_timeout`). 60\nseconds by default, like Nginx `proxy_read_timeout`.",
           "anyOf": [
             {
               "$ref": "#/definitions/Duration"
@@ -3247,7 +3247,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": "1m"
         },
         "retries": {
           "description": "Extra attempts after a failed connection (Caddy `lb_retries`).",

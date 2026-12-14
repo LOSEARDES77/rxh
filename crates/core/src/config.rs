@@ -851,10 +851,18 @@ impl Config {
 
     /// Returns this configuration plus one plain `http` server per TLS
     /// server that redirects HTTP to HTTPS (`https_redirect`, on by default
-    /// with `tls = "auto"`). It listens on the addresses of the TLS server
-    /// with the port replaced by `[acme] http_port`, shares them with the
-    /// plain `http` servers already there (whose routes go first) and
-    /// answers `308` to `https://{host}{uri}`.
+    /// for every `http` server with `tls`). It listens on the addresses of
+    /// the TLS server with the port replaced by `[acme] http_port`, shares
+    /// them with the plain `http` servers already there (whose routes go
+    /// first) and answers `308` to `https://{host}{uri}`.
+    ///
+    /// The redirect server takes only the hosts, connection limits,
+    /// timeouts, `trusted_proxies`, `proxy_protocol_in` and `groups` of the
+    /// TLS server: no authentication, rate limit, IP or country list, CORS,
+    /// header or error page runs before the redirect. Where a plain server
+    /// already listens on one of its addresses, it takes the
+    /// `proxy_protocol_in` and `max_connections_per_ip` of that server, which
+    /// must be the same on a shared socket.
     ///
     /// Nothing is added while a TLS or `tcp` server uses `http_port`, nor
     /// for listen addresses with port 0.
@@ -865,9 +873,7 @@ impl Config {
             return config;
         }
         for server in &self.servers {
-            let enabled = server
-                .https_redirect
-                .unwrap_or(server.tls == Some(Tls::Auto));
+            let enabled = server.https_redirect.unwrap_or(true);
             if !enabled || server.tls.is_none() || server.protocol != Protocol::Http {
                 continue;
             }
@@ -888,15 +894,56 @@ impl Config {
             } else {
                 format!("https://{{host}}:{https_port}{{uri}}")
             };
+            // ponytail: settings of the first plain server (redirects added
+            // before included) sharing any of the addresses; per-address
+            // redirect servers if they ever differ.
+            let (max_connections_per_ip, proxy_protocol_in) = config
+                .servers
+                .iter()
+                .find(|plain| {
+                    plain.protocol == Protocol::Http
+                        && plain.tls.is_none()
+                        && plain.listen.iter().any(|address| listen.contains(address))
+                })
+                .map_or(
+                    (server.max_connections_per_ip, server.proxy_protocol_in),
+                    |plain| (plain.max_connections_per_ip, plain.proxy_protocol_in),
+                );
+            // Every field is listed: a new one must be thought about here.
             config.servers.push(Server {
                 listen,
+                protocol: Protocol::Http,
                 patterns: vec![Pattern::new(Action::Redirect(Redirect { to, status: 308 }))],
+                host: server.host.clone(),
+                max_connections: server.max_connections,
                 name: None,
                 tls: None,
+                groups: server.groups.clone(),
                 client_auth: None,
                 tls_options: None,
+                http3: None,
                 https_redirect: None,
-                ..server.clone()
+                http2: server.http2,
+                trusted_proxies: server.trusted_proxies.clone(),
+                ip_allow: Vec::new(),
+                ip_deny: Vec::new(),
+                country_allow: Vec::new(),
+                country_deny: Vec::new(),
+                rate_limit: None,
+                basic_auth: None,
+                forward_auth: None,
+                security_headers: None,
+                cors: None,
+                error_pages: BTreeMap::new(),
+                max_connections_per_ip,
+                proxy_protocol: None,
+                proxy_protocol_in,
+                match_timeout: server.match_timeout,
+                udp_idle_timeout: server.udp_idle_timeout,
+                read_header_timeout: server.read_header_timeout,
+                idle_timeout: server.idle_timeout,
+                stream_timeout: server.stream_timeout,
+                stream_close_delay: server.stream_close_delay,
             });
         }
         config
@@ -1809,8 +1856,8 @@ pub struct Server {
     pub http3: Option<bool>,
 
     /// Redirects plain HTTP requests for this TLS server to HTTPS, see
-    /// [`Config::with_https_redirects`]. Unset means on with `tls = "auto"`
-    /// and off otherwise.
+    /// [`Config::with_https_redirects`]. Unset means on for every `http`
+    /// server with `tls`, like Caddy; `false` turns it off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub https_redirect: Option<bool>,
 
@@ -1901,7 +1948,8 @@ pub struct Server {
     pub read_header_timeout: Option<Duration>,
 
     /// Idle time after which a keep-alive HTTP connection or a `tcp`
-    /// connection is closed.
+    /// connection is closed. Unset means 5 minutes on `http` servers (see
+    /// [`Server::http_idle_timeout`]) and no limit on `tcp` servers.
     #[serde(skip_serializing_if = "Option::is_none", with = "duration::option")]
     #[schemars(with = "Option<DurationSchema>")]
     pub idle_timeout: Option<Duration>,
@@ -1919,6 +1967,14 @@ pub struct Server {
 }
 
 impl Server {
+    /// Idle time after which an HTTP connection without a request in flight
+    /// is closed, HTTP/1, HTTP/2 and HTTP/3 alike: `idle_timeout`, or 5
+    /// minutes like Caddy.
+    #[must_use]
+    pub fn http_idle_timeout(&self) -> Duration {
+        self.idle_timeout.unwrap_or(default::HTTP_IDLE_TIMEOUT)
+    }
+
     /// Whether this server answers HTTP/3: `http3` is not `false`, and it is
     /// an `http` server with `tls`, without `proxy_protocol_in`, whose
     /// `tls_options` allow TLS 1.3.
@@ -3280,9 +3336,10 @@ pub struct UpstreamGroup {
     pub dial_timeout: Duration,
 
     /// Time from sending a request to receiving the response headers
-    /// before the client gets `504` (Caddy `response_header_timeout`).
+    /// before the client gets `504` (Caddy `response_header_timeout`). 60
+    /// seconds by default, like Nginx `proxy_read_timeout`.
     #[serde(
-        default,
+        default = "default::response_header_timeout",
         with = "duration::option",
         skip_serializing_if = "Option::is_none"
     )]
@@ -3556,7 +3613,7 @@ impl UpstreamGroup {
             retry_budget: None,
             hedge_delay: None,
             dial_timeout: default::dial_timeout(),
-            response_header_timeout: None,
+            response_header_timeout: default::response_header_timeout(),
             read_timeout: None,
             write_timeout: None,
             h2c: false,
@@ -5666,6 +5723,12 @@ mod default {
 
     pub fn try_interval() -> Duration {
         Duration::from_millis(250)
+    }
+
+    pub const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+    pub fn response_header_timeout() -> Option<Duration> {
+        Some(Duration::from_secs(60))
     }
 
     pub fn dial_timeout() -> Duration {
@@ -8658,40 +8721,168 @@ serve = { root = ".", browse = false, hide = [".git"], precompressed = ["br"] }
              tls = \"auto\"\nforward = \"127.0.0.1:1\"\n\
              [[server]]\nlisten = \"10.0.0.1:8443\"\nhost = \"b.test\"\n{TLS_FILES}\n\
              https_redirect = true\nforward = \"127.0.0.1:1\"\n\
-             [[server]]\nlisten = \"10.0.0.1:9443\"\n{TLS_FILES}\nforward = \"127.0.0.1:1\"\n"
+             [[server]]\nlisten = \"10.0.0.1:9443\"\n{TLS_FILES}\nforward = \"127.0.0.1:1\"\n\
+             [[server]]\nlisten = \"10.0.0.1:7443\"\n{TLS_FILES}\nhttps_redirect = false\n\
+             forward = \"127.0.0.1:1\"\n"
         ))
         .unwrap();
         assert_eq!(
             config.servers.len(),
-            3,
+            4,
             "the parsed configuration is as written"
         );
 
         let effective = config.with_https_redirects();
-        // Automatic for `tls = "auto"`, explicit for b.test, none for the last.
-        assert_eq!(effective.servers.len(), 5);
+        // On by default for any tls, explicit for b.test, off for the last.
+        assert_eq!(effective.servers.len(), 7);
         let target = |server: &Server| match &server.patterns[0].action {
             Action::Redirect(redirect) => (redirect.to.clone(), redirect.status),
             other => panic!("expected a redirect, got {other:?}"),
         };
 
-        let auto = &effective.servers[3];
+        let auto = &effective.servers[4];
         let listen: Vec<String> = auto.listen.iter().map(SocketAddr::to_string).collect();
         assert_eq!(listen, ["10.0.0.1:80", "10.0.0.2:80"]);
         assert_eq!(auto.host, ["a.test"]);
         assert_eq!(auto.tls, None);
         assert_eq!(target(auto), (String::from("https://{host}{uri}"), 308));
 
-        let explicit = &effective.servers[4];
+        let explicit = &effective.servers[5];
         assert_eq!(explicit.listen[0].to_string(), "10.0.0.1:80");
         assert_eq!(explicit.host, ["b.test"]);
         assert_eq!(
             target(explicit),
             (String::from("https://{host}:8443{uri}"), 308)
         );
+        // Certificate files redirect by default too, like Caddy.
+        let files = &effective.servers[6];
+        assert_eq!(files.listen[0].to_string(), "10.0.0.1:80");
+        assert_eq!(
+            target(files),
+            (String::from("https://{host}:9443{uri}"), 308)
+        );
         effective
             .validate()
             .expect("the effective configuration is valid");
+    }
+
+    #[test]
+    fn https_redirect_runs_none_of_the_handlers_of_the_tls_server() {
+        let config = Config::from_toml(&format!(
+            "[[server]]\nlisten = \"10.0.0.1:443\"\nhost = \"a.test\"\n{TLS_FILES}\n\
+             name = \"site\"\ngroups = [\"team\"]\nmax_connections = 7\n\
+             trusted_proxies = [\"10.1.0.0/16\"]\nidle_timeout = \"9s\"\n\
+             basic_auth = {{ users = {{ bob = \"$2b$12$gy7i8SeTmMJhASGF0qP8AOC5Z4MtS8GfD3Vm9DlcQNsqkF2qdwBtO\" }} }}\n\
+             rate_limit = {{ rate = 1 }}\nip_allow = [\"10.2.0.0/16\"]\n\
+             ip_deny = [\"10.3.0.0/16\"]\ncors = {{ origins = [\"*\"] }}\n\
+             security_headers = \"strict\"\nerror_pages = {{ 404 = \"/x.html\" }}\n\
+             http3 = true\nforward = \"127.0.0.1:1\"\n"
+        ))
+        .unwrap();
+        let effective = config.with_https_redirects();
+        let redirect = &effective.servers[1];
+        assert_eq!(redirect.host, ["a.test"]);
+        assert_eq!(redirect.patterns.len(), 1);
+        assert!(matches!(redirect.patterns[0].action, Action::Redirect(_)));
+        // Connection settings and admin visibility carry over.
+        assert_eq!(redirect.max_connections, 7);
+        assert_eq!(redirect.groups, ["team"]);
+        assert_eq!(redirect.trusted_proxies.len(), 1);
+        assert_eq!(redirect.idle_timeout, Some(Duration::from_secs(9)));
+        // Nothing that answers before the redirect does.
+        assert!(
+            redirect.basic_auth.is_none(),
+            "would ask for passwords in clear"
+        );
+        assert!(redirect.rate_limit.is_none());
+        assert!(redirect.ip_allow.is_empty() && redirect.ip_deny.is_empty());
+        assert!(redirect.cors.is_none());
+        assert!(redirect.security_headers.is_none());
+        assert!(redirect.error_pages.is_empty());
+        assert_eq!((redirect.name.as_deref(), redirect.http3), (None, None));
+        effective
+            .validate()
+            .expect("the effective configuration is valid");
+    }
+
+    #[test]
+    fn https_redirect_shares_the_socket_of_a_plain_server() {
+        // Settings that must match on a shared socket come from the plain
+        // server, so an existing setup stays valid with the new default.
+        let config = Config::from_toml(&format!(
+            "[[server]]\nlisten = \"10.0.0.1:443\"\nhost = \"a.test\"\n{TLS_FILES}\n\
+             max_connections_per_ip = 5\nforward = \"127.0.0.1:1\"\n\
+             [[server]]\nlisten = \"10.0.0.1:80\"\nmax_connections_per_ip = 9\n\
+             forward = \"127.0.0.1:1\"\n"
+        ))
+        .unwrap();
+        let effective = config.with_https_redirects();
+        assert_eq!(effective.servers.len(), 3);
+        assert_eq!(effective.servers[2].max_connections_per_ip, Some(9));
+        effective
+            .validate()
+            .expect("the effective configuration is valid");
+
+        // Two TLS sites on one IP share one redirect socket.
+        let config = Config::from_toml(&format!(
+            "[[server]]\nlisten = \"10.0.0.1:443\"\nhost = \"a.test\"\n{TLS_FILES}\n\
+             max_connections_per_ip = 5\nforward = \"127.0.0.1:1\"\n\
+             [[server]]\nlisten = \"10.0.0.1:8443\"\nhost = \"b.test\"\n{TLS_FILES}\n\
+             max_connections_per_ip = 9\nproxy_protocol_in = true\n\
+             forward = \"127.0.0.1:1\"\n"
+        ))
+        .unwrap();
+        let effective = config.with_https_redirects();
+        assert_eq!(effective.servers.len(), 4);
+        effective
+            .validate()
+            .expect("the effective configuration is valid");
+    }
+
+    #[test]
+    fn http_idle_timeout_defaults_to_five_minutes() {
+        let config = Config::from_toml(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"127.0.0.1:1\"\n\
+             [[server]]\nlisten = \"127.0.0.1:0\"\nidle_timeout = \"7s\"\n\
+             forward = \"127.0.0.1:1\"\n\
+             [[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\n\
+             forward = \"127.0.0.1:1\"\n",
+        )
+        .unwrap();
+        let [http, set, tcp] = &config.servers[..] else {
+            panic!("three servers expected");
+        };
+        assert_eq!(http.http_idle_timeout(), Duration::from_secs(300));
+        assert_eq!(set.http_idle_timeout(), Duration::from_secs(7));
+        // tcp servers keep idle connections unless told otherwise.
+        assert_eq!(tcp.idle_timeout, None);
+    }
+
+    #[test]
+    fn response_header_timeout_defaults_to_60_seconds() {
+        let config = Config::from_toml(
+            "[upstream.named]\nbackends = [\"127.0.0.1:1\"]\n\
+             [upstream.set]\nbackends = [\"127.0.0.1:1\"]\nresponse_header_timeout = \"2s\"\n\
+             [[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"127.0.0.1:1\"\n\
+             [[server]]\nlisten = \"127.0.0.1:0\"\n\
+             forward = { backends = [\"127.0.0.1:1\"] }\n",
+        )
+        .unwrap();
+        let minute = Some(Duration::from_secs(60));
+        assert_eq!(config.upstreams["named"].response_header_timeout, minute);
+        assert_eq!(
+            config.upstreams["set"].response_header_timeout,
+            Some(Duration::from_secs(2))
+        );
+        for server in &config.servers {
+            let Action::Forward(Forward::Inline(group)) = &server.patterns[0].action else {
+                panic!("inline group expected");
+            };
+            assert_eq!(group.response_header_timeout, minute);
+        }
+        assert_eq!(UpstreamGroup::default().response_header_timeout, minute);
+        let again = Config::from_toml(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(again.upstreams["named"].response_header_timeout, minute);
     }
 
     #[test]

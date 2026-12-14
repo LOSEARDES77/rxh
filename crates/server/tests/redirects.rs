@@ -7,9 +7,10 @@ use std::path::Path;
 
 use bytes::Bytes;
 use http_body_util::Empty;
-use hyper::header::LOCATION;
+use hyper::header::{LOCATION, WWW_AUTHENTICATE};
 use hyper::{HeaderMap, Method, Request, StatusCode};
 use rxh_test_util::free_address;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 async fn get_host(address: SocketAddr, host: &str, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
@@ -161,11 +162,11 @@ async fn https_redirect_sends_plain_requests_to_the_tls_server() {
         )
     };
 
-    // Off by default with certificate files: nothing listens for HTTP.
-    util::spawn(&config(""));
+    // On by default with certificate files too; `false` turns it off.
+    util::spawn(&config("https_redirect = false"));
     assert!(TcpStream::connect(http).await.is_err());
 
-    util::spawn(&config("https_redirect = true"));
+    util::spawn(&config(""));
     let (status, headers, body) = get_host(http, "a.test", "/x/y?q=1").await;
     assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
     assert_eq!(
@@ -189,6 +190,80 @@ async fn https_redirect_sends_plain_requests_to_the_tls_server() {
         get_host(http, "other.test", "/").await.0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn https_redirect_answers_before_the_auth_and_rate_limit_of_the_tls_server() {
+    let backend = util::backend("secure").await;
+    let dir = tempfile::tempdir().unwrap();
+    let tls = tls_files(dir.path(), "a.test");
+    let https = free_address();
+    let http = SocketAddr::new(https.ip(), free_address().port());
+    util::spawn(&format!(
+        "[acme]\nhttp_port = {}\n\
+         [[server]]\nlisten = \"{https}\"\nhost = \"a.test\"\n{tls}\n\
+         basic_auth = {{ users = {{ bob = \"$2b$12$gy7i8SeTmMJhASGF0qP8AOC5Z4MtS8GfD3Vm9DlcQNsqkF2qdwBtO\" }} }}\n\
+         rate_limit = {{ rate = 1, per = \"1m\" }}\nforward = \"{backend}\"\n",
+        http.port()
+    ));
+
+    // No password asked for in clear text, and no request counted.
+    for _ in 0..3 {
+        let (status, headers, _) = get_host(http, "a.test", "/p?x=1").await;
+        assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+        assert!(headers.get(WWW_AUTHENTICATE).is_none(), "{headers:?}");
+        assert_eq!(
+            location(&headers),
+            format!("https://a.test:{}/p?x=1", https.port())
+        );
+    }
+}
+
+/// Sends a plain HTTP request to `address` and reads until it is closed.
+async fn plain_request(address: SocketAddr) -> String {
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .expect("request");
+    let mut answer = Vec::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read_to_end(&mut answer),
+    )
+    .await
+    .expect("closed within 3s");
+    // A reset after the answer is fine; what was read counts.
+    drop(read);
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test]
+async fn plain_http_on_a_tls_port_gets_a_400() {
+    let backend = util::backend("secure").await;
+    let dir = tempfile::tempdir().unwrap();
+    let tls = tls_files(dir.path(), "a.test");
+    let server = |protocol: &str| {
+        util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"{protocol}\"\n\
+             {tls}\nforward = \"{backend}\"\n"
+        ))[0]
+    };
+
+    let answer = plain_request(server("http")).await;
+    assert!(
+        answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "{answer:?}"
+    );
+    assert!(answer.contains("\r\nConnection: close\r\n"), "{answer:?}");
+    assert!(
+        answer.ends_with("\r\n\r\nClient sent an HTTP request to an HTTPS server.\n"),
+        "{answer:?}"
+    );
+
+    // A tcp server does not speak HTTP: the handshake just fails.
+    let answer = plain_request(server("tcp")).await;
+    assert!(!answer.starts_with("HTTP/"), "{answer:?}");
 }
 
 #[tokio::test]

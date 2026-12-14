@@ -5,7 +5,10 @@ mod util;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use hyper::StatusCode;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper::{Request, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rxh_test_util::{Fault, FlakyBackend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -52,6 +55,27 @@ async fn slow_backend_gets_a_504() {
         (status, &body[..]),
         (StatusCode::OK, rxh_test_util::SLOW_BODY.as_bytes())
     );
+}
+
+#[tokio::test]
+async fn backend_that_never_answers_gets_a_504() {
+    // Accepts and holds every connection without a byte of answer.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend = listener.local_addr().expect("address");
+    tokio::task::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = {{ backends = [\"{backend}\"], response_header_timeout = \"300ms\" }}"
+    ))[0];
+
+    let (status, _, _) = tokio::time::timeout(Duration::from_secs(3), util::get(proxy, "/"))
+        .await
+        .expect("answered within 3s");
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
 }
 
 #[tokio::test]
@@ -175,6 +199,40 @@ async fn idle_http_connections_are_closed_but_busy_ones_are_not() {
     let mut stream = TcpStream::connect(proxy).await.expect("connect");
     let elapsed = closed_within_3s(&mut stream).await;
     assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn idle_http2_connections_are_closed() {
+    let backend = util::backend("ok").await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nidle_timeout = \"200ms\"\nforward = \"{backend}\""
+    ))[0];
+
+    let stream = TcpStream::connect(proxy).await.expect("connect");
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(TokioIo::new(stream))
+        .await
+        .expect("h2c handshake");
+    let connection = tokio::task::spawn(connection);
+    let response = sender
+        .send_request(
+            Request::get("http://localhost/")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .expect("response");
+    let body = response.into_body().collect().await.expect("body");
+    assert_eq!(body.to_bytes(), "ok");
+
+    // No stream in flight: the proxy closes the connection.
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), connection)
+        .await
+        .expect("closed within 3s")
+        .expect("connection task")
+        .ok();
+    assert!(started.elapsed() >= Duration::from_millis(150));
 }
 
 /// Connects and sends nothing; the proxy must hang up on its own.

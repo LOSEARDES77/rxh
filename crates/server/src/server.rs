@@ -447,7 +447,7 @@ impl Server {
                         logger: Arc::clone(&logger),
                     },
                     read_header_timeout: server.read_header_timeout,
-                    idle_timeout: server.idle_timeout,
+                    idle_timeout: Some(server.http_idle_timeout()),
                     proxy_protocol_in: server.proxy_protocol_in,
                     trusted_proxies: server.trusted_proxies.clone(),
                     ip_allow,
@@ -899,50 +899,104 @@ async fn handle_connection(
         },
         None => None,
     };
+    // The first byte read and the handshake share one deadline.
+    let handshake_deadline = tokio::time::Instant::now()
+        + context
+            .read_header_timeout
+            .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
+    if context.tls.is_some() && matches!(context.handler, Handler::Http { .. }) {
+        let first = match buffer.first() {
+            Some(&first) => first,
+            None => {
+                let mut first = [0_u8; 1];
+                match tokio::time::timeout_at(handshake_deadline, stream.peek(&mut first)).await {
+                    Err(_) => {
+                        eprintln!("{log_name} => TLS handshake with {peer} timed out");
+                        return;
+                    }
+                    Ok(Ok(1)) => first[0],
+                    Ok(_) => return,
+                }
+            }
+        };
+        // A TLS record starts with a byte below 0x20, an HTTP method with a
+        // letter.
+        if first.is_ascii_uppercase() {
+            eprintln!("{log_name} => {peer}: plain HTTP on a TLS listener, answering 400");
+            reject_plain_http(stream).await;
+            return;
+        }
+    }
     let stream = Rewind::new(buffer, stream);
 
     match &context.tls {
-        Some(acceptor) => match tokio::time::timeout(
-            context
-                .read_header_timeout
-                .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT),
-            acceptor.accept(stream),
-        )
-        .await
-        {
-            Err(_) => eprintln!("{log_name} => TLS handshake with {peer} timed out"),
-            Ok(Ok(stream)) => {
-                let (_, connection) = stream.get_ref();
-                // A TLS-ALPN-01 validation ends with the handshake.
-                if connection.alpn_protocol() == Some(acme::TLS_ALPN_PROTOCOL) {
-                    return;
+        Some(acceptor) => {
+            match tokio::time::timeout_at(handshake_deadline, acceptor.accept(stream)).await {
+                Err(_) => eprintln!("{log_name} => TLS handshake with {peer} timed out"),
+                Ok(Ok(stream)) => {
+                    let (_, connection) = stream.get_ref();
+                    // A TLS-ALPN-01 validation ends with the handshake.
+                    if connection.alpn_protocol() == Some(acme::TLS_ALPN_PROTOCOL) {
+                        return;
+                    }
+                    let client_subject =
+                        connection.peer_certificates().and_then(tls::client_subject);
+                    let handshake = Detected {
+                        tls: true,
+                        sni: connection.server_name().map(str::to_owned),
+                        alpn: connection
+                            .alpn_protocol()
+                            .map(<[u8]>::to_vec)
+                            .into_iter()
+                            .collect(),
+                        ..Detected::default()
+                    };
+                    serve(
+                        stream,
+                        peer,
+                        local,
+                        &context,
+                        stop,
+                        Some(handshake),
+                        client_subject,
+                    )
+                    .await;
                 }
-                let client_subject = connection.peer_certificates().and_then(tls::client_subject);
-                let handshake = Detected {
-                    tls: true,
-                    sni: connection.server_name().map(str::to_owned),
-                    alpn: connection
-                        .alpn_protocol()
-                        .map(<[u8]>::to_vec)
-                        .into_iter()
-                        .collect(),
-                    ..Detected::default()
-                };
-                serve(
-                    stream,
-                    peer,
-                    local,
-                    &context,
-                    stop,
-                    Some(handshake),
-                    client_subject,
-                )
-                .await;
+                Ok(Err(err)) => eprintln!("{log_name} => TLS handshake with {peer} failed: {err}"),
             }
-            Ok(Err(err)) => eprintln!("{log_name} => TLS handshake with {peer} failed: {err}"),
-        },
+        }
         None => serve(stream, peer, local, &context, stop, None, None).await,
     }
+}
+
+/// Answers plain HTTP sent to the TLS listener of an `http` server with `400`
+/// and the text of Go and Caddy, then closes the connection.
+async fn reject_plain_http(mut stream: TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BODY: &str = "Client sent an HTTP request to an HTTPS server.\n";
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+        BODY.len()
+    );
+    // The request was only peeked: closing with it unread would reset the
+    // connection, and the client could lose the response. Read it away for
+    // a moment after the response.
+    let answer = async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.shutdown().await?;
+        let mut sink = [0_u8; 4096];
+        let mut budget: usize = 64 * 1024;
+        while budget > 0 {
+            match stream.read(&mut sink).await? {
+                0 => break,
+                read => budget = budget.saturating_sub(read),
+            }
+        }
+        io::Result::Ok(())
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), answer).await;
 }
 
 /// Runs the handler of `context` on an accepted (and maybe decrypted)
