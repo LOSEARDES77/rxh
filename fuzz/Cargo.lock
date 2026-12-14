@@ -1760,6 +1760,7 @@ dependencies = [
  "bcrypt",
  "hmac",
  "http",
+ "idna",
  "regex",
  "schemars",
  "serde",
