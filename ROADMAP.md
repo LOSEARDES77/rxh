@@ -236,6 +236,9 @@ A release people can run without reading the source.
       Kubernetes headless Services; `docs/guides/cluster.md`). Sticky
       tables are not needed: the `cookie` and hash policies already agree.
 - [x] Profile Guided optimizations (PGO)
+- [x] Start without a configuration file and configure everything from the
+      dashboard, like Nginx Proxy Manager (`--init-admin`, `RXH_INIT_ADMIN`
+      in the images).
 - [] FastCGI transport.
 - [] Scripting to transform requests
   - Maybe use Plugins or WASM middleware.

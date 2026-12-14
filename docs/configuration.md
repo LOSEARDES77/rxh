@@ -520,16 +520,51 @@ it) from every release tag, built from [`dist/Dockerfile`](../dist/Dockerfile):
 (`0.4.0-rc.1`) only get their own tag and never move `latest`. From 1.0 a
 `MAJOR` tag (`1`, `1-alpine`) is added.
 
-Every image runs `rxh run` as UID 65532 with `RXH_CONFIG=/etc/rxh/rxh.toml`
-and `/var/lib/rxh` as working directory. Mount the configuration there;
-arguments replace the command (`docker run ... ghcr.io/loseardes77/rxh
+Every image runs `rxh run` as UID 65532 with `/var/lib/rxh` as working
+directory. The configuration is `/etc/rxh/rxh.toml` when it is mounted
+there, else `/var/lib/rxh/rxh.toml`; arguments replace the command (`docker run ... ghcr.io/loseardes77/rxh
 validate`). Listeners must bind `0.0.0.0` (or `[::]`) to be reachable from
 outside the container; ports below 1024 work as the unprivileged user
 because Docker allows them in the container network namespace (not with
 `--network host`, where the host's `net.ipv4.ip_unprivileged_port_start`
 applies).
 
-The images ship no configuration. Listener TLS certificates and keys, and
+### First run without a configuration
+
+The images ship no configuration and set `RXH_INIT_ADMIN=0.0.0.0:81`: when
+neither file exists, `rxh run` writes `/var/lib/rxh/rxh.toml` with only the
+admin API, over HTTPS with a self-signed certificate written next to it
+(`admin-cert.pem`, `admin-key.pem`), and starts. Open the dashboard, accept
+the certificate, create the first user with the setup code of the log, and
+add the servers there, like in Nginx Proxy Manager:
+
+```sh
+docker run -d --name rxh -p 80:80 -p 443:443 -p 81:81 \
+  -v rxh-data:/var/lib/rxh \
+  ghcr.io/loseardes77/rxh:0.3
+docker logs rxh   # "... use the setup code XXXX-XXXX"
+# https://localhost:81/dashboard
+```
+
+The written file, which the dashboard edits from then on:
+
+```toml
+# Written by rxh on its first run. ...
+[admin]
+listen = "0.0.0.0:81"
+tls = { cert = "/var/lib/rxh/admin-cert.pem", key = "/var/lib/rxh/admin-key.pem" }
+```
+
+Keep `/var/lib/rxh` on a volume, or the configuration, the users and the
+certificate go with the container. Replace the certificate files with your
+own to stop the browser warning. Outside the images the option is
+`rxh run --init-admin ADDR` (or `RXH_INIT_ADMIN`), which writes the file
+`--config` names, `rxh.toml` by default; without it a missing file is an
+error. An existing file is never touched.
+
+### Mounting a configuration
+
+Listener TLS certificates and keys, and
 static file roots, use the working directory, `/var/lib/rxh`, for relative
 paths. Use absolute paths for these files when mounting them under
 `/etc/rxh`. Includes, ACME storage and the admin users file use the

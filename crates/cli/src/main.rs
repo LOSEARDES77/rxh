@@ -4,6 +4,7 @@ mod adapt;
 mod cli;
 mod client;
 mod commands;
+mod first_run;
 mod fmt;
 mod process;
 mod quick;
@@ -73,6 +74,14 @@ fn main() -> ExitCode {
 /// Runs the daemon in the foreground.
 fn run(cli: &Cli) -> Result<(), String> {
     let path = commands::config_path(cli);
+    if let Some(listen) = cli.init_admin
+        && first_run::write_if_missing(&path, listen)?
+    {
+        println!(
+            "Wrote {} with only the admin API: add the servers on the dashboard",
+            path.display()
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

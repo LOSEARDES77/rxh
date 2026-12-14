@@ -4,6 +4,16 @@
 
 ### Added
 
+- First run without a configuration file, like Nginx Proxy Manager:
+  `rxh run --init-admin ADDR` (`RXH_INIT_ADMIN`) writes the missing file with
+  only the admin API on `ADDR` over HTTPS, with a self-signed certificate
+  written next to it (`admin-cert.pem`, `admin-key.pem`), and starts. The log
+  gives the setup code that creates the first user on the dashboard, where
+  the servers are added. The images set `RXH_INIT_ADMIN=0.0.0.0:81`, so
+  `docker run -p 81:81 -v rxh-data:/var/lib/rxh ghcr.io/loseardes77/rxh`
+  starts with the dashboard on `https://localhost:81/dashboard`. An existing
+  file is never touched, and without the option a missing file is still an
+  error.
 - `[cluster]`: several instances share their rate limit tokens and passive
   health failures. Every `interval` (1s) each instance sends its `peers`, over
   UDP on `listen` (`0.0.0.0:7946`), what it took and saw since the last send,
@@ -85,6 +95,10 @@
 
 ### Fixed
 
+- The images build the dashboard from `crates/server/ui` in a `ui` stage
+  (`oven/bun`), instead of embedding the `ui/dist` of the build context,
+  which was stale when the sources had changed since its last build. The
+  `node_modules` of the host are no longer sent to the build.
 - The systemd service could not create the first user (`/auth/setup`
   failed with `/etc/rxh/rxh-data: Permission denied`), save from the
   dashboard (`/etc/rxh/rxh.toml.tmp: Permission denied`) or keep ACME

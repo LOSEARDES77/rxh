@@ -34,6 +34,12 @@ pub(crate) struct Cli {
     )]
     pub(crate) admin_token: Option<String>,
 
+    /// Admin address of the configuration `rxh run` writes when the file
+    /// does not exist: the admin API over HTTPS with a self-signed
+    /// certificate, and no server. Without it a missing file is an error.
+    #[arg(long, global = true, value_name = "ADDR", env = "RXH_INIT_ADMIN")]
+    pub(crate) init_admin: Option<SocketAddr>,
+
     /// PID file of a daemon started with `rxh start`.
     #[arg(
         long,

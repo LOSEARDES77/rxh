@@ -4,3 +4,5 @@ fuzz
 # The images build with the stable toolchain of the base image; the file
 # would make rustup download another one with clippy and rustfmt.
 rust-toolchain.toml
+# Built in the `ui` stage for the platform of the image.
+crates/server/ui/node_modules

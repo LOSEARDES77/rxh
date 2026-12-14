@@ -7,6 +7,22 @@ touching the configuration file.
 
 ## Running RXH in a container
 
+Without a configuration the image starts with only the dashboard, over
+HTTPS on port 81, where the servers are added, like Nginx Proxy Manager:
+
+```sh
+docker run -d --name rxh -p 80:80 -p 443:443 -p 81:81 \
+  -v rxh-data:/var/lib/rxh \
+  ghcr.io/loseardes77/rxh
+docker logs rxh   # the setup code of the first user
+```
+
+Open `https://localhost:81/dashboard`, accept the self-signed certificate
+and create the first user with the setup code. See
+[First run without a configuration](../configuration.md#first-run-without-a-configuration).
+
+To write the configuration yourself instead, mount it:
+
 The image `ghcr.io/loseardes77/rxh` (amd64 and arm64; `alpine` and
 `distroless` variants) runs `rxh run` as an unprivileged user, reading
 `/etc/rxh/rxh.toml`. A minimal configuration:

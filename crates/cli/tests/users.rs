@@ -455,3 +455,79 @@ async fn on_a_listener_of_every_address_this_machine_is_nobody() {
     // `rxh user` edits the file and needs no token.
     assert_eq!(succeeds(&user(dir, &["list"], "")), "ana admin\n");
 }
+
+/// `rxh run` without a configuration file: an error, unless
+/// `RXH_INIT_ADMIN` asks for the first run, which writes a file with only
+/// the admin API over HTTPS. Its certificate, written next to it, serves the
+/// dashboard, where the setup code of the log creates the first user.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_run_writes_a_configuration_with_the_admin_api_over_https() {
+    use tokio_rustls::rustls::pki_types::CertificateDer;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+
+    let admin = free_address();
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let output = Command::new(RXH)
+        .current_dir(dir)
+        .args(["run", "--config", "rxh.toml"])
+        .env_remove("RXH_INIT_ADMIN")
+        .output()
+        .unwrap();
+    assert!(fails(&output).contains("No such file"));
+    assert!(!dir.join("rxh.toml").exists());
+
+    let mut daemon = Daemon(
+        Command::new(RXH)
+            .current_dir(dir)
+            .args(["run", "--config", "rxh.toml"])
+            .env("RXH_INIT_ADMIN", format!("0.0.0.0:{}", admin.port()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let log = BufReader::new(daemon.0.stdout.take().unwrap());
+    let (found, code) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in log.lines().map_while(Result::ok) {
+            if let Some((_, code)) =
+                line.split_once("to create the first one over HTTPS use the setup code ")
+            {
+                let _ = found.send(code.trim().to_owned());
+            }
+        }
+    });
+    let code: String = code
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the log announces the setup code");
+    let config = std::fs::read_to_string(dir.join("rxh.toml")).unwrap();
+    assert!(
+        config.contains(&format!("listen = \"0.0.0.0:{}\"", admin.port())),
+        "{config}"
+    );
+
+    let cert = CertificateDer::from_pem_file(dir.join("admin-cert.pem")).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let client = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client));
+    let over_tls = async |method: Method, uri: &str, body: String, cookie: Option<&str>| {
+        let stream = TcpStream::connect(admin).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let stream = connector.connect(name, stream).await.unwrap();
+        call_on(stream, admin, method, uri, body, cookie).await
+    };
+
+    let (status, _) = over_tls(Method::GET, "/dashboard", String::new(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let setup = serde_json::json!({ "name": "ana", "password": "password-ana", "code": code });
+    let (status, cookie) = over_tls(Method::POST, "/auth/setup", setup.to_string(), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cookie = cookie.expect("a session cookie");
+    let (status, _) = over_tls(Method::GET, "/config", String::new(), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(users(dir).verify("ana", "password-ana"));
+}

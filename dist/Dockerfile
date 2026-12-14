@@ -8,22 +8,39 @@
 #                docker build -f dist/Dockerfile --target musl-binary --output out .
 #
 # Build:  docker build -f dist/Dockerfile --target alpine -t rxh:alpine .
-# Run:    docker run -p 80:80 -v $PWD/rxh.toml:/etc/rxh/rxh.toml:ro rxh
+# Run:    docker run -p 80:80 -p 443:443 -p 81:81 -v rxh-data:/var/lib/rxh rxh
 #
-# Every variant runs as UID 65532 with the configuration at /etc/rxh/rxh.toml
-# (RXH_CONFIG) and /var/lib/rxh, owned by that user, as working directory.
-# Relative listener TLS files and static roots use the working directory.
-# ACME storage and users paths use /etc/rxh when relative: set `[acme] storage = "/var/lib/rxh/certificates"` and `[admin]
-# users = "/var/lib/rxh/users.toml"`, and mount a volume on /var/lib/rxh to
-# keep them. The arguments are an `rxh` command, `run` by default.
+# Every variant runs as UID 65532 with /var/lib/rxh, owned by that user, as
+# working directory. The configuration is /etc/rxh/rxh.toml when mounted
+# there, else /var/lib/rxh/rxh.toml. When neither exists, the first run
+# (RXH_INIT_ADMIN) writes /var/lib/rxh/rxh.toml with only the admin API on
+# https://0.0.0.0:81 and a self-signed certificate: create the first user
+# with the setup code of `docker logs` and add the servers on the dashboard.
+# Mount a volume on /var/lib/rxh to keep the configuration, the users and
+# the certificates. Relative listener TLS files and static roots use the
+# working directory; ACME storage and users paths use the directory of the
+# configuration. The arguments are an `rxh` command, `run` by default.
 #
 # The binary is built with profile-guided optimization (dist/pgo.sh): the
 # build runs rxh-bench --quick on loopback against an instrumented rxh first.
+
+# The dashboard, built from crates/server/ui and embedded by both builds
+# below: the Rust images have no bun, and the build script would embed the
+# ui/dist of the build context as it is. On the build platform: the output
+# is the same for every architecture.
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.2 AS ui
+WORKDIR /ui
+COPY crates/server/ui/package.json crates/server/ui/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY crates/server/ui/ ./
+RUN bun run build
 
 FROM rust:1-slim-bookworm AS build-gnu
 RUN rustup component add llvm-tools
 WORKDIR /src
 COPY . .
+COPY --from=ui /ui/dist crates/server/ui/dist
+ENV RXH_SKIP_UI_BUILD=1
 RUN bin=$(dist/pgo.sh) \
     && mkdir -p /out/data \
     && cp "$bin" /out/rxh
@@ -33,6 +50,8 @@ RUN apk add --no-cache musl-dev bash \
     && rustup component add llvm-tools
 WORKDIR /src
 COPY . .
+COPY --from=ui /ui/dist crates/server/ui/dist
+ENV RXH_SKIP_UI_BUILD=1
 RUN bin=$(dist/pgo.sh) \
     && mkdir -p /out/data \
     && cp "$bin" /out/rxh
@@ -43,7 +62,8 @@ COPY --from=build-musl /out/rxh /rxh
 FROM gcr.io/distroless/cc-debian12:nonroot AS distroless
 COPY --from=build-gnu /out/rxh /usr/local/bin/rxh
 COPY --from=build-gnu --chown=65532:65532 /out/data /var/lib/rxh
-ENV RXH_CONFIG=/etc/rxh/rxh.toml
+ENV RXH_INIT_ADMIN=0.0.0.0:81
+EXPOSE 80 443 81
 WORKDIR /var/lib/rxh
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/rxh"]
@@ -52,7 +72,8 @@ CMD ["run"]
 FROM alpine:3 AS alpine
 COPY --from=build-musl /out/rxh /usr/local/bin/rxh
 COPY --from=build-musl --chown=65532:65532 /out/data /var/lib/rxh
-ENV RXH_CONFIG=/etc/rxh/rxh.toml
+ENV RXH_INIT_ADMIN=0.0.0.0:81
+EXPOSE 80 443 81
 WORKDIR /var/lib/rxh
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/rxh"]
@@ -62,7 +83,8 @@ CMD ["run"]
 FROM debian:bookworm-slim AS debian
 COPY --from=build-gnu /out/rxh /usr/local/bin/rxh
 COPY --from=build-gnu --chown=65532:65532 /out/data /var/lib/rxh
-ENV RXH_CONFIG=/etc/rxh/rxh.toml
+ENV RXH_INIT_ADMIN=0.0.0.0:81
+EXPOSE 80 443 81
 WORKDIR /var/lib/rxh
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/rxh"]
