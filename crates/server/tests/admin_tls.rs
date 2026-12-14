@@ -84,22 +84,70 @@ async fn status_answers_over_tls() {
         util::admin::call_on(stream, &admin.to_string(), Method::GET, "/status", "", &[]).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["admin"], admin.to_string());
-    assert_eq!(
-        headers[header::STRICT_TRANSPORT_SECURITY],
-        "max-age=31536000"
-    );
+    // Not to an address: browsers ignore it there (RFC 6797 8.1).
+    assert!(headers.get(header::STRICT_TRANSPORT_SECURITY).is_none());
 
-    // Every answer over TLS has it: errors and the dashboard too.
-    for (method, uri) in [(Method::GET, "/dashboard"), (Method::POST, "/status")] {
+    // Every answer over TLS to a host name has it: errors and the dashboard too.
+    for (method, uri) in [
+        (Method::GET, "/healthz"),
+        (Method::GET, "/dashboard"),
+        (Method::POST, "/status"),
+    ] {
         let stream = connect(admin, &[&certificate]).await;
         let (_, headers, _) =
-            util::admin::call_on(stream, &admin.to_string(), method, uri, "", &[]).await;
+            util::admin::call_on(stream, "rxh.example", method, uri, "", &[]).await;
         assert_eq!(
             headers[header::STRICT_TRANSPORT_SECURITY],
             "max-age=31536000",
             "{uri}"
         );
     }
+    // Not to `localhost`, where it would hold for every port of the machine.
+    for host in ["localhost", "localhost:81", "admin.localhost", "[::1]:81"] {
+        let stream = connect(admin, &[&certificate]).await;
+        let (_, headers, _) =
+            util::admin::call_on(stream, host, Method::GET, "/healthz", "", &[]).await;
+        assert!(
+            headers.get(header::STRICT_TRANSPORT_SECURITY).is_none(),
+            "{host}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_setup_code_is_called_wrong() {
+    // On every address nobody is an administrator for where it connects
+    // from: the code is the way to the first user.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let certificate = write_certificate(dir.path());
+    let admin = free_address();
+    let (cert, key) = (dir.path().join("admin.pem"), dir.path().join("admin.key"));
+    let config_path = dir.path().join("rxh.toml");
+    let port = admin.port();
+    fs::write(
+        &config_path,
+        format!(
+            "[admin]\nlisten = \"0.0.0.0:{port}\"\ntls = {{ cert = {cert:?}, key = {key:?} }}\n"
+        ),
+    )
+    .expect("write config");
+    let _daemon = util::admin::start(&config_path, admin).await;
+
+    let setup = async |body: &str| {
+        let stream = connect(admin, &[&certificate]).await;
+        util::admin::call_on(stream, "localhost", Method::POST, "/auth/setup", body, &[]).await
+    };
+    let (status, _, json) =
+        setup(r#"{"name": "ana", "password": "password-ana", "code": "abcdefghjk"}"#).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(json["error"], "wrong setup code");
+    // Without a code the answer says what is needed.
+    let (status, _, json) = setup(r#"{"name": "ana", "password": "password-ana"}"#).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(
+        json["error"],
+        "creating the first user needs an administrator or the setup code"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -42,7 +42,7 @@ test("the_code_field_shows_only_when_needed", async () => {
 });
 
 test("the_token_entry_is_still_reachable", async () => {
-  session.set(who());
+  session.set(who({ token: true }));
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
     const token = new Headers(init.headers).get("Authorization");
     return Response.json(who({ admin: token === "Bearer s3cret" }));
@@ -70,7 +70,7 @@ test("the_token_entry_is_still_reachable", async () => {
 
 test("over_plain_http_without_password_sign_in_the_page_points_to_https", async () => {
   // jsdom serves the page over http:, as a plain HTTP admin listener would.
-  session.set(who({ password_login: false, tls: true, oidc: true, oidc_issuer: "id.example.com" }));
+  session.set(who({ password_login: false, tls: true, oidc: true, oidc_issuer: "id.example.com", token: true }));
   render(SignIn, { form: "sign-in" });
   expect(screen.getByText("Open this page over https to sign in.")).toBeTruthy();
   const https = location.href.replace(/^http:/, "https:");
@@ -188,14 +188,14 @@ test("a_new_password_is_sent_only_when_typed_twice_the_same", async () => {
 
 test("a_wrong_setup_code_keeps_the_passwords_and_points_to_the_code", async () => {
   session.set(who({ setup: true, setup_needs_code: true }));
-  serve({}, { status: 403, body: { error: "creating the first user needs an administrator or the setup code" } });
+  serve({}, { status: 403, body: { error: "wrong setup code" } });
   render(SignIn, { form: "setup" });
   await type("Name", "ana");
   await type("Password", "first password");
   await type("Repeat the password", "first password");
   await type("Setup code", "wrong");
   await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
-  expect((await screen.findByRole("alert")).textContent).toContain("setup code");
+  expect((await screen.findByRole("alert")).textContent).toBe("wrong setup code");
   expect(value("Password")).toBe("first password");
   expect(value("Repeat the password")).toBe("first password");
   expect(document.activeElement).toBe(screen.getByLabelText("Setup code"));
@@ -215,9 +215,17 @@ test("a_wrong_password_is_cleared", async () => {
 });
 
 test("the_token_is_one_of_the_other_ways_in_not_the_first", () => {
-  session.set(who());
+  session.set(who({ token: true }));
   render(SignIn, { form: "sign-in" });
   const token = screen.getByRole("button", { name: "Use the admin token" });
   expect(token.closest("details")?.querySelector("summary")?.textContent).toBe("Other ways to sign in");
   expect(token.closest(".actions")).toBeNull();
+});
+
+test("the_token_is_offered_only_where_the_daemon_has_one", () => {
+  session.set(who({ token: false }));
+  render(SignIn, { form: "sign-in" });
+  expect(screen.getByLabelText("Password")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Use the admin token" })).toBeNull();
+  expect(screen.queryByText("Other ways to sign in")).toBeNull();
 });

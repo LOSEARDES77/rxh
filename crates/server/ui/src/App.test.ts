@@ -317,7 +317,8 @@ test("over_plain_http_setup_points_to_https", async () => {
   render(App);
   expect(await screen.findByText("Open this page over https to sign in.")).toBeTruthy();
   expect(screen.queryByLabelText("Setup code")).toBeNull();
-  expect(screen.getByRole("button", { name: "Use the admin token" })).toBeTruthy();
+  // The code is asked for only where no token is set: no token to offer.
+  expect(screen.queryByRole("button", { name: "Use the admin token" })).toBeNull();
 });
 
 test("change_password_opens_a_form_that_can_be_closed", async () => {

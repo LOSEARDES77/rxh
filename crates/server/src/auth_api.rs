@@ -126,6 +126,8 @@ pub(crate) fn session(state: &AdminState, caller: &Caller, peer: Peer) -> Respon
             // Whether `[admin] tls` is set: HTTPS exists on this listener, whatever this
             // request came over.
             "tls": state.tls.is_some(),
+            // Whether `[admin] token` is set: the page offers it as a way in only then.
+            "token": state.token.is_some(),
         }),
     )
 }
@@ -197,6 +199,10 @@ fn signed_out(session: &Session, peer: Peer) -> String {
     format!("Admin => {user} signed out from {}", client(peer))
 }
 
+/// Answer to a setup code that could be used on this connection and is not
+/// the one of the daemon.
+const WRONG_SETUP_CODE: &str = "wrong setup code";
+
 /// `POST /auth/setup`: see [`create_first_user`].
 pub(crate) async fn setup(
     state: &Arc<AdminState>,
@@ -231,7 +237,8 @@ async fn create_first_user(
         );
         return too_many_attempts();
     }
-    let has_code = admin::code_opens_setup(peer, state.token.is_some(), state.socket.is_some())
+    let code_opens = admin::code_opens_setup(peer, state.token.is_some(), state.socket.is_some());
+    let has_code = code_opens
         && body.code.as_deref().is_some_and(|code| {
             aws_lc_rs::constant_time::verify_slices_are_equal(
                 code.as_bytes(),
@@ -242,6 +249,10 @@ async fn create_first_user(
     let creator = match (caller.is_admin(), has_code) {
         (true, _) => caller.label(),
         (false, true) => Cow::Borrowed("the setup code"),
+        // A code that could open the setup here, and is not the one.
+        (false, false) if code_opens && body.code.is_some() => {
+            return admin::error(StatusCode::FORBIDDEN, WRONG_SETUP_CODE);
+        }
         (false, false) => {
             return admin::error(
                 StatusCode::FORBIDDEN,
@@ -825,6 +836,15 @@ mod tests {
         }
     }
 
+    /// The `error` of a JSON answer.
+    async fn error_of(response: Response<Full<Bytes>>) -> String {
+        use http_body_util::BodyExt;
+
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["error"].as_str().unwrap().to_owned()
+    }
+
     fn users(directory: &Path) -> Access {
         Access::load(&directory.join("users.toml")).unwrap()
     }
@@ -858,17 +878,20 @@ mod tests {
         // The code with another last character.
         let last = if code.ends_with('x') { 'y' } else { 'x' };
         let almost = format!("{}{last}", &code[..code.len() - 1]);
-        for (peer, given) in [
-            (REMOTE, None),
-            (REMOTE, Some("")),
-            (REMOTE, Some(almost.as_str())),
-            (REMOTE, Some(&code[..9])),
-            // The right code, in clear text.
-            (PLAIN, Some(code.as_str())),
+        let needs = "creating the first user needs an administrator or the setup code";
+        for (peer, given, message) in [
+            (REMOTE, None, needs),
+            (REMOTE, Some(""), WRONG_SETUP_CODE),
+            (REMOTE, Some(almost.as_str()), WRONG_SETUP_CODE),
+            (REMOTE, Some(&code[..9]), WRONG_SETUP_CODE),
+            // The right code, in clear text: not wrong, of no use here.
+            (PLAIN, Some(code.as_str()), needs),
+            (PLAIN, Some(almost.as_str()), needs),
         ] {
             let response = create_first_user(&open, &Caller::Nobody, peer, body(given)).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{given:?}");
             assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert_eq!(error_of(response).await, message, "{given:?}");
             assert!(users(directory.path()).user.is_empty(), "{given:?}");
         }
 
@@ -877,6 +900,7 @@ mod tests {
         let code = closed.sessions.setup_code().to_owned();
         let response = create_first_user(&closed, &Caller::Nobody, REMOTE, body(Some(&code))).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_ne!(error_of(response).await, WRONG_SETUP_CODE);
         assert!(users(directory.path()).user.is_empty());
         let response = create_first_user(&closed, &Caller::Token, REMOTE, body(None)).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -925,6 +949,22 @@ mod tests {
             Some(AdminTls::from_files(cert.to_str().unwrap(), key.to_str().unwrap()).unwrap());
         // Asked over plain HTTP all the same: it is the listener that says.
         assert_eq!(tls_of(&with_tls).await, true);
+    }
+
+    #[tokio::test]
+    async fn the_session_says_whether_a_token_is_configured() {
+        use http_body_util::BodyExt;
+
+        let token_of = async |state: &AdminState| {
+            let response = session(state, &Caller::Nobody, REMOTE);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            json["token"].clone()
+        };
+        let (open, _directory) = daemon(None);
+        assert_eq!(token_of(&open).await, false);
+        let (closed, _directory) = daemon(Some(TOKEN));
+        assert_eq!(token_of(&closed).await, true);
     }
 
     #[tokio::test]

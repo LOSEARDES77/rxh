@@ -32,6 +32,7 @@ http-body-util = "0.1.5"
 httpdate = "1.0.3"
 hyper = { version = "1.12.0", features = ["full"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "http1", "http2"] }
+idna = "1.1.0"
 instant-acme = { version = "0.8.5", features = ["rcgen"] }
 libc = "0.2.191"
 maxminddb = "0.33.0"

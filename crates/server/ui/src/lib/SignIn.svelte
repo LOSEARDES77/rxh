@@ -193,8 +193,8 @@
     <p class="failure" role="alert">{failure}</p>
   {/if}
 
-  <!-- The daemon does not say whether it has a token: the way stays, out of the way. -->
-  {#if form === "sign-in" && !byToken}
+  <!-- Offered only where the daemon has a token, out of the way. -->
+  {#if form === "sign-in" && !byToken && $session?.token}
     <details class="other">
       <summary>Other ways to sign in</summary>
       <button type="button" class="link" onclick={swap}>Use the admin token</button>

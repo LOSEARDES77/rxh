@@ -2337,6 +2337,7 @@ dependencies = [
  "criterion",
  "hmac",
  "http",
+ "idna",
  "jsonschema",
  "proptest",
  "regex",

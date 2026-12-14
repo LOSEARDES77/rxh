@@ -29,6 +29,8 @@ export type Session = {
   local: boolean;
   /** Whether the admin listener has `[admin] tls`, whatever this page was loaded over. */
   tls: boolean;
+  /** Whether `[admin] token` is set: only then is the token a way in to offer. */
+  token: boolean;
 };
 
 /** Undefined until the daemon answered. Passwords never get here. */

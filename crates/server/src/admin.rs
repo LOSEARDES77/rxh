@@ -26,6 +26,7 @@
 //! | `PATCH`  | `/config/upstream/{name}`     | Merge the body into one pool        |
 //! | `PATCH`  | `/config/server/{name}`       | Merge the body into one server      |
 //! | `POST`   | `/stop`                       | Graceful shutdown                   |
+//! | `GET`    | `/healthz`                    | `ok`, or `503` while shutting down  |
 //! | `GET`    | `/auth/session`               | Who the caller is                   |
 //! | `POST`   | `/auth/login`, `/auth/logout` | Sign in and out with a session      |
 //! | `POST`   | `/auth/setup`                 | Create the first user               |
@@ -157,6 +158,7 @@ pub const ROUTES: &[(&str, &str, Audience)] = &[
     ("GET", "status", Audience::Caller),
     ("GET", "metrics", Audience::Admin),
     ("GET", "stats/history", Audience::Caller),
+    ("GET", "healthz", Audience::Anyone),
     ("GET", "dashboard", Audience::Anyone),
     ("GET", "dashboard/app.js", Audience::Anyone),
     ("GET", "dashboard/app.css", Audience::Anyone),
@@ -613,11 +615,12 @@ async fn serve_connection<S>(
     let service = service_fn(move |request| {
         let state = Arc::clone(&state);
         async move {
+            let hsts = peer.tls && sends_hsts(&request);
             let response = match https {
                 Some(local) if sends_to_https(&request, peer) => https_redirect(&request, local),
                 _ => handle(request, state, peer).await,
             };
-            Ok::<_, Infallible>(finish(response, peer))
+            Ok::<_, Infallible>(finish(response, hsts))
         }
     });
     let _ = hyper::server::conn::http1::Builder::new()
@@ -713,9 +716,32 @@ fn is_authority(host: &str) -> bool {
 /// HTTP, where an attacker could forge it.
 const STRICT_TRANSPORT_SECURITY: &str = "max-age=31536000";
 
+/// Whether a response over TLS to `request` gets HSTS: not when its `Host`
+/// is an IP address, which browsers ignore it for (RFC 6797 8.1), nor
+/// `localhost` or a name under it, where it would send every port of this
+/// machine to HTTPS for a year.
+fn sends_hsts<B>(request: &Request<B>) -> bool {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .or_else(|| request.uri().host());
+    let Some(host) = host else {
+        return true;
+    };
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => host.split(':').next().unwrap_or(host),
+    };
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let local = name == "localhost" || name.ends_with(".localhost");
+    !local && name.parse::<IpAddr>().is_err()
+}
+
 /// What every response of the admin API gets on its way out: not cached
-/// unless it says otherwise (the dashboard), not sniffed, and HSTS over TLS.
-fn finish(mut response: Response<Full<Bytes>>, peer: Peer) -> Response<Full<Bytes>> {
+/// unless it says otherwise (the dashboard), not sniffed, and HSTS when
+/// `hsts` (over TLS, see [`sends_hsts`]).
+fn finish(mut response: Response<Full<Bytes>>, hsts: bool) -> Response<Full<Bytes>> {
     let headers = response.headers_mut();
     headers
         .entry(header::CACHE_CONTROL)
@@ -724,7 +750,7 @@ fn finish(mut response: Response<Full<Bytes>>, peer: Peer) -> Response<Full<Byte
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
     );
-    if peer.tls {
+    if hsts {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
             header::HeaderValue::from_static(STRICT_TRANSPORT_SECURITY),
@@ -743,6 +769,7 @@ async fn handle(
     let is_dashboard_page = request.uri().path() == "/dashboard";
     // `HEAD` is `GET` without the body (RFC 9110 9.3.2), which hyper leaves
     // out of the answer.
+    let head = request.method() == Method::HEAD;
     let method = match request.method() {
         &Method::HEAD => Method::GET,
         method => method.clone(),
@@ -789,6 +816,7 @@ async fn handle(
             );
             response
         }
+        (&Method::GET, ["healthz"]) => healthz(&state),
         (&Method::GET, ["stats", "history"]) => {
             // `since=<unix seconds>`: only the samples taken after it.
             let since: Option<Result<u64, _>> = request.uri().query().and_then(|query| {
@@ -922,6 +950,17 @@ async fn handle(
         (&Method::POST, ["auth", "setup"]) => auth_api::setup(&state, &caller, peer, request).await,
         (&Method::PUT, ["auth", "password"]) => {
             auth_api::password(&state, &caller, peer, request).await
+        }
+        // `HEAD` would start a flow, count an attempt or spend a code.
+        (&Method::GET, ["auth", "oidc", "login"] | ["auth", "oidc", "callback"]) if head => {
+            let mut response = error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &format!("HEAD is not allowed on /{path}, only GET"),
+            );
+            response
+                .headers_mut()
+                .insert(header::ALLOW, header::HeaderValue::from_static("GET"));
+            response
         }
         (&Method::GET, ["auth", "oidc", "login"]) => oidc::login(&state, peer, &request).await,
         (&Method::GET, ["auth", "oidc", "callback"]) => {
@@ -1096,11 +1135,18 @@ fn is_route(pattern: &str, path: &str) -> bool {
 }
 
 /// The methods [`ROUTES`] has for `path`, in their order, without `HEAD`;
-/// empty when there is no such route.
+/// empty when there is no such route. `PATCH config/{}/{}` counts only
+/// where the router takes it: on a section, see [`Section::from_segment`].
 fn allowed_methods(path: &str) -> Vec<&'static str> {
+    let names_section = || {
+        path.split('/')
+            .nth(1)
+            .is_some_and(|segment| Section::from_segment(&files::percent_decode(segment)).is_some())
+    };
     let mut methods: Vec<&'static str> = Vec::new();
     for (method, pattern, _) in ROUTES {
-        if is_route(pattern, path) && !methods.contains(method) {
+        let routed = *pattern != "config/{}/{}" || names_section();
+        if is_route(pattern, path) && routed && !methods.contains(method) {
             methods.push(method);
         }
     }
@@ -1434,6 +1480,30 @@ fn remove_upstream(state: &AdminState, name: &str, address: &str) -> Response<Fu
 /// `GET /status`. A caller without the `admin` role gets the listeners of
 /// the servers it views, under the names of those servers only, and nothing
 /// about the pools, the process or its files.
+/// `GET /healthz`: `200 ok` while the daemon serves, `503` once its
+/// listeners shut down. Nothing else, to anybody.
+fn healthz(state: &AdminState) -> Response<Full<Bytes>> {
+    let stopping = state
+        .current
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .servers
+        .iter()
+        .any(|server| matches!(*server.state.borrow(), State::ShuttingDown(_)));
+    let (status, body) = if stopping {
+        (StatusCode::SERVICE_UNAVAILABLE, "shutting down")
+    } else {
+        (StatusCode::OK, "ok")
+    };
+    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
 fn status(state: &AdminState, scope: &Scope) -> serde_json::Value {
     let current = state.current.read().unwrap_or_else(PoisonError::into_inner);
     let mut servers: Vec<ServerStatus> = Vec::new();
@@ -2134,31 +2204,139 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_answer_is_neither_stored_nor_sniffed_and_has_hsts_over_tls() {
-        let tls = Peer { tls: true, ..LOCAL };
-        for peer in [LOCAL, tls] {
+    fn every_answer_is_neither_stored_nor_sniffed_and_has_hsts_when_asked() {
+        for hsts in [false, true] {
             for answer in [
                 json_response(StatusCode::OK, &json!({})),
                 error(StatusCode::NOT_FOUND, "no"),
                 dashboard_redirect("/"),
             ] {
-                let answer = finish(answer, peer);
+                let answer = finish(answer, hsts);
                 let headers = answer.headers();
                 assert_eq!(headers[header::CACHE_CONTROL], "no-store");
                 assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
                 assert_eq!(
                     headers.get(header::STRICT_TRANSPORT_SECURITY).is_some(),
-                    peer.tls
+                    hsts
                 );
             }
         }
         // The dashboard keeps its own caching.
-        let page = finish(dashboard(UI_INDEX, "text/html"), tls);
+        let page = finish(dashboard(UI_INDEX, "text/html"), true);
         assert_eq!(page.headers()[header::CACHE_CONTROL], "no-cache");
         assert_eq!(
             page.headers()[header::STRICT_TRANSPORT_SECURITY],
             "max-age=31536000"
         );
+    }
+
+    #[test]
+    fn hsts_is_not_sent_to_localhost_or_an_address() {
+        let to = |host: &str| {
+            let request = Request::builder().header(header::HOST, host);
+            sends_hsts(&request.body(()).unwrap())
+        };
+        for host in [
+            "localhost",
+            "localhost:81",
+            "LocalHost.",
+            "admin.localhost:81",
+            "127.0.0.1:81",
+            "10.0.0.5",
+            "[::1]:81",
+            "[2001:db8::1]",
+        ] {
+            assert!(!to(host), "{host}");
+        }
+        for host in [
+            "rxh.example",
+            "rxh.example:81",
+            "localhost.example",
+            "mylocalhost",
+        ] {
+            assert!(to(host), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hsts_over_tls_depends_on_the_host() {
+        let state = Arc::new(state(None, PathBuf::new()));
+        let tls = Peer { tls: true, ..LOCAL };
+        let with_host = |host: &str| {
+            format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                .into_bytes()
+        };
+        let answer = exchange(&state, tls, with_host("rxh.example")).await;
+        assert_eq!(
+            header_of(&answer, "strict-transport-security"),
+            Some("max-age=31536000")
+        );
+        for host in ["localhost:81", "127.0.0.1:81"] {
+            let answer = exchange(&state, tls, with_host(host)).await;
+            assert_eq!(
+                header_of(&answer, "strict-transport-security"),
+                None,
+                "{host}"
+            );
+        }
+        // Never over plain HTTP.
+        let answer = exchange(&state, LOCAL, with_host("rxh.example")).await;
+        assert_eq!(header_of(&answer, "strict-transport-security"), None);
+    }
+
+    #[tokio::test]
+    async fn healthz_answers_anybody_ok_until_the_listeners_shut_down() {
+        let state = Arc::new(state(Some("0123456789abcdef"), PathBuf::new()));
+        let (shutdown, receiver) = tokio::sync::watch::channel(State::Listening);
+        let mut server = listener("127.0.0.1:8080", &[]);
+        server.state = receiver;
+        state.current.write().unwrap().servers.push(server);
+        // No token, another machine, a `Host` that is not this one: `ok`.
+        for (peer, request) in [
+            (REMOTE, raw("GET", "/healthz", "")),
+            (LOCAL, raw("GET", "/healthz/", "")),
+            (
+                REMOTE,
+                b"GET /healthz HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            ),
+        ] {
+            let answer = exchange(&state, peer, request).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert_eq!(
+                header_of(&answer, "content-type"),
+                Some("text/plain; charset=utf-8")
+            );
+            assert!(answer.ends_with("\r\n\r\nok"), "{answer}");
+        }
+        let head = exchange(&state, REMOTE, raw("HEAD", "/healthz", "")).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let post = exchange(&state, REMOTE, raw("POST", "/healthz", "")).await;
+        assert!(post.starts_with("HTTP/1.1 405"), "{post}");
+
+        shutdown.send_replace(State::ShuttingDown(ShutdownState::PendingConnections(1)));
+        let answer = exchange(&state, REMOTE, raw("GET", "/healthz", "")).await;
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        shutdown.send_replace(State::ShuttingDown(ShutdownState::Done));
+        let answer = exchange(&state, REMOTE, raw("GET", "/healthz", "")).await;
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn head_on_the_provider_routes_starts_nothing() {
+        let state = Arc::new(state(None, PathBuf::new()));
+        for uri in [
+            "/auth/oidc/login",
+            "/auth/oidc/callback?code=c&state=s",
+            "/auth/oidc/log%69n",
+        ] {
+            let head = exchange(&state, LOCAL, raw("HEAD", uri, "")).await;
+            assert!(head.starts_with("HTTP/1.1 405"), "{uri}: {head}");
+            assert_eq!(header_of(&head, "allow"), Some("GET"), "{uri}");
+        }
+        // `GET` still reaches the route, which has no provider here.
+        let get = exchange(&state, LOCAL, raw("GET", "/auth/oidc/login", "")).await;
+        assert!(!get.starts_with("HTTP/1.1 405"), "{get}");
     }
 
     #[tokio::test]
@@ -2195,7 +2373,16 @@ pub(crate) mod tests {
             allowed_methods("pools/api/upstreams"),
             ["POST", "PUT", "DELETE"]
         );
-        assert_eq!(allowed_methods("config/files/0"), ["PUT", "PATCH"]);
+        // `PATCH config/{}/{}` is only on a section, as the router has it.
+        assert_eq!(allowed_methods("config/files/0"), ["PUT"]);
+        assert_eq!(allowed_methods("config/entities/server"), ["POST"]);
+        assert_eq!(
+            allowed_methods("config/entities/server/web"),
+            ["PUT", "DELETE"]
+        );
+        assert_eq!(allowed_methods("config/upstream/api"), ["PATCH"]);
+        assert_eq!(allowed_methods("config/upstre%61m/api"), ["PATCH"]);
+        assert!(allowed_methods("config/nope/api").is_empty());
         assert!(allowed_methods("nope").is_empty());
         assert!(allowed_methods("status/more").is_empty());
         let answer = method_not_allowed(&Method::POST, "status", &allowed_methods("status"));

@@ -161,6 +161,7 @@ async fn session_reports_setup_while_no_user_exists() {
             "oidc_issuer": null,
             "local": false,
             "tls": false,
+            "token": false,
         })
     );
 
@@ -173,6 +174,7 @@ async fn session_reports_setup_while_no_user_exists() {
     assert_eq!(json["admin"], false);
     assert_eq!(json["setup"], true);
     assert_eq!(json["setup_needs_code"], false);
+    assert_eq!(json["token"], true);
 
     let with_users = daemon(Some(&accounts()), /* token= */ true).await;
     let (status, json) = get(with_users.admin, "/auth/session").await;
@@ -434,6 +436,7 @@ async fn a_session_cookie_identifies_the_user() {
             "oidc_issuer": null,
             "local": true,
             "tls": false,
+            "token": true,
         })
     );
     let (status, _, json) = call_with_cookie(admin, &cookie, Method::GET, "/pools", "").await;

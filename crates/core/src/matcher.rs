@@ -24,25 +24,33 @@ pub struct HostPattern {
 }
 
 impl HostPattern {
-    /// Parses and validates a host pattern.
+    /// Parses and validates a host pattern. A name that is not ASCII
+    /// (`bücher.example`) is kept in its ASCII form (`xn--bcher-kva.example`),
+    /// the one clients send in `Host` and SNI.
     ///
     /// # Errors
     ///
-    /// Fails if the pattern is empty or uses `*` anywhere but as a leading `*.`.
+    /// Fails if the pattern is empty, uses `*` anywhere but as a leading `*.`,
+    /// or is not ASCII and not a valid internationalized domain name.
     pub fn new(pattern: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "invalid host {pattern:?}, expected a name or a leading wildcard like *.example.com"
+            )
+        };
         let wildcard = pattern.starts_with("*.");
         let body = if wildcard { &pattern[2..] } else { pattern };
         if body.is_empty() || body.contains('*') {
-            return Err(format!(
-                "invalid host {pattern:?}, expected a name or a leading wildcard like *.example.com"
-            ));
+            return Err(invalid());
         }
+        let body = if body.is_ascii() {
+            body.to_ascii_lowercase()
+        } else {
+            idna::domain_to_ascii_strict(body).map_err(|_| invalid())?
+        };
         // Wildcards keep the dot: `.example.com`.
-        let name = if wildcard { &pattern[1..] } else { pattern };
-        Ok(Self {
-            name: name.to_ascii_lowercase(),
-            wildcard,
-        })
+        let name = if wildcard { format!(".{body}") } else { body };
+        Ok(Self { name, wildcard })
     }
 
     /// Returns true for a leading wildcard pattern like `*.example.com`.
@@ -331,6 +339,25 @@ mod tests {
         for bad in ["", "*", "*.", "a.*.com", "*example.com"] {
             assert!(HostPattern::new(bad).is_err(), "{bad:?} should be invalid");
         }
+    }
+
+    #[test]
+    fn internationalized_host_patterns_match_their_ascii_form() {
+        let exact = HostPattern::new("Bücher.example").expect("valid");
+        assert!(exact.matches("xn--bcher-kva.example"));
+        assert!(exact.matches("XN--BCHER-KVA.example:443"));
+        assert!(!exact.matches("bucher.example"));
+        assert_eq!(exact.to_string(), "xn--bcher-kva.example");
+
+        let wild = HostPattern::new("*.bücher.example").expect("valid");
+        assert!(wild.matches("www.xn--bcher-kva.example"));
+        assert!(!wild.matches("xn--bcher-kva.example"));
+        assert_eq!(wild.to_string(), "*.xn--bcher-kva.example");
+
+        // Already in ASCII form: as it is.
+        let ascii = HostPattern::new("xn--bcher-kva.example").expect("valid");
+        assert_eq!(ascii, exact);
+        assert!(HostPattern::new("bü\u{0}cher.example").is_err());
     }
 
     #[test]
