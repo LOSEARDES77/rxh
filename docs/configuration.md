@@ -8,8 +8,9 @@ once. Step by step guides per use case are listed on the
 [documentation home](README.md).
 
 Durations are strings like `250ms`, `5s`, `1m30s` or `2h` (units `ns`, `us`,
-`ms`, `s`, `m`, `h`, `d`), or plain integers meaning seconds. Unknown keys
-are errors, so typos do not go unnoticed.
+`ms`, `s`, `m`, `h`, `d`), or plain integers meaning seconds. Durations
+longer than 100 years (`36500d`) are read as 100 years. Unknown keys are
+errors, so typos do not go unnoticed.
 
 The file has seven parts, and top level keys must come before the first table:
 
@@ -178,12 +179,22 @@ forward = "@api"
 - Other braces, like `{host}` or `{uri}` in `rewrite` and `redirect`, are
   request placeholders and stay as they are.
 - `POST /load` and `PATCH` bodies are taken as sent, without placeholders.
-- `GET /config` and `rxh config show` print the replaced values. `[admin]
-  token`, the `client_secret` of `[admin.oidc]` and the DNS provider
-  credentials are shown as `***`, also when `rxh config show` reads the
-  files because no daemon answers; other secrets
-  placed in the configuration this way are visible to whoever can read the
-  admin API.
+- `GET /config` and `rxh config show` print the replaced values, except
+  the secrets, which are shown as `***` whether they are written in the
+  file or come from a placeholder, also when `rxh config show` reads the
+  files because no daemon answers: `[admin] token`, the `client_secret` of
+  `[admin.oidc]`, the DNS provider credentials, the `token` of the
+  catalogs, the `[cluster]` secret, the `secret` of every pool (`policy =
+  "cookie"` and the like, fallbacks and inline pools included) and the
+  `headers` of health checks. `GET /config/files` shows the same keys as
+  `***` when they are written in the file, and the placeholder itself when
+  they come from one. A placeholder anywhere else (a backend address, a
+  `request.headers` value) prints its value: keep secrets in those keys.
+- What `GET /config` printed loads again with `POST /load`: a `***` stands
+  for the running secret at the same place (the same pool, or the server at
+  the same position with the same `name`, or `listen` without one). A
+  `***` where nothing runs, or in a server that moved, is refused: type the
+  secret there.
 - The CLI commands that edit the files (`rxh upstream`, `rxh pool`,
   `rxh service`) keep the placeholders in the file, and validate the result
   with the environment and the files the CLI can read.
@@ -398,6 +409,12 @@ so no connection is refused and nothing waiting in a backlog is lost.
   the admin API it sends `SIGUSR2` to the PID in `--pid-file` and returns.
 - A daemon started with `rxh start` keeps its log file, and its PID file
   names the new process once the old one has exited.
+- Refused while rxh runs as PID 1, as in a container without an init
+  (`running as PID 1 (a container): restart the container instead`, `400`):
+  the kernel stops every process of the container when PID 1 exits, the new
+  one too. Restart the container instead. Behind an init (`docker run
+  --init`, compose `init: true`) the upgrade is not refused, but the init
+  exits with the process it started, so it ends the container as well.
 - The new process starts from the configuration file, like a restart:
   changes made through the admin API only, drain and maintenance states,
   counters, rate limit and sticky session tables are not carried over.
@@ -521,13 +538,38 @@ it) from every release tag, built from [`dist/Dockerfile`](../dist/Dockerfile):
 `MAJOR` tag (`1`, `1-alpine`) is added.
 
 Every image runs `rxh run` as UID 65532 with `/var/lib/rxh` as working
-directory. The configuration is `/etc/rxh/rxh.toml` when it is mounted
-there, else `/var/lib/rxh/rxh.toml`; arguments replace the command (`docker run ... ghcr.io/loseardes77/rxh
-validate`). Listeners must bind `0.0.0.0` (or `[::]`) to be reachable from
-outside the container; ports below 1024 work as the unprivileged user
-because Docker allows them in the container network namespace (not with
-`--network host`, where the host's `net.ipv4.ip_unprivileged_port_start`
-applies).
+directory; arguments replace the command (`docker run ... ghcr.io/loseardes77/rxh
+validate`). The configuration is `/var/lib/rxh/rxh.toml`, the
+`rxh.toml` of the working directory, when it exists, else
+`/etc/rxh/rxh.toml` when it is mounted there. The start logs the file in
+use (`Main => Configuration file /var/lib/rxh/rxh.toml`) and warns when
+both exist, as after a first run (below) followed by a mount of
+`/etc/rxh/rxh.toml`: to use the mounted one, delete
+`/var/lib/rxh/rxh.toml` from the volume or set
+`RXH_CONFIG=/etc/rxh/rxh.toml`.
+
+Listeners must bind `0.0.0.0` (or `[::]`) to be reachable from outside the
+container. The binary has the file capability `cap_net_bind_service`, so
+ports below 1024 work as the unprivileged user whatever
+`net.ipv4.ip_unprivileged_port_start` is (`--network host`, Kubernetes,
+Podman). A container that drops every capability must add that one back,
+or the binary does not start (`exec ... operation not permitted`):
+
+```sh
+docker run --cap-drop ALL --cap-add NET_BIND_SERVICE ... ghcr.io/loseardes77/rxh
+```
+
+```yaml
+# Kubernetes
+securityContext:
+  capabilities: { drop: ["ALL"], add: ["NET_BIND_SERVICE"] }
+```
+
+With `no-new-privileges` (`allowPrivilegeEscalation: false`) the binary
+starts without the capability and only ports from
+`ip_unprivileged_port_start` up bind. A hot upgrade (`rxh upgrade`,
+`SIGUSR2`) is refused while rxh is PID 1, as it is in these images: the new
+process would die with the container. Restart the container instead.
 
 ### First run without a configuration
 
@@ -557,7 +599,8 @@ tls = { cert = "/var/lib/rxh/admin-cert.pem", key = "/var/lib/rxh/admin-key.pem"
 
 Keep `/var/lib/rxh` on a volume, or the configuration, the users and the
 certificate go with the container. Replace the certificate files with your
-own to stop the browser warning. Outside the images the option is
+own to stop the browser warning: they are served within 5 seconds, without a
+restart. Outside the images the option is
 `rxh run --init-admin ADDR` (or `RXH_INIT_ADMIN`), which writes the file
 `--config` names, `rxh.toml` by default; without it a missing file is an
 error. An existing file is never touched.
@@ -608,11 +651,11 @@ The Docker provider needs the socket mounted and readable by UID 65532
 
 | Key | Default | Description |
 |---|---|---|
-| `enabled` | `true` | Serve the admin API. The CLI needs it for live changes; without it, `stop` and `reload` fall back to signals and the PID file. |
+| `enabled` | `true` | Serve the admin API. The CLI needs it for live changes; without it, `stop` and `reload` fall back to signals and the PID file, and only signal a daemon that still holds the lock on that file (`stale PID file` otherwise). |
 | `socket` | none | Absolute path of a unix socket served besides `listen`, with mode `0660` and the group of the daemon: whoever may open it is an administrator (or needs the token, when `token` is set), and the CLI uses it when the file exists. With it, a TCP connection from the machine is no administrator for that alone and signs in, and the setup code opens the creation of the first user over plain HTTP from the machine. Must not be the socket of `listen`. Changes need a restart. |
 | `listen` | `"127.0.0.1:2019"` | Where the admin API listens: `ip:port`, or `unix//absolute/path.sock` for a unix socket. A TCP address outside loopback needs `token` or `tls`, and there nobody is an administrator for where it connects from: every caller, the `rxh` commands on the machine included, needs the token or a session. Port 0 is for tests: RXH tells its own admin API from a backend by the configured port. Changes need a restart. |
 | `token` | none | Secret every request must send as `Authorization: Bearer <token>`; `401` otherwise. At least 16 printable ASCII characters, no spaces. Changes need a restart. |
-| `tls` | none | `{ cert = "admin.pem", key = "admin.key" }`: HTTPS on the admin listener, from PEM files; plain HTTP is still answered on the same port, to connections from the machine only. `"auto"` is not available here. A file that cannot be read stops the start. `POST /certificates/reload` (`rxh certs reload`) reads the files again; setting or removing `tls` needs a restart. |
+| `tls` | none | `{ cert = "admin.pem", key = "admin.key" }`: HTTPS on the admin listener, from PEM files. Plain HTTP on the same port is answered for connections from the machine (the `rxh` commands); a browser opening a page over plain HTTP where it could not sign in (any `listen` outside loopback), and every plain HTTP request from another machine, get a `308` redirect to the same URL over HTTPS, on the host and port of their `Host` (else the address they connected to). A connection from another machine gets that redirect and nothing else, then is closed. `"auto"` is not available here. A file that cannot be read stops the start. Changed files are served within 5 seconds, like the certificate files of the servers, and `POST /certificates/reload` (`rxh certs reload`) reads them at once; setting or removing `tls` needs a restart. |
 | `users` | `"rxh-data/users.toml"` | File holding the user accounts and roles of the admin API. A relative path is relative to the directory of the configuration file, like `[acme] storage`, so the daemon and `rxh user` find the same file wherever they run. Must not be empty. Changes need a restart. In the container images the configuration directory is not writable: set an absolute path on the volume, `users = "/var/lib/rxh/users.toml"`. |
 | `public_url` | none | Address where browsers reach the admin API: an `https://` URL, or `http://` on a loopback address (`http://127.0.0.1:2019`), without a user, a password, a query or a fragment; a trailing `/` is removed. `http://` is accepted only with a `listen` that is a loopback address or a unix socket: on any other listener nobody signs in over plain HTTP, so use `https://` there. Required by `oidc`. Changes need a restart. |
 | `oidc` | none | Sign-in through an OpenID Connect provider, see [OpenID Connect](#openid-connect). Changes need a restart. |
@@ -675,8 +718,15 @@ rxh --admin 10.0.0.5:2019 --admin-token kq3Zp0uX7mV9cR2tLw8yHs4d status
   of each connection, so one port answers both. HTTPS (HTTP/1.1, TLS 1.2
   and 1.3, the defaults of a server without `tls_options`) is for
   everybody. Plain HTTP is answered only to a connection from the machine
-  itself; from anywhere else it is closed without an answer. So the CLI and
-  `curl` on the machine reach the API as without `tls`. On `listen =
+  itself; from anywhere else every request gets a `308` redirect to the
+  same URL over HTTPS and nothing else, and the connection is closed. A
+  browser on the machine opening a page (`GET` or `HEAD` that accepts
+  HTML) over plain HTTP gets that redirect too when `listen` is not a
+  loopback address, where it could not sign in. So the CLI and `curl` on
+  the machine reach the API as without `tls`, and `http://host:2019/dashboard`
+  in a browser lands on `https://host:2019/dashboard`. The redirect keeps
+  the host and port of `Host`, or uses the address the connection came to
+  when `Host` is missing or is not a host name or address with a port. On `listen =
   "10.0.0.5:2019"`, not a loopback address, every caller sends the token or
   a session, the machine included:
 
@@ -694,7 +744,7 @@ rxh --admin 10.0.0.5:2019 --admin-token kq3Zp0uX7mV9cR2tLw8yHs4d status
   over TCP from a loopback address or from the very address it connected to
   (the machine calling its own address). The address is the one of the
   connection, not one a header claims. That decides whether plain HTTP is
-  answered on a `tls` listener. It makes the caller an administrator
+  answered or redirected to HTTPS on a `tls` listener. It makes the caller an administrator
   without a token, lets it hold a session on plain HTTP and create the
   first user without the setup code only when `listen` is a unix socket or
   a loopback address. So what stands in front of the API decides, not the
@@ -766,6 +816,17 @@ rxh --admin 10.0.0.5:2019 --admin-token kq3Zp0uX7mV9cR2tLw8yHs4d status
   So are `GET /auth/session`, `POST /auth/login`, `POST /auth/logout`,
   `POST /auth/setup`, `GET /auth/oidc/login` and `GET /auth/oidc/callback`,
   the way in and out for [accounts](#accounts).
+- `GET /healthz` (and `HEAD`) is for health checks and answers anybody,
+  without the token or a session: `200` with the body `ok` (`text/plain`)
+  while the daemon serves, `503` once its listeners shut down (after
+  `rxh stop`, `SIGTERM` or `POST /stop`, while open connections finish).
+  It says nothing else. A daemon with no `[[server]]` answers `200` until
+  the admin API closes. Plain HTTP from the machine is answered on a `tls`
+  listener too, so a container health check needs no certificate:
+
+  ```sh
+  wget -q -O /dev/null http://127.0.0.1:81/healthz   # exit 0 while it serves
+  ```
 - Without `tls` the admin API speaks plain HTTP: the token is as private as
   the network it crosses. Set `tls`, or use a private network, a VPN or an
   SSH tunnel (`ssh -L 2019:/run/rxh/admin.sock host`), not the open
@@ -785,8 +846,29 @@ rxh --admin 10.0.0.5:2019 --admin-token kq3Zp0uX7mV9cR2tLw8yHs4d status
   token comes from `--admin-token` / `RXH_ADMIN_TOKEN`, else from `[admin]
   token` of that file, which is only sent to the `listen` address of the
   same file.
-- `GET /config` shows the token as `***`. Keep the configuration file
-  readable by the daemon's user only.
+- `GET /config` shows the token and the other secrets as `***`. Keep the
+  configuration file readable by the daemon's user only.
+- Every answer has `Cache-Control: no-store` (the dashboard files
+  `no-cache`) and `X-Content-Type-Options: nosniff`; over HTTPS it also
+  has `Strict-Transport-Security: max-age=31536000`, for the host of the
+  admin API only (no `includeSubDomains`, no preload). Plain HTTP never
+  gets it, and neither does a request whose `Host` is an IP address
+  (browsers ignore it there), `localhost` or a name under `.localhost`
+  (it would send every port of the machine to HTTPS). Once a browser has
+  seen it, it uses HTTPS for every port of that host name for a year:
+  reach the admin API by a name that serves nothing else over plain HTTP,
+  or by its address.
+- `HEAD` answers as `GET` without the body, to the same callers. A method
+  a route does not have is `405` with `Allow` listing the ones it has
+  (`HEAD` with `GET`), for anybody, before the token is asked for; a path
+  that is no route stays `404` (`401` without the token). `PATCH` is only
+  listed on `/config/upstream/{name}` and `/config/server/{name}`. `HEAD`
+  on `/auth/oidc/login` and `/auth/oidc/callback` is `405` with `Allow:
+  GET`: it starts no sign-in and uses no code. A body longer
+  than the route takes (64 KiB, 4 MiB for configurations) is `413`: at
+  once, without `100 Continue`, when the client sends `Expect:
+  100-continue` (as `curl` does for large bodies) and a `Content-Length`
+  over the limit; otherwise once the limit is passed.
 
 ### Accounts
 
@@ -855,7 +937,8 @@ curl -b jar -X POST -H 'Origin: https://rxh.example.com:2019' https://rxh.exampl
   "oidc": false,
   "oidc_issuer": null,
   "local": true,
-  "tls": true
+  "tls": true,
+  "token": false
 }
 ```
 
@@ -872,6 +955,8 @@ curl -b jar -X POST -H 'Origin: https://rxh.example.com:2019' https://rxh.exampl
   file, who has a password to change, and `false` for one signed in
   through the provider, which has no password here, and for a caller that
   is not signed in.
+- `token` says whether `[admin] token` is set; the sign-in form offers
+  the token only then.
 - `tls` says whether the admin listener has `[admin] tls`, whatever this
   request came over. On plain HTTP to such a listener the page links to
   the same address over HTTPS; without it, it asks for the token.
@@ -880,8 +965,11 @@ curl -b jar -X POST -H 'Origin: https://rxh.example.com:2019' https://rxh.exampl
   `listen`. A password does not travel in clear text over the network, so
   plain HTTP to any other listener only takes the token.
 - A session is a cookie, `rxh_session`, with `HttpOnly; SameSite=Strict;
-  Path=/` and, over HTTPS, `Secure`. It lasts 12 hours from the sign-in,
-  used or not. Sessions are kept in memory, at most 10 for a user (its
+  Path=/` and, over HTTPS, `Secure`. It ends after an hour without a
+  request that uses it, and 12 hours after the sign-in whatever its use.
+  The dashboard asks the daemon every few seconds while it is open, which
+  keeps the session; a closed tab or a sleeping computer lets it end.
+  Sessions are kept in memory, at most 10 for a user (its
   own oldest goes when it signs in once more) and 1000 in all (then the
   oldest goes): a restart or a hot upgrade of the daemon signs everybody
   out.
@@ -903,8 +991,8 @@ curl -b jar -X POST -H 'Origin: https://rxh.example.com:2019' https://rxh.exampl
   waited and was refused is not a failed one for its name, whose password
   was never compared; it is one of the attempts of its address.
 - After 5 failed sign-ins for a name from one client address, that name is
-  refused from that address for a minute (`429`), with the right password
-  too. For both limits an IPv6 client is its /64 network, not one address
+  refused from that address for a minute (`429` with `Retry-After: 60`,
+  like the limit below), with the right password too. For both limits an IPv6 client is its /64 network, not one address
   of it, and an IPv4 address is the same client when it comes mapped in
   IPv6. A wrong `current` in `PUT /auth/password` counts as one. A sign-in
   counts as failed until its password is found right, so more than five at
@@ -952,8 +1040,10 @@ answered:
   curl -d '{"name": "ana", "password": "correct horse", "code": "k7m2xq9hpd"}' https://rxh.example.com:2019/auth/setup
   ```
 
-Anybody else gets `403`, and once a user exists everybody gets `409`: the
-code is of no use any more. There are no default credentials. On a
+Anybody else gets `403`: `wrong setup code` when a code was sent where
+it can be used and is not the one of the log, otherwise `creating the
+first user needs an administrator or the setup code`. Once a user exists
+everybody gets `409`: the code is of no use any more. There are no default credentials. On a
 `listen` that is not loopback, with `tls` and no `token`, the code is the
 only way through the API, from the machine too; `rxh user add` creates the
 first user without the API.
@@ -1322,7 +1412,8 @@ manages its own hosts and nothing else.
    Keep the local administrator of step 3 (`ana`): with an empty users
    file the setup code is written to the log at every start and stays
    valid, and a local administrator is the way back in when the provider
-   is down. A provider session ends after 12 hours, at sign-out, or when
+   is down. A provider session ends after an hour unused or 12 hours in
+   all, at sign-out, or when
    the daemon restarts or is upgraded; removing the person at the provider
    does not end one already made. To take someone's access at once, remove
    or empty the role in the users file (`web-editors` here).
@@ -1355,10 +1446,10 @@ What is not there:
   else (a query parameter, a fragment) is never accepted.
 - **Single sign-out.** Signing out of rxh ends the rxh session only, not
   the one at the provider; signing out at the provider leaves the rxh
-  session until its 12 hours are over.
+  session until it is an hour unused or 12 hours old.
 - **Refresh.** No refresh token is kept and nothing is asked of the
   provider after the sign-in. The groups, and so the roles, of a provider
-  user are those of the sign-in for the 12 hours of the session; taking
+  user are those of the sign-in for the whole session; taking
   someone out of a group at the provider takes effect at their next
   sign-in. What a role grants is read from the users file on every
   request, so a role edited or removed there applies at once.
@@ -1507,10 +1598,11 @@ What the user may do is worked out on every request from the roles of the
 session and the users file as it is then: a role edited or removed with
 `PUT`/`DELETE /roles/{name}` applies at once. The groups are those of the
 sign-in: a user taken out of a group at the provider keeps its roles until
-the session ends, 12 hours at most. Signing out ends the rxh session only,
+the session ends, 12 hours at most (an hour unused). Signing out ends the rxh session only,
 not the one at the provider.
 
-A session of a provider user ends in three ways: after its 12 hours, when
+A session of a provider user ends in three ways: after an hour unused or
+12 hours in all, when
 the user signs out, and when the daemon restarts or is upgraded
 (`rxh upgrade`), which ends every session. Removing the person at the
 provider, or from a group there, does not end a session already made. To
@@ -1582,7 +1674,10 @@ does and changes its configuration. It is embedded in the binary, loads
 nothing from other sites, and has no key: it is there whenever the admin API
 is. `/dashboard/` redirects to `/dashboard`, and so does `/` for a browser
 (a request whose `Accept` names `text/html`); the CLI and `curl` still get
-the status there. The daemon writes the address to its log when it starts
+the status there. The redirect is relative (`Location: dashboard` from
+`/`, `../dashboard` from `/dashboard/`), so it stays under the path
+prefix of a proxy that serves the API at `https://example.com/rxh/`. The
+page and its files are sent with `Referrer-Policy: no-referrer`. The daemon writes the address to its log when it starts
 (`Admin => Dashboard on http://127.0.0.1:2019/dashboard`), and `rxh status`
 prints it on its `dashboard` line.
 
@@ -1693,7 +1788,9 @@ The page and [accounts](#accounts):
   are not shown. What the daemon refuses, a key the user may not set for
   example, is shown next to the form with the path of the key, and the
   form keeps what was typed.
-- A session ends after 12 hours, or when the password of the user changes:
+- A session ends after 12 hours, after an hour without a request (the
+  open page polls, so this is a closed or sleeping tab), or when the
+  password of the user changes:
   the next call is answered `401` and the sign-in form comes over the
   page. An open form stays behind it with what was typed, to be saved
   after signing in. Until then the page asks the daemon nothing. When
@@ -1935,7 +2032,10 @@ File permissions:
 running one. `PATCH /config/upstream/{name}` and `PATCH /config/server/{name}`
 change one pool or one server. All three validate the result and swap to it
 like `rxh reload`: zero downtime, and a rejected change (`400` with the
-reason) leaves the running configuration untouched.
+reason) leaves the running configuration untouched. A `***` that
+`GET /config` printed for a secret stands for the running one in all
+three, see [Environment variables and secret files](#environment-variables-and-secret-files)
+for what is masked.
 
 ```bash
 # A whole configuration, TOML or JSON.
@@ -2197,10 +2297,10 @@ forward = "@app"
     with `proxy_protocol_in` without a balancer in front that sends the
     PROXY header, cannot pass validation.
   - The [HTTP to HTTPS redirect](#http-to-https-redirect), on by default
-    for `tls = "auto"` servers, is such a server: it listens on the
+    for every server with `tls`, is such a server: it listens on the
     addresses of the TLS server with `http_port`, all the time. Port 80
-    usually needs root or `CAP_NET_BIND_SERVICE`; if it cannot be bound the
-    daemon does not start.
+    usually needs root or `CAP_NET_BIND_SERVICE`; with HTTP-01 challenges
+    it must be bound, or the daemon does not start.
   - With `https_redirect = false` and no server of the configuration on
     `http_port`, rxh opens a challenge-only listener on `0.0.0.0:http_port` while it obtains
     certificates, and closes it afterwards. It never shares the port
@@ -2240,7 +2340,9 @@ forward = "@app"
   ones and ones expiring within `renew_before` are obtained in the
   background and swapped in without a restart; a daily check renews them.
   After a failed order a name waits an hour before the next one at the same
-  CA, also across reloads (logged once); changing `ca` or fixing a local
+  CA, then twice as long after each failure in a row, up to a day, also
+  across reloads (logged once); a certificate obtained starts again from an
+  hour; changing `ca` or fixing a local
   problem (blocked or busy `http_port`) and reloading retries at once. An
   order that is running when the configuration reloads finishes, and the new
   configuration picks the certificate up from the storage. A round gives up
@@ -2736,7 +2838,8 @@ A pool is a group of backends plus the rules to choose between them. Servers
 use it with `forward = "@NAME"`. The same table can also be written inline in
 a server: `forward = { policy = "...", backends = [...] }`. Pool names
 appear in `rxh status`; inline pools are named `server[INDEX]#PATTERN` or
-`SERVER_NAME#PATTERN`.
+`SERVER_NAME#PATTERN`, so `#` is not allowed in the name of a
+`[upstream.NAME]` table (`rxh validate` rejects it).
 
 | Key | Default | Caddy equivalent | Description |
 |---|---|---|---|
@@ -2746,14 +2849,14 @@ appear in `rxh status`; inline pools are named `server[INDEX]#PATTERN` or
 | `key` | | `query [key]`, `header [field]`, `cookie [name]` | Query parameter, header or cookie name. Required for `query` and `header`; `cookie` defaults to `lb`. |
 | `secret` | `""` | `cookie name <secret>` | HMAC secret of the `cookie` policy. |
 | `fallback` | `"random"` | `fallback` | Policy used when the key of `query`, `header`, `uri_hash` or `cookie` is missing. A policy name, or a table `{ policy, key, choose, secret, fallback }` whose own `fallback` nests another one, for example `fallback = { policy = "header", key = "x-user", fallback = "round_robin" }`. A `query`, `header` or `cookie` fallback uses its own `key`. Cookie values use the secret of the first `cookie` policy in the chain. |
-| `retry_match` | unset | `lb_retry_match` | `{ method = [...], status = [...] }`. `method`: methods whose bodyless requests are retried on another backend (default `GET`, `HEAD`, `OPTIONS`). `status`: response statuses (`"503"`, `"5xx"`) that make the proxy drop the response and retry another backend, only for requests retryable under `method`. Retries obey `retries` and `try_duration`; when they run out, the last response is returned. |
-| `retries` | `0` | `lb_retries` | Extra attempts after a failure. |
+| `retry_match` | unset | `lb_retry_match` | `{ method = [...], status = [...] }`. `method`: methods whose bodyless requests are retried on another backend (default `GET`, `HEAD`, `OPTIONS`). `status`: response statuses (`"503"`, `"5xx"`) that make the proxy drop the response and retry another backend (the same one only when no other is available), only for requests retryable under `method`. Retries obey `retries` and `try_duration`; when they run out, the last response is returned. |
+| `retries` | `0` | `lb_retries` | Extra attempts after a failure. A retry goes to a backend the request has not failed on yet (a failed connection, a failed round trip or a `retry_match.status` response), whatever the policy (`first`, hash and `cookie` included), and back to the failed ones only when no other backend is available. |
 | `try_duration` | unset | `lb_try_duration` | Keep retrying for this long. Wins over `retries`. Round-trip and `retry_match.status` retries wait `try_interval` first and are skipped when that wait would pass this limit, counted from the first attempt. |
 | `try_interval` | `"250ms"` | `lb_try_interval` | Wait between attempts. |
 | `retry_budget` | unset | Envoy `retry_budget` | `{ percent = 20, min_retries = 3 }`: bound on the requests of the pool that are retrying or hedged at the same time, see [Retry budgets and hedging](#retry-budgets-and-hedging). |
 | `hedge_delay` | unset | Envoy `hedge_policy` | A retryable HTTP request without response headers after this long is also sent to a second backend; the first response wins, see [Retry budgets and hedging](#retry-budgets-and-hedging). `0` is rejected. |
 | `dial_timeout` | `"3s"` | `dial_timeout` | Connect timeout. |
-| `response_header_timeout` | unset | `response_header_timeout` | Time from sending the request to receiving the response headers. On expiry the client gets `504 Gateway Timeout` and the backend counts a passive failure. |
+| `response_header_timeout` | `"60s"` | `response_header_timeout` | Time from sending the request to receiving the response headers. On expiry the client gets `504 Gateway Timeout` and the backend counts a passive failure. The default matches Nginx `proxy_read_timeout`; give long-polling backends that hold the response headers longer a larger value (`0` is rejected). |
 | `read_timeout` | unset | `read_timeout` | An upstream read that makes no progress for this long fails the connection (also idle pooled connections and upgraded tunnels). |
 | `write_timeout` | unset | `write_timeout` | An upstream write that makes no progress for this long fails the connection. |
 | `h2c` | `false` | `h2c://` | Speak cleartext HTTP/2 to the backends, over `http2_conns_per_host` shared connections each. |
@@ -2841,8 +2944,8 @@ binary `"KiB"`, `"MiB"`, `"GiB"` (powers of 1024). No fractions.
 | `random` | A random available backend. | all |
 | `random_choose` | The least loaded of `choose` random backends. | all |
 | `first` | The first available backend in order. Use it for primary/standby failover. | all |
-| `round_robin` | Each backend in turn, ignoring weights. | all |
-| `weighted_round_robin` | Each backend in proportion to its `weight`, smoothly interleaved. Weight 0 takes a backend out of rotation. | all |
+| `round_robin` | Each backend in turn, ignoring weights. The turns of a backend that is down or drained go to every other backend in turn, not only to the next one. | all |
+| `weighted_round_robin` | Each backend in proportion to its `weight`, smoothly interleaved (nginx's smooth weighted round robin; any weight up to 4294967295 costs the same). Weight 0 takes a backend out of rotation; the share of a backend that is down or drained goes to the others in proportion to their weights. | all |
 | `least_conn` | The backend with the fewest requests (HTTP) or connections (TCP/UDP) in flight. | all |
 | `ip_hash` | Rendezvous hash of the peer IP. | all |
 | `client_ip_hash` | Rendezvous hash of the client IP from `X-Forwarded-For`, when the peer is in `trusted_proxies`. | all |
@@ -2915,8 +3018,8 @@ without either, a TCP connect.
 | `grpc_service` | | Service name of gRPC checks. Unset asks for the server as a whole. |
 | `port` | backend port | Check this port on the backend host. |
 | `upstream` | | Check this fixed `host:port` for every backend. |
-| `interval` | `"30s"` | Time between checks. |
-| `timeout` | `"5s"` | Limit for one check. |
+| `interval` | `"30s"` | Time between checks, above `0s`. |
+| `timeout` | `"5s"` | Limit for one check, above `0s`. |
 | `passes` | `1` | Consecutive passes to mark a backend healthy. |
 | `fails` | `1` | Consecutive failures to mark a backend unhealthy. |
 | `method` | `"GET"` | HTTP method. |
@@ -3207,7 +3310,7 @@ socket, except that `http` servers listing the same address share one socket
 | `groups` | | Groups of this host, like `["web", "customers"]`; admin API roles grant permissions on groups. Each name matches `[a-z0-9][a-z0-9_-]*`, at most 64 bytes, listed once. |
 | `client_auth` | | `{ mode, ca, header }`: ask clients for a certificate in the TLS handshake, see [Client certificates (mTLS)](#client-certificates-mtls) (servers with `tls` only). |
 | `tls_options` | | `{ min_version, cipher_suites, curves, ocsp_stapling }`: what the TLS handshake accepts, and OCSP stapling, see [TLS options](#tls-options) (servers with `tls` only). |
-| `https_redirect` | `true` with `tls = "auto"`, else `false` | Redirect plain HTTP requests for this TLS server to HTTPS, see [HTTP to HTTPS redirect](#http-to-https-redirect) (http servers with `tls` only). |
+| `https_redirect` | `true` with `tls` | Redirect plain HTTP requests for this TLS server to HTTPS, like Caddy, see [HTTP to HTTPS redirect](#http-to-https-redirect) (http servers with `tls` only). Unset, a redirect port that cannot be bound is skipped with a warning, except when `tls = "auto"` servers use HTTP-01 challenges; `true` makes it an error. |
 | `http2` | `true` | Accept HTTP/2 (h2 over TLS, h2c in cleartext). |
 | `http3` | unset | Serve HTTP/3 on the UDP port of each `listen` address, see [HTTP/3](#http3). Unset means on for `http` servers with `tls`. `true` makes a UDP port that cannot be bound a start error. `false` turns HTTP/3 off. |
 | `trusted_proxies` | `[]` | CIDR ranges (or `"private_ranges"`) allowed to set `X-Forwarded-*` and the client IP. With `proxy_protocol_in`, also the only peers allowed to send a PROXY header (any peer when empty). |
@@ -3219,13 +3322,13 @@ socket, except that `http` servers listing the same address share one socket
 | `error_pages` | | `{ "404" = "404.html", "5xx" = "50x.html" }`: files replacing the body of the errors rxh answers itself, see [Error pages](#error-pages) (http only). |
 | `max_connections_per_ip` | | Concurrent connections of one client IP; more are closed on accept, see [Connections per client](#connections-per-client) (http and tcp). QUIC connections count too. |
 | `proxy_protocol` | | `"v1"` or `"v2"`: send a PROXY protocol header with the client address on every new connection to a backend, see [PROXY protocol output](#proxy-protocol-output) (http and tcp). |
-| `proxy_protocol_in` | `false` | Require a PROXY protocol header (v1 or v2) at the start of every connection and use its source address as the client address, see [PROXY protocol input](#proxy-protocol-input) (http and tcp). Set `trusted_proxies` too: with it empty any directly connecting client can spoof its address. |
+| `proxy_protocol_in` | `false` | Require a PROXY protocol header (v1 or v2) at the start of every connection and use its source address as the client address and its destination as the address connected to, see [PROXY protocol input](#proxy-protocol-input) (http and tcp). Set `trusted_proxies` too: with it empty any directly connecting client can spoof its address. |
 | `match_timeout` | `"3s"` | Time a client has to send the PROXY header (`proxy_protocol_in`) and, on `tcp` servers with layer 4 matchers, the first bytes the matchers look at. |
 | `read_header_timeout` | `"30s"` (TLS handshake `"10s"`) | Time a client has to send the request headers; slower clients are disconnected (http only). It also bounds the TLS handshake (`http` and `tcp` servers with `tls`) and the time to the first complete request head of a connection, HTTP/2 included, so clients that connect and send nothing are closed too. When unset, request heads get 30 seconds and TLS handshakes 10 seconds. On a listener shared by several http servers, this and `idle_timeout` come from the first server. |
-| `idle_timeout` | unset | Keep-alive HTTP connections without traffic and without requests in flight for this long are closed; for HTTP/3, connections without requests in flight, see [HTTP/3](#http3). For `tcp`, a connection with no traffic in either direction for this long is closed. |
+| `idle_timeout` | `"5m"` (http), unset (tcp) | Keep-alive HTTP connections without traffic and without requests in flight for this long are closed, HTTP/1 and HTTP/2 alike; for HTTP/3, connections without requests in flight, see [HTTP/3](#http3). For `tcp`, a connection with no traffic in either direction for this long is closed; unset, it never is. |
 | `stream_timeout` | unset | Maximum lifetime of upgraded HTTP tunnels (WebSockets) and of `tcp` connections. |
 | `stream_close_delay` | unset | Upgraded HTTP tunnels (WebSockets) are closed this long after the listener stops, on a reload that replaces it or on shutdown; `"0s"` closes them at once, like Caddy's default. Spreading the reconnects of many clients over the delay avoids a thundering herd. Unset keeps tunnels open across reloads until either side ends them (on daemon exit they end with the process). Example: `stream_close_delay = "5m"` (http only). |
-| `udp_idle_timeout` | `"60s"` | Idle time after which a UDP client session ends (udp only). |
+| `udp_idle_timeout` | `"60s"` | Idle time after which a UDP client session ends (udp only), above `0s`. |
 | `request`, `response`, `cache`, `encode` | | Same as in `match` entries, for the single pattern form. |
 
 A `udp` server takes exactly one `forward` and no `match`. A `tcp` server
@@ -3271,11 +3374,12 @@ forward = [{ pool = "v1", weight = 90 }, { pool = "v2", weight = 10 }]
 
 The pools take turns in the smooth weighted round robin order (the one of
 `weighted_round_robin`), so the shares hold exactly over every cycle of
-`sum of weights / gcd` requests, then each pool picks a member with its own
+`sum of weights` requests, then each pool picks a member with its own
 policy, retries and health checks. A pool whose members are all down or
-full (active or passive health checks) gives its turn to the next pool of
-the cycle, so a broken canary stops getting traffic until it recovers; when
-no pool has an available member, the pool whose turn it is answers.
+full (active or passive health checks) is left out and its share goes to
+the other pools in proportion to their weights, so a broken canary stops
+getting traffic until it recovers; when no pool has an available member,
+they all take turns as usual and answer with their error.
 
 Weight `0` keeps a pool listed without traffic; change the weights and
 reload (`rxh reload`, or `watch = true`) to shift the traffic. At least
@@ -3598,7 +3702,7 @@ http3 = false                   # unset: on; true: a taken UDP port fails the st
 - `idle_timeout` works as over TCP: a connection without requests in
   flight for that long gets a GOAWAY and is closed: the GOAWAY leaves
   between one and two `idle_timeout`s after its last response. A request in flight is never cut
-  by it, however long the backend takes. Unset, there is no idle limit.
+  by it, however long the backend takes. Unset, it is 5 minutes.
   Apart from that, RXH sends a QUIC PING every 10 seconds and drops a
   connection whose client stays silent for 30 seconds.
 - With `runtime = "per_core"`, QUIC runs on the main runtime.
@@ -3664,7 +3768,7 @@ match = [
 | Key | Description |
 |---|---|
 | `uri` | Path prefix. Default `"/"`. Combined (AND) with the matchers below. |
-| `host` | Host name or list: exact (`"example.com"`) or leading wildcard (`"*.example.com"`, one or more labels, not `example.com` itself). Case insensitive, the port is ignored. Uses the `Host` header, or the `:authority` of HTTP/2. |
+| `host` | Host name or list: exact (`"example.com"`) or leading wildcard (`"*.example.com"`, one or more labels, not `example.com` itself). Case insensitive, the port is ignored. Uses the `Host` header, or the `:authority` of HTTP/2. An internationalized name (`"bücher.example"`) matches its ASCII form (`xn--bcher-kva.example`), which clients send. |
 | `path` | Pattern or list; any may match. Exact (`"/health"`), prefix (`"/api/*"`), suffix (`"*.php"`) or with `*` in the middle (`"/user/*/profile"`). Must start with `/` or `*`. `*` matches any run of characters, `/` included. Case sensitive. |
 | `method` | Method or list, case insensitive. |
 | `header` | `{ name = "value" }`: the header must have this exact value (one of its values); `"*"` only requires the header. |
@@ -3680,12 +3784,12 @@ match = [
 | `mirror` | Copies of the requests sent to other pools, their responses dropped: `{ pool, percent, max_body_size }` or a list, see [Request mirroring](#request-mirroring) (`forward` only). |
 | `request.method` | Method the request is forwarded or served with instead of its own (upper cased), for example `"POST"`. |
 | `request.max_body_size` | [Size](#sizes): largest request body accepted, for example `"10MB"`. Larger ones get `413 Content Too Large`: at once when `Content-Length` says so (nothing is sent to the backend), else when the streamed body passes the limit, which aborts the upstream request (with `request_buffers` at least as large, the backend is never contacted). Unset means no limit; `0` is rejected. Also on `serve` and `redirect` routes, by `Content-Length`. Example: `request = { max_body_size = "10MB" }`. |
-| `encode` | List of `zstd`, `br`, `gzip`: compress this route's responses (files and proxied) with the first one the client accepts in `Accept-Encoding`. Only text, JSON, JavaScript, XML, SVG and WebAssembly responses without a `Content-Encoding`, and never `206` or `304`. Removes `Content-Length`, adds `Vary: Accept-Encoding`, makes a strong `ETag` weak. |
+| `encode` | List of `zstd`, `br`, `gzip`: compress this route's responses (files and proxied) with the first one the client accepts in `Accept-Encoding`. Only text, JSON, JavaScript, XML, SVG and WebAssembly responses without a `Content-Encoding`, and never `206` or `304`. Removes `Content-Length` and `Accept-Ranges`, adds `Vary: Accept-Encoding`, makes a strong `ETag` weak. |
 | `request.headers.set` | Headers to set on the upstream request, `{ name = "value" }`. |
 | `request.headers.add` | Headers to append a value to, keeping existing ones, `{ name = "value" }`. |
 | `request.headers.remove` | Headers to remove from the upstream request. A trailing `*` removes every header with that prefix (`"x-debug-*"`); `"*"` alone is rejected. |
 | `request.headers.replace` | `{ "name" = { search = "regex", replace = "text $1" } }`: rewrites each value of the header with a regex. An invalid regex is a configuration error. |
-| `request.headers.forwarded` | `{ extend = true, by = "name" }`: RFC 7239 `Forwarded` header. `extend = false` replaces client values. |
+| `request.headers.forwarded` | `{ extend = true, by = "name" }`: RFC 7239 `Forwarded` header. `extend = true` appends to the value of a peer in `trusted_proxies`; values from other peers, and every value with `extend = false`, are replaced. |
 | `response.headers.set` / `add` / `remove` / `replace` | Same for the response. |
 | `response.headers.via` | `{ extend = true }` appends this proxy to `Via`. |
 | `response.headers.server` | `{ override = true, version = true }`: replace the backend `Server` header with `rxh/VERSION`. |
@@ -3717,7 +3821,7 @@ IPv6 clients (`::ffff:10.0.0.1`) are checked as IPv4.
 
 | Protocol | Client IP | Rejected client |
 |---|---|---|
-| `http` | The left-most `X-Forwarded-For` entry when the peer is in `trusted_proxies`, else the peer (or the PROXY header source with `proxy_protocol_in`) | `403 Forbidden`, nothing reaches the backend |
+| `http` | The right-most `X-Forwarded-For` entry not in `trusted_proxies` when the peer is in it (see below), else the peer (or the PROXY header source with `proxy_protocol_in`) | `403 Forbidden`, nothing reaches the backend |
 | `tcp` | The peer, or the PROXY header source | Connection closed before the TLS handshake, with a log line |
 | `udp` | The sender of the datagram | Datagram dropped, without a log line |
 
@@ -3728,9 +3832,14 @@ route whose lists reject the client answers `403`. On a shared address each
 server's lists apply to its own routes only. `tcp` and `udp` servers take the
 lists on the server, not in `match` entries.
 
-With `trusted_proxies`, the proxy in front must replace `X-Forwarded-For`
-(or append to a value it trusts): rxh takes the left-most entry, so a
-proxy that keeps what the client sent lets the client pick its address.
+With `trusted_proxies`, rxh reads `X-Forwarded-For` from the right and
+takes the first address that is not in `trusted_proxies`, like Nginx
+`real_ip_recursive on`: each trusted proxy appended the address it saw, so
+entries further left were written by the client and are ignored. A proxy
+in front may append to what the client sent. When every entry is trusted
+the left-most one is the client; an entry that is not an IP address stops
+the walk at the last trusted address. Example: peer `10.0.0.2` (trusted)
+and `X-Forwarded-For: 6.6.6.6, 1.2.3.4, 10.0.0.9` give `1.2.3.4`.
 
 ```toml
 [[server]]
@@ -3816,7 +3925,7 @@ reaching the backend. Requests are rejected, never delayed.
 | `rate` | required | Requests allowed every `per`, at least 1. |
 | `per` | `"1s"` | Period of `rate`: `{ rate = 30, per = "1m" }` is one request every 2 seconds. |
 | `burst` | `rate` | Size of the bucket: requests a client can send at once after a pause. |
-| `key` | `"client_ip"` | What identifies a client. `"client_ip"`: the left-most `X-Forwarded-For` entry when the peer is in `trusted_proxies`, else the peer (or the PROXY header source). `"header:<name>"`: the value of a request header, such as an API key; requests without the header are counted by client IP. |
+| `key` | `"client_ip"` | What identifies a client. `"client_ip"`: the right-most `X-Forwarded-For` entry not in `trusted_proxies` when the peer is in it, else the peer (or the PROXY header source). `"header:<name>"`: the value of a request header, such as an API key; requests without the header are counted by client IP. |
 
 A server limit is shared by all the routes of the server; a route limit
 counts the requests of that route only. A request must pass both, the
@@ -4214,7 +4323,7 @@ error_pages = { "404" = "/srv/errors/404.html", "503" = "/srv/errors/maintenance
 listen = "0.0.0.0:443"
 host = "example.com"
 tls = { cert = "cert.pem", key = "key.pem" }
-https_redirect = true    # implied by tls = "auto"
+https_redirect = true    # must bind; unset: skipped with a warning if it cannot
 forward = "@app"
 ```
 
@@ -4224,21 +4333,40 @@ on the addresses of that server with the port replaced by `[acme] http_port`
 `Location: https://{host}{uri}`, plus `:port` when the server does not
 listen on 443 (the first port of `listen` is used).
 
-- It is on by default for `tls = "auto"` servers (`https_redirect = false`
-  turns it off) and off for servers with certificate files.
+- It is on by default for every `http` server with `tls`, certificate
+  files included, like Caddy; `https_redirect = false` turns it off. Port
+  80 usually needs root or `CAP_NET_BIND_SERVICE`. When the default
+  redirect (`https_redirect` unset) cannot bind its port, because it is
+  taken or needs privileges, rxh logs a warning
+  (`HTTP to HTTPS redirect not started: cannot listen on ...`) and starts,
+  or reloads, without it; set `https_redirect = false` or another `[acme]
+  http_port` to silence it. With `https_redirect = true` the same failure
+  stops the start (or the reload), and so it does while a `tls = "auto"`
+  server gets certificates with HTTP-01 challenges, which are answered on
+  that port. A redirect listener shared with a plain `http` server of the
+  configuration must always bind.
 - Only requests for the `host` names of the TLS server are redirected;
   without `host`, every request is. Other requests get `404`.
 - Plain `http` servers of the configuration on the same address share the
   socket and their routes go first, so they can keep serving some paths or
   hosts over HTTP; a route there that matches everything disables the
   redirect.
-- The redirect listener inherits `trusted_proxies`, `proxy_protocol_in`,
-  `max_connections` and the timeouts of the TLS server, and shows up as an
-  extra listener in `rxh status`.
+- The redirect listener inherits `host`, `trusted_proxies`,
+  `proxy_protocol_in`, `max_connections`, `max_connections_per_ip`,
+  `groups` and the timeouts of the TLS server, and nothing else: its
+  `basic_auth`, `forward_auth`, `rate_limit`, IP and country lists,
+  `cors`, `security_headers` and `error_pages` do not run before the
+  redirect, so no password is asked for over plain HTTP. On an address a
+  plain server already uses, `proxy_protocol_in` and
+  `max_connections_per_ip` come from that server. It shows up as an extra
+  listener in `rxh status`.
 - `https_redirect = true` is a configuration error on servers without `tls`,
   when every `listen` port is 0, and when a TLS or `tcp` server uses
-  `http_port`. The automatic redirect of `tls = "auto"` is skipped silently
-  in the last two cases.
+  `http_port`. The default redirect (`https_redirect` unset) is skipped
+  silently in the last two cases.
+- Plain HTTP sent to the TLS port itself gets `400 Bad Request` with
+  `Client sent an HTTP request to an HTTPS server.` (like Go and Caddy) and
+  the connection is closed.
 
 ### `match` entries of `tcp` servers (layer 4 routing)
 
@@ -4321,9 +4449,12 @@ another RXH with `proxy_protocol`), set `proxy_protocol_in = true` on an
 header, read within `match_timeout`, before TLS and before any matching. Its
 source address becomes the client address everywhere: logs, `ip_hash`,
 `remote_ip`, `X-Forwarded-For`, `Forwarded`, `trusted_proxies` decisions and
-the outgoing `proxy_protocol` header. Connections without a
-valid header are closed. A v2 `LOCAL` header (health checks of the balancer),
-`UNKNOWN` (v1) and unix or unspecified addresses keep the real peer.
+the outgoing `proxy_protocol` header. Its destination address stands for the
+address the client connected to: it is the destination of the outgoing
+`proxy_protocol` header, and the `Host` given to HTTP/1.0 requests without
+one. Connections without a valid header are closed. A v2 `LOCAL` header
+(health checks of the balancer), `UNKNOWN` (v1) and unix or unspecified
+addresses keep the real peer and the listener address.
 
 ```toml
 [[server]]
@@ -4346,8 +4477,11 @@ header.
 
 `proxy_protocol = "v1"` (text) or `"v2"` (binary) on an `http` or `tcp` server
 starts every new connection to a backend with a PROXY protocol header: the
-source is the client address (the one of the incoming header with
-`proxy_protocol_in`) and the destination the address the client connected to.
+source is the client address and the destination the address the client
+connected to (both from the incoming header with `proxy_protocol_in`).
+When only one of them is IPv6 (an IPv6 client on an IPv4 listener, or an
+IPv4-mapped address in the incoming header), the other one is sent as an IPv4-mapped IPv6 address
+(`::ffff:192.0.2.1`), as HAProxy does, with `TCP6` (v1) or `AF_INET6` (v2).
 The backend must expect it (`accept-proxy` in HAProxy, `listen ... proxy_protocol`
 in nginx, `proxy_protocol_in` in RXH). With TLS backends the header goes first,
 in cleartext, and the TLS handshake follows.
@@ -4402,13 +4536,26 @@ multiple ranges send the whole file. `If-Range` is honored with a
 | `X-Forwarded-For` | Client IP. Appended to the existing value only when the peer is trusted. |
 | `X-Forwarded-Proto` | `http` or `https`. |
 | `X-Forwarded-Host` | Original `Host`. |
-| `Forwarded` | `for="ip:port";by=NAME;host=HOST;proto=http` |
+| `Forwarded` | `for="ip:port";by=NAME;host=HOST;proto=http`. Appended to the client's value only when the peer is trusted and `forwarded.extend` is on. |
 | `Via` | `1.1 NAME` |
-| `Host` | Unchanged. HTTP/2 `:authority` becomes `Host` for HTTP/1.1 backends. |
+| `Host` | The host the request was routed on. The authority of an absolute-form target (`GET http://example.com/ HTTP/1.1`) or the HTTP/2 and HTTP/3 `:authority` replaces the client's `Host`. An HTTP/1.0 request without `Host` gets the listener address. |
 
-Hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`, `Upgrade`, ... and every
-header listed in `Connection`) are removed in both directions, except what an
-upgrade (WebSocket) needs.
+`X-Real-IP`, `X-Forwarded-Port`, `X-Forwarded-Prefix` and
+`X-Forwarded-Server` sent by a peer that is not in `trusted_proxies` are
+removed; `request.headers.set` can still set them.
+
+An HTTP/1.1 request without `Host`, and any request with more than one
+`Host` line, is answered `400 Bad Request` before routing (RFC 9112
+section 3.2).
+
+Hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`, `Upgrade`,
+`HTTP2-Settings`, ... and every header listed in `Connection`) are removed
+in both directions, except what an upgrade (WebSocket) needs. `Connection`
+cannot list `Host` or `Content-Length` away. `Upgrade: h2c` is never passed
+on: the request reaches the backend as an ordinary HTTP/1.1 request, and
+other protocols listed with it are still offered. An upgrade request with
+a body (a `Content-Length` above 0 or a chunked body) gets
+`400 Bad Request`: only bytes after the head are tunneled.
 
 ## Reloads
 

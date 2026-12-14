@@ -59,6 +59,17 @@
   http://.../dashboard`, `rxh status` prints a `dashboard` line (`"dashboard"`
   in `GET /status`), and a browser opening `/` is redirected to
   `/dashboard`.
+- `GET /healthz` on the admin API answers anybody, without token or
+  session: `200 ok` while serving, `503 shutting down` while the listeners
+  drain.
+- `GET /auth/session` reports `token` (whether `[admin] token` is set); the
+  dashboard offers the token sign-in only then.
+- `host` patterns written in Unicode (`bücher.example`) match their
+  punycode form (`xn--bcher-kva.example`) in HTTP routing, TLS certificate
+  selection and layer 4 SNI matching.
+- A fresh dashboard explains what a host is and offers "Add your first
+  host"; required fields are marked, leaving an editor with unsaved
+  changes asks first, and errors show the reason before the details.
 
 ### Changed
 
@@ -92,6 +103,34 @@
   formula removes that table).
 - An `rxh` command that may not open the admin socket says how to get
   access (the group `rxh`, or `sudo`) instead of editing the files.
+- `https_redirect` defaults to on for every `tls` server, not only
+  `tls = "auto"`: a server with certificate files also answers plain HTTP
+  on `[acme] http_port` with a 308 to HTTPS. When that port is taken or
+  needs privileges, the default redirect is skipped with a warning (on
+  start and reload); `https_redirect = true`, or a `tls = "auto"` server
+  using HTTP-01, keeps it mandatory. `rxh adapt` emits
+  `https_redirect = false` for every nginx TLS server and applies Caddy
+  `disable_redirects` to certificate files too.
+- `idle_timeout` defaults to 5 minutes and `response_header_timeout` to 60
+  seconds, so idle clients and stalled backends no longer hold a
+  connection forever.
+- With `proxy_protocol_in`, the destination of the incoming PROXY header is
+  passed on in the outgoing `proxy_protocol` header instead of the listener
+  address.
+- `#` is not allowed in `[upstream.NAME]` names (reserved for inline
+  pools); `health.interval`, `health.timeout` and `udp_idle_timeout` of
+  `"0s"` are rejected by validation.
+- `rxh start` waits until the daemon is ready, or says why it failed. CLI
+  commands name the configuration file they read and fail on an unreadable
+  one instead of using defaults.
+- `rxh upgrade` is refused when the daemon runs as PID 1 (a container).
+  The Docker image sets `cap_net_bind_service` on the binary; with
+  `--cap-drop ALL`, add `--cap-add NET_BIND_SERVICE` back.
+- ACME retries a failed order with exponential backoff, from 1 hour to 24
+  hours. `dist/rxh.service` gets more systemd hardening (exposure 6.5 to
+  2.7), `UMask=0027` and `TimeoutStopSec=90s`.
+- Admin sessions also end after one hour without a request (the 12 hour
+  cap stays).
 
 ### Fixed
 
@@ -106,7 +145,32 @@
 - A listener that cannot bind names its address: `cannot listen on
   127.0.0.1:80: Permission denied`, with a hint about root and
   `CAP_NET_BIND_SERVICE` for ports below 1024, instead of `IO error:
-  Permission denied`.
+  Permission denied`. A port already in use asks whether another server
+  holds it; server listeners get the same hints as the admin API.
+- With `[admin] tls`, plain HTTP gets a 308 to the same URL over HTTPS
+  instead of a reset connection; plain HTTP sent to a TLS server gets
+  `400 Client sent an HTTP request to an HTTPS server`.
+- The admin API answers HEAD like GET, a method a route does not have with
+  `405` and `Allow` (PATCH only where a section can be patched; HEAD on
+  the OIDC routes starts no sign-in), a body over the limit with `413`, and
+  `429` with `Retry-After`. A wrong setup code is `403 wrong setup code`.
+  The redirects to the dashboard use a relative `Location`.
+- Weighted round robin and traffic splits pick in O(backends): a weight of
+  4000000000 aborted the daemon, and `rxh upstream add -w` could hang it.
+  The turns of a drained or unhealthy backend are spread over the others
+  by weight instead of going to its neighbour.
+- HTTP and TCP retries go to a backend the request has not failed on yet,
+  under every policy (`first`, hash and `cookie` included).
+- PROXY protocol output keeps the client address when the client and
+  listener families differ (IPv4-mapped IPv6) instead of sending
+  `UNKNOWN`.
+- An inline pool named like an upstream is an error instead of replacing
+  it; `rxh upstream add/rm` edits pools written as inline tables.
+- Durations are capped at 100 years, so huge `open_duration` and
+  `try_interval` values no longer panic.
+- A stale PID file no longer blocks `rxh start`; the daemon removes its PID
+  file on exit. A replaced `[admin]` certificate is served without a
+  reload.
 
 ### Security
 
@@ -115,6 +179,17 @@
   overflow the stack) and RUSTSEC-2026-0659 (a `bool` map key could give a
   non-UTF-8 error message). `serde` 1.0.230 and `pin-project-lite` 0.2.19
   replace yanked releases. The fuzz lockfile gets the same versions.
+- The proxy closes request smuggling and spoofing gaps: an upgrade request
+  with a body is `400`, a bad or conflicting `Host` is `400`, `Host` and
+  `Content-Length` cannot be dropped through `Connection`, `Forwarded` and
+  `X-Real-IP` from untrusted peers are not passed on, and
+  `X-Forwarded-For` takes the right-most untrusted address.
+- `GET /config` masks every secret (pool secrets, health-check headers, the
+  cluster secret, catalog tokens), also when it comes from an `{env.}` or
+  `{file.}` placeholder; a `***` sent back stands for the running secret.
+- Admin answers carry `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff` and, over TLS except for `localhost`
+  and IP addresses, `Strict-Transport-Security`.
 
 ## 0.3.0 (2026-11-23)
 

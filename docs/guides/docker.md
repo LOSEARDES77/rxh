@@ -17,15 +17,20 @@ docker run -d --name rxh -p 80:80 -p 443:443 -p 81:81 \
 docker logs rxh   # the setup code of the first user
 ```
 
-Open `https://localhost:81/dashboard`, accept the self-signed certificate
-and create the first user with the setup code. See
+Open `https://localhost:81/dashboard` (`http://` is redirected there),
+accept the self-signed certificate and create the first user with the
+setup code. See
 [First run without a configuration](../configuration.md#first-run-without-a-configuration).
 
 To write the configuration yourself instead, mount it:
 
 The image `ghcr.io/loseardes77/rxh` (amd64 and arm64; `alpine` and
 `distroless` variants) runs `rxh run` as an unprivileged user, reading
-`/etc/rxh/rxh.toml`. A minimal configuration:
+`/etc/rxh/rxh.toml` when `/var/lib/rxh/rxh.toml` does not exist. A first
+run without a configuration writes that one, and it then wins over a file
+mounted later: the log names the file in use and warns about the other.
+Delete `/var/lib/rxh/rxh.toml` from the volume, or set
+`RXH_CONFIG=/etc/rxh/rxh.toml`, to switch. A minimal configuration:
 
 ```toml
 [upstream.app]
@@ -47,7 +52,12 @@ docker kill -s HUP rxh         # reload after editing rxh.toml
 ```
 
 - Listeners must bind `0.0.0.0` (or `[::]`) to be reachable through the
-  published ports. Ports below 1024 work as the unprivileged user.
+  published ports. Ports below 1024 work as the unprivileged user, through
+  the file capability `cap_net_bind_service`, with `--network host` too.
+  With `--cap-drop ALL` add `--cap-add NET_BIND_SERVICE`, or the binary
+  does not start.
+- `rxh upgrade` is refused in the container, where rxh is PID 1: restart
+  the container to run a new image.
 - Host names in `backends` are resolved on every connection, so the names
   of other containers on the same Docker network work, and follow the
   containers when they are recreated.

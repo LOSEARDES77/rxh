@@ -223,6 +223,15 @@ A release people can run without reading the source.
       headers, truncated body.
 - [x] `rxh-bench --quick` as a correctness gate in CI for RXH, with the
       other proxies as information only.
+- [x] Audit of the proxy, admin API, pools, defaults, operations and
+      dashboard for bugs a production proxy cannot have (request
+      smuggling, plain HTTP on TLS listeners, secrets in `GET /config`,
+      unbounded idle waits, weights that hang the daemon); fixed with
+      regression tests.
+- [ ] Follow-ups of that audit: structured operational logs, more access
+      log fields, ACME EAB and ARI, strict SNI (refuse a TLS handshake
+      whose SNI matches no `host`), a `rxh health` command for container
+      `HEALTHCHECK`s, ACME order status in the dashboard.
 
 ## Near future plans
 
