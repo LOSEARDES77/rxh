@@ -263,6 +263,12 @@ impl Config {
         }
 
         for (name, group) in &self.upstreams {
+            // Inline pools are registered as `server#N`.
+            if name.contains('#') {
+                return invalid(format!(
+                    "upstream.{name}: '#' is reserved for inline pools, rename the group"
+                ));
+            }
             group
                 .validate()
                 .map_err(|err| ConfigError::Invalid(format!("upstream.{name}: {err}")))?;
@@ -368,6 +374,7 @@ impl Config {
                 ("idle_timeout", server.idle_timeout),
                 ("stream_timeout", server.stream_timeout),
                 ("match_timeout", Some(server.match_timeout)),
+                ("udp_idle_timeout", Some(server.udp_idle_timeout)),
             ] {
                 if value.is_some_and(|value| value.is_zero()) {
                     return invalid(format!("{label}: {name} must be greater than zero"));
@@ -872,6 +879,12 @@ impl Config {
         if self.http_port_blocker().is_some() {
             return config;
         }
+        // HTTP-01 challenges are answered on these listeners: they must bind.
+        let answers_challenges = self.acme.challenge == AcmeChallenge::Http01
+            && self
+                .servers
+                .iter()
+                .any(|server| server.tls == Some(Tls::Auto));
         for server in &self.servers {
             let enabled = server.https_redirect.unwrap_or(true);
             if !enabled || server.tls.is_none() || server.protocol != Protocol::Http {
@@ -944,6 +957,7 @@ impl Config {
                 idle_timeout: server.idle_timeout,
                 stream_timeout: server.stream_timeout,
                 stream_close_delay: server.stream_close_delay,
+                optional_redirect: server.https_redirect.is_none() && !answers_challenges,
             });
         }
         config
@@ -1857,7 +1871,8 @@ pub struct Server {
 
     /// Redirects plain HTTP requests for this TLS server to HTTPS, see
     /// [`Config::with_https_redirects`]. Unset means on for every `http`
-    /// server with `tls`, like Caddy; `false` turns it off.
+    /// server with `tls`, like Caddy, skipped with a warning when its port
+    /// cannot be bound; `true` makes that an error and `false` turns it off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub https_redirect: Option<bool>,
 
@@ -1964,6 +1979,15 @@ pub struct Server {
     #[serde(skip_serializing_if = "Option::is_none", with = "duration::option")]
     #[schemars(with = "Option<DurationSchema>")]
     pub stream_close_delay: Option<Duration>,
+
+    /// Set by [`Config::with_https_redirects`] on the redirect server of a
+    /// TLS server that leaves `https_redirect` unset, unless a `tls = "auto"`
+    /// server needs the port for HTTP-01 challenges: a listener of only such
+    /// servers that cannot bind is skipped with a warning. Never written in
+    /// a file.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub optional_redirect: bool,
 }
 
 impl Server {
@@ -2294,6 +2318,7 @@ impl TryFrom<RawServer> for Server {
             idle_timeout: raw.idle_timeout,
             stream_timeout: raw.stream_timeout,
             stream_close_delay: raw.stream_close_delay,
+            optional_redirect: false,
         })
     }
 }
@@ -3772,6 +3797,15 @@ impl UpstreamGroup {
             return Err(String::from(
                 "grpc_web needs h2c = true: gRPC backends speak HTTP/2",
             ));
+        }
+
+        if let Some(health) = &self.health {
+            if health.interval.is_zero() {
+                return Err(String::from("health.interval must be greater than zero"));
+            }
+            if health.timeout.is_zero() {
+                return Err(String::from("health.timeout must be greater than zero"));
+            }
         }
 
         if let Some(health) = &self.health
@@ -8761,6 +8795,23 @@ serve = { root = ".", browse = false, hide = [".git"], precompressed = ["br"] }
             target(files),
             (String::from("https://{host}:9443{uri}"), 308)
         );
+        // HTTP-01 challenges of a.test need the port: every redirect binds.
+        assert!(
+            effective
+                .servers
+                .iter()
+                .all(|server| !server.optional_redirect)
+        );
+        // Without them, only an explicit `https_redirect = true` must bind.
+        let mut alpn = config.clone();
+        alpn.acme.challenge = AcmeChallenge::TlsAlpn01;
+        let effective = alpn.with_https_redirects();
+        let optional: Vec<bool> = effective
+            .servers
+            .iter()
+            .map(|server| server.optional_redirect)
+            .collect();
+        assert_eq!(optional, [false, false, false, false, true, false, true]);
         effective
             .validate()
             .expect("the effective configuration is valid");
@@ -9012,6 +9063,59 @@ serve = { root = ".", browse = false, hide = [".git"], precompressed = ["br"] }
         let config =
             Config::from_toml("[[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"a:1\"").unwrap();
         assert_eq!(config.servers[0].stream_close_delay, None);
+    }
+
+    #[test]
+    fn zero_periods_and_reserved_pool_names_are_rejected() {
+        let pool = |options: &str| {
+            format!(
+                "[[server]]\nlisten = \"127.0.0.1:1\"\nforward = \"@pool\"\n\
+                 [upstream.pool]\n{options}"
+            )
+        };
+        // Accepted values.
+        for text in [
+            pool("backends = [\"a:1\"]\nhealth = { interval = \"1s\", timeout = \"1s\" }"),
+            String::from("[upstream.web-0_a]\nbackends = [\"a:1\"]"),
+            String::from(
+                "[[server]]\nlisten = \"127.0.0.1:1\"\nprotocol = \"udp\"\n\
+                 udp_idle_timeout = \"1s\"\nforward = \"127.0.0.1:2\"",
+            ),
+        ] {
+            Config::from_toml(&text).unwrap_or_else(|err| panic!("{text}: {err}"));
+        }
+        // Rejected values.
+        for (text, expected) in [
+            (
+                pool("backends = [\"a:1\"]\nhealth = { interval = \"0s\" }"),
+                "upstream.pool: health.interval must be greater than zero",
+            ),
+            (
+                pool("backends = [\"a:1\"]\nhealth = { timeout = \"0s\" }"),
+                "upstream.pool: health.timeout must be greater than zero",
+            ),
+            (
+                String::from(
+                    "[[server]]\nlisten = \"127.0.0.1:1\"\n\
+                     forward = { backends = [\"a:1\"], health = { interval = \"0s\" } }",
+                ),
+                "forward: health.interval must be greater than zero",
+            ),
+            (
+                String::from(
+                    "[[server]]\nlisten = \"127.0.0.1:1\"\nprotocol = \"udp\"\n\
+                     udp_idle_timeout = \"0s\"\nforward = \"127.0.0.1:2\"",
+                ),
+                "udp_idle_timeout must be greater than zero",
+            ),
+            (
+                String::from("[upstream.\"web#0\"]\nbackends = [\"a:1\"]"),
+                "upstream.web#0: '#' is reserved for inline pools",
+            ),
+        ] {
+            let err = invalid(&text);
+            assert!(err.contains(expected), "{text}: {err}");
+        }
     }
 
     #[test]

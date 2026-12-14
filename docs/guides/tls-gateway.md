@@ -74,9 +74,12 @@ backends = ["127.0.0.1:3000"]
 listen = "0.0.0.0:443"
 host = "app.example.com"
 tls = { cert = "/etc/rxh/app.pem", key = "/etc/rxh/app.key" }
-https_redirect = true          # also redirect port 80 to HTTPS
 forward = "@app"
 ```
+
+Port 80 (`[acme] http_port`) redirects to HTTPS by default. When it cannot be
+bound (taken, or no permission), RXH warns and starts without the redirect;
+`https_redirect = true` makes that an error, `false` turns the redirect off.
 
 `cert` holds the certificate chain, leaf first; `key` the private key, both in
 PEM. With certbot, point them at
@@ -146,7 +149,6 @@ listen = "0.0.0.0:443"
 host = "app.example.com"
 tls = { cert = "/etc/rxh/app.pem", key = "/etc/rxh/app.key" }
 tls_options = { min_version = "1.3" }
-https_redirect = true
 security_headers = "basic"
 rate_limit = { rate = 100, per = "1s", burst = 200 }
 read_header_timeout = "10s"

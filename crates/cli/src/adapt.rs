@@ -192,7 +192,8 @@ mod tests {
             a["tls"],
             value("{ cert = \"/certs/a.pem\", key = \"/certs/a.key\" }")
         );
-        assert!(a.get("https_redirect").is_none());
+        // disable_redirects applies to certificate files too.
+        assert_eq!(a["https_redirect"].as_bool(), Some(false));
         assert_eq!(
             routes(a)[0]["basic_auth"],
             value(
@@ -290,6 +291,8 @@ mod tests {
             server["tls"],
             value("{ cert = \"/etc/ssl/cert.pem\", key = \"/etc/ssl/key.pem\" }")
         );
+        // nginx does not redirect to HTTPS on its own.
+        assert_eq!(server["https_redirect"].as_bool(), Some(false));
         assert_eq!(
             routes(server),
             [value(

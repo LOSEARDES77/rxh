@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::future::{self, Future};
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -104,6 +105,18 @@ fn listeners(config: &Config) -> Vec<(SocketAddr, Vec<usize>)> {
     listeners
 }
 
+/// Whether the listener of `members` may be left out after `err`: it serves
+/// only redirects added for TLS servers that leave `https_redirect` unset,
+/// and its port is taken or privileged.
+fn skips_redirect(config: &Config, members: &[usize], err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::AddrInUse
+    ) && members
+        .iter()
+        .all(|&member| config.servers[member].optional_redirect)
+}
+
 impl Master {
     /// Binds every listener of `config`, using the pools of `registry`.
     pub fn init(config: &Config, registry: Arc<Registry>) -> Result<Self, Error> {
@@ -120,7 +133,7 @@ impl Master {
         let mut resolvers = Vec::new();
 
         for (address, members) in listeners(config) {
-            let server = Server::init_with_tcp(
+            let server = match Server::init_with_tcp(
                 config,
                 &registry,
                 address,
@@ -128,7 +141,18 @@ impl Master {
                 previous
                     .first()
                     .and_then(|listeners| listeners.get(&address)),
-            )?;
+            ) {
+                Ok(server) => server,
+                Err(Error::Io(err)) if skips_redirect(config, &members, &err) => {
+                    eprintln!(
+                        "Master => HTTP to HTTPS redirect not started: {err}; set \
+                         https_redirect = false on the TLS server or another [acme] http_port \
+                         to silence this, or https_redirect = true to make it an error"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let hosts: Vec<Host> = members
                 .iter()
                 .map(|&member| Host::from(&config.servers[member]))

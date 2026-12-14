@@ -89,13 +89,13 @@ pub(crate) fn header(
 }
 
 /// Reads a version 1 or 2 header from `stream` within `limit`. Returns the
-/// client address it carries (`None` keeps the real peer) and leaves the
-/// bytes read after the header in `buffer`.
+/// header, whose addresses are `None` to keep the real ones, and leaves the
+/// bytes read after it in `buffer`.
 pub(crate) async fn read<S>(
     stream: &mut S,
     buffer: &mut Vec<u8>,
     limit: Duration,
-) -> io::Result<Option<SocketAddr>>
+) -> io::Result<Header>
 where
     S: AsyncRead + Unpin,
 {
@@ -111,7 +111,7 @@ where
         Some(Err(err)) => Err(io::Error::new(io::ErrorKind::InvalidData, err)),
         Some(Ok(header)) => {
             buffer.drain(..header.len.min(buffer.len()));
-            Ok(header.source)
+            Ok(header)
         }
     }
 }

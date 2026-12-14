@@ -347,12 +347,19 @@ mod tests {
 
     #[test]
     fn inline_pool_named_like_an_upstream_is_rejected() {
-        let config = Config::from_toml(
-            "[upstream.\"web#0\"]\nbackends = [\"10.0.0.1:80\"]\n\
-             [[server]]\nname = \"web\"\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\n\
+        let mut config = Config::from_toml(
+            "[[server]]\nname = \"web\"\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\n\
              forward = \"10.0.0.2:80\"\n",
         )
         .unwrap();
+        // Validation rejects '#' in group names; the registry still guards
+        // configurations built in code.
+        config.upstreams.insert(
+            String::from("web#0"),
+            rxh_core::config::UpstreamGroup::with_backends(vec![rxh_core::config::Backend::new(
+                "10.0.0.1:80",
+            )]),
+        );
         let err = Registry::build(&config).unwrap_err().to_string();
         assert!(err.contains("web#0"), "{err}");
     }

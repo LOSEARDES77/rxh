@@ -559,7 +559,8 @@ fn rxh_config(spec: &ProxySpec, listen: SocketAddr, dir: &str) -> String {
     if spec.tls.is_some() {
         let _ = writeln!(
             text,
-            "tls = {{ cert = \"{dir}/cert.pem\", key = \"{dir}/key.pem\" }}"
+            "tls = {{ cert = \"{dir}/cert.pem\", key = \"{dir}/key.pem\" }}\n\
+             https_redirect = false"
         );
     }
     if let Some(max) = spec.max_connections {
@@ -967,6 +968,8 @@ mod tests {
             &rxh_config(&spec, listen, "/b"),
             &[
                 "tls = { cert = \"/b/cert.pem\", key = \"/b/key.pem\" }",
+                // No listener on port 80 next to the benchmarked one.
+                "https_redirect = false",
                 "max_connections = 5000",
             ],
         );

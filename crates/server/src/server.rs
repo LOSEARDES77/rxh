@@ -778,18 +778,26 @@ fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// `err` of binding `address`, naming the address, with the usual cause of
-/// a refused privileged port.
+/// a taken port or a refused privileged one.
 pub(crate) fn listen_error(address: SocketAddr, err: io::Error) -> io::Error {
-    let hint =
-        if err.kind() == io::ErrorKind::PermissionDenied && (1..1024).contains(&address.port()) {
-            " (ports below 1024 need root or the CAP_NET_BIND_SERVICE capability)"
-        } else {
-            ""
-        };
-    io::Error::new(
-        err.kind(),
-        format!("cannot listen on {address}: {err}{hint}"),
-    )
+    let text = match listen_hint(err.kind(), address.port()) {
+        Some(hint) => format!("cannot listen on {address}: {err} ({hint})"),
+        None => format!("cannot listen on {address}: {err}"),
+    };
+    io::Error::new(err.kind(), text)
+}
+
+/// What to check when binding `port` fails with `kind`, like the hint of
+/// the admin API listener.
+fn listen_hint(kind: io::ErrorKind, port: u16) -> Option<&'static str> {
+    match kind {
+        io::ErrorKind::AddrInUse => Some("is another rxh or another server using this port?"),
+        io::ErrorKind::PermissionDenied if (1..1024).contains(&port) => Some(
+            "ports below 1024 need root, the capability CAP_NET_BIND_SERVICE or a lower \
+             net.ipv4.ip_unprivileged_port_start",
+        ),
+        _ => None,
+    }
 }
 
 async fn drain(connections: &mut JoinSet<()>) {
@@ -862,7 +870,7 @@ async fn accept_loop(
 async fn handle_connection(
     mut stream: TcpStream,
     mut peer: SocketAddr,
-    local: SocketAddr,
+    mut local: SocketAddr,
     context: Arc<ConnectionContext>,
     stop: watch::Receiver<bool>,
     _permit: OwnedSemaphorePermit,
@@ -876,7 +884,12 @@ async fn handle_connection(
             return;
         }
         match proxy_protocol::read(&mut stream, &mut buffer, context.match_timeout).await {
-            Ok(source) => peer = source.unwrap_or(peer),
+            // The announced destination stands for the listener address,
+            // in the PROXY header sent on and the `Host` of HTTP/1.0.
+            Ok(header) => {
+                peer = header.source.unwrap_or(peer);
+                local = header.destination.unwrap_or(local);
+            }
             Err(err) => {
                 eprintln!("{log_name} => {peer}: invalid PROXY header: {err}");
                 return;
@@ -1195,17 +1208,25 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("need root or the CAP_NET_BIND_SERVICE"),
+            text.contains(
+                "need root, the capability CAP_NET_BIND_SERVICE or a lower \
+                 net.ipv4.ip_unprivileged_port_start"
+            ),
             "{text}"
         );
 
         // A high port refused for another reason gets no hint about ports.
         let text = listen_error("127.0.0.1:8080".parse().unwrap(), denied()).to_string();
-        assert!(!text.contains("CAP_NET_BIND_SERVICE"), "{text}");
+        assert_eq!(text, "cannot listen on 127.0.0.1:8080: permission denied");
+        // A taken port hints at another process, whatever the port.
         let in_use = io::Error::from(io::ErrorKind::AddrInUse);
         let text = listen_error("[::1]:443".parse().unwrap(), in_use).to_string();
         assert!(text.starts_with("cannot listen on [::1]:443: "), "{text}");
         assert!(!text.contains("CAP_NET_BIND_SERVICE"), "{text}");
+        assert!(
+            text.ends_with("(is another rxh or another server using this port?)"),
+            "{text}"
+        );
     }
 
     #[test]

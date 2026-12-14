@@ -395,9 +395,7 @@ impl Adapter<'_> {
                     }
                 }
                 // nginx redirects only when told to, with its own server.
-                if tls.as_ref().and_then(Item::as_str) == Some("auto") {
-                    table.insert("https_redirect", toml_edit::value(false));
-                }
+                table.insert("https_redirect", toml_edit::value(false));
             }
             self.out.servers.push(Server {
                 table,

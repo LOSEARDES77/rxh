@@ -194,7 +194,8 @@ name = "docs"
 listen = "0.0.0.0:443"
 host = "docs.example.com"
 tls = { cert = "/etc/rxh/docs.pem", key = "/etc/rxh/docs.key" }
-https_redirect = true          # opt in with certificate files
+https_redirect = true          # on by default with tls; true fails the start
+                               # when port 80 cannot be bound
 serve = { root = "/var/www/docs" }
 
 # TCP (layer 4) with PROXY protocol and an inline group.

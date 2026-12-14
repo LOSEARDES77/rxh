@@ -413,18 +413,42 @@ async fn tcp_forwards_proxy_protocol_source_upstream() {
 }
 
 #[tokio::test]
-async fn tcp_proxy_protocol_keeps_an_ipv6_client_behind_an_ipv4_listener() {
+async fn tcp_forwards_proxy_protocol_destination_upstream() {
+    let expected = b"PROXY TCP4 203.0.113.7 10.0.0.1 40000 443\r\n";
+    let (backend, mut captured) = util::tcp_capture(expected.len()).await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nproxy_protocol_in = true\n\
+         proxy_protocol = \"v1\"\nforward = \"{backend}\""
+    ))[0];
+
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream
+        .write_all(b"PROXY TCP4 203.0.113.7 10.0.0.1 40000 443\r\npayload")
+        .await
+        .unwrap();
+    let received = captured.recv().await.unwrap();
+    assert_eq!(
+        received,
+        expected,
+        "{:?}",
+        String::from_utf8_lossy(&received)
+    );
+}
+
+#[tokio::test]
+async fn tcp_proxy_protocol_keeps_an_ipv6_client_with_an_ipv4_destination() {
+    // The announced destination is IPv4 written as IPv4-mapped IPv6.
     let proxy_header_from = |source: [u8; 16]| {
         let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x21\x00\x24".to_vec();
         header.extend_from_slice(&source);
-        header.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        header.extend_from_slice(&std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
         header.extend_from_slice(&[0x9c, 0x40, 0, 80]);
         header.extend_from_slice(b"payload");
         header
     };
     let client: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
 
-    // Version 2: TCP over IPv6, the listener address mapped to IPv6.
+    // Version 2: TCP over IPv6, the destination mapped to IPv6.
     let (backend, mut captured) = util::tcp_capture(16 + 36).await;
     let proxy = util::spawn(&format!(
         "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nproxy_protocol_in = true\n\

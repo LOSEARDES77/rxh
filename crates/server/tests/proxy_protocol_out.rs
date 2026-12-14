@@ -212,27 +212,40 @@ async fn tcp_sends_header_before_the_upstream_tls_handshake() {
 }
 
 #[tokio::test]
-async fn http_forwards_the_source_of_an_incoming_header() {
+async fn http_forwards_the_addresses_of_an_incoming_header() {
     let (backend, _events) = proxied_backend(None).await;
     let proxy = util::spawn(&format!(
         "[[server]]\nlisten = \"127.0.0.1:0\"\nproxy_protocol_in = true\n\
          proxy_protocol = \"v1\"\nforward = \"{backend}\""
     ))[0];
+    let line_after = |header: &'static [u8]| async move {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        let client = stream.local_addr().unwrap();
+        let mut request = header.to_vec();
+        request.extend_from_slice(b"GET / HTTP/1.1\r\nhost: x.test\r\nconnection: close\r\n\r\n");
+        stream.write_all(&request).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+            .await
+            .expect("the proxy answers in time")
+            .unwrap();
+        (response, client)
+    };
 
-    let mut stream = TcpStream::connect(proxy).await.unwrap();
-    stream
-        .write_all(
-            b"PROXY TCP4 203.0.113.7 127.0.0.1 40000 80\r\n\
-              GET / HTTP/1.1\r\nhost: x.test\r\nconnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
-    let mut response = String::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
-        .await
-        .expect("the proxy answers in time")
-        .unwrap();
-    let expected = format!("PROXY TCP4 203.0.113.7 127.0.0.1 40000 {}", proxy.port());
+    // The source and the destination the client was announced with.
+    let (response, _) = line_after(b"PROXY TCP4 203.0.113.7 10.0.0.1 40000 443\r\n").await;
+    assert!(
+        response.ends_with("PROXY TCP4 203.0.113.7 10.0.0.1 40000 443"),
+        "{response:?}"
+    );
+
+    // v2 LOCAL keeps both real addresses.
+    let (response, client) = line_after(b"\r\n\r\n\0\r\nQUIT\n\x20\x00\x00\x00").await;
+    let expected = format!(
+        "PROXY TCP4 127.0.0.1 127.0.0.1 {} {}",
+        client.port(),
+        proxy.port()
+    );
     assert!(response.ends_with(&expected), "{response:?}");
 }
 

@@ -2795,3 +2795,105 @@ fn run_names_the_configuration_file_it_uses() {
         format!("Main => Configuration file {}", expected.display())
     );
 }
+
+/// The HTTP to HTTPS redirect a TLS server gets by default is skipped with a
+/// warning when its port is taken; asked for with `https_redirect = true`, it
+/// stops the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_https_redirect_on_a_taken_port_is_skipped_with_a_warning() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let certificate =
+        rcgen::generate_simple_self_signed(vec![String::from("a.test")]).expect("certificate");
+    std::fs::write(dir.join("a.pem"), certificate.cert.pem()).expect("write cert");
+    std::fs::write(dir.join("a.key"), certificate.signing_key.serialize_pem()).expect("write key");
+    // Listening without SO_REUSEPORT: rxh cannot bind it.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let http_port = taken.local_addr().expect("address").port();
+    let https = free_address();
+    let write = |options: &str| {
+        std::fs::write(
+            dir.join("rxh.toml"),
+            format!(
+                "[admin]\nenabled = false\n[acme]\nhttp_port = {http_port}\n\
+                 [[server]]\nlisten = \"{https}\"\nhost = \"a.test\"\n\
+                 tls = {{ cert = \"a.pem\", key = \"a.key\" }}\n{options}\n\
+                 redirect = \"/\"\n"
+            ),
+        )
+        .expect("write config");
+    };
+    let spawn = || {
+        Daemon(
+            Command::new(RXH)
+                .current_dir(dir)
+                .env_remove("RXH_CONFIG")
+                .args(["run", "--config", "rxh.toml"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("daemon starts"),
+        )
+    };
+
+    write("");
+    let mut daemon = spawn();
+    let (lines, log) = mpsc::channel();
+    let stderr = BufReader::new(daemon.0.stderr.take().expect("stderr"));
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = lines.send(line);
+        }
+    });
+    let warning = loop {
+        let line = log
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the daemon warns about the redirect");
+        if line.contains("HTTP to HTTPS redirect not started") {
+            break line;
+        }
+    };
+    assert!(
+        warning.contains(&format!("cannot listen on 127.0.0.1:{http_port}")),
+        "{warning}"
+    );
+    assert!(warning.contains("https_redirect = false"), "{warning}");
+    let mut serving = false;
+    for _ in 0..100 {
+        if TcpStream::connect(https).await.is_ok() {
+            serving = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(serving, "the TLS server listens on {https}");
+    assert!(
+        daemon.0.try_wait().expect("status").is_none(),
+        "still running"
+    );
+    drop(daemon);
+
+    write("https_redirect = true");
+    let mut daemon = spawn();
+    let mut status = None;
+    for _ in 0..200 {
+        status = daemon.0.try_wait().expect("status");
+        if status.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let status = status.expect("the daemon stops when the redirect cannot listen");
+    assert!(!status.success());
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut daemon.0.stderr.take().expect("stderr"), &mut stderr)
+        .expect("read stderr");
+    assert!(
+        stderr.contains(&format!("cannot listen on 127.0.0.1:{http_port}")),
+        "{stderr}"
+    );
+    drop(taken);
+}

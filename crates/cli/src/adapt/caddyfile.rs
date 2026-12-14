@@ -301,7 +301,7 @@ impl Adapter<'_> {
                     Some(files) => table.insert("tls", toml_edit::value(files.clone())),
                     None => table.insert("tls", toml_edit::value("auto")),
                 };
-                if tls_files.is_none() && self.auto_https == AutoHttps::DisableRedirects {
+                if self.auto_https == AutoHttps::DisableRedirects {
                     table.insert("https_redirect", toml_edit::value(false));
                 }
             }
