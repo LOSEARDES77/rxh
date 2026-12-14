@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
   import { custom } from "./controls";
   import { helpOf, human, itemLabel, lower } from "./layout";
   import SchemaField from "./SchemaField.svelte";
@@ -27,6 +27,9 @@
     // The value cannot be unset (an item of a list, an entry of a map): a
     // table is drawn without its "Add" and "Remove" buttons.
     required = false,
+    // Given when the key must be set: what to say when it is not. The label is
+    // marked, the input is `required`, and the editor stops a save on it.
+    missing = undefined,
   }: {
     schema: Schema;
     node: Node;
@@ -36,6 +39,7 @@
     name?: string;
     path: string;
     required?: boolean;
+    missing?: string;
   } = $props();
 
   const id = $props.id();
@@ -87,10 +91,15 @@
       : `Not set (default: ${resolved.default === true ? "yes" : resolved.default === false ? "no" : resolved.default})`,
   );
   const placeholder = $derived(
-    resolved.default === undefined || typeof resolved.default === "object"
-      ? undefined
-      : String(resolved.default),
+    resolved.default !== undefined && typeof resolved.default !== "object"
+      ? String(resolved.default)
+      : resolved.examples?.length
+        ? String(resolved.examples[0])
+        : undefined,
   );
+  // Given by the Hosts tab to a user who may only reuse the addresses of other hosts.
+  const listens = getContext<(() => string[] | undefined) | undefined>("listens");
+  const offered = $derived(/^listen(\.\d+)?$/.test(path) ? listens?.() : undefined);
 
   /** The first paragraph of the description, then the rest: examples are code. */
   const paragraphs = $derived(
@@ -184,6 +193,11 @@
   }
 </script>
 
+<!-- Drawn by the style: the name of the field stays its label, and `required` says the rest. -->
+{#snippet mark()}
+  {#if missing}<span class="mark" title="Required"></span>{/if}
+{/snippet}
+
 {#snippet hint()}
   {#if helpId}
     <div class="help">
@@ -205,19 +219,21 @@
 
 {#if Custom}
   <fieldset>
-    <legend>{label}</legend>
+    <legend>{label}{@render mark()}</legend>
     {@render hint()}
     <Custom {schema} {node} {label} {path} {required} bind:value />
   </fieldset>
 {:else if shape.kind === "text" && multiline}
   <div class="field">
-    <label for={id}>{label}</label>
+    <label for={id}>{label}{@render mark()}</label>
     <textarea
       {id}
       name={path}
       rows="4"
       spellcheck="false"
       value={String(value ?? "")}
+      required={missing !== undefined}
+      data-missing={missing}
       aria-describedby={helpId}
       oninput={(event) => (value = textValue(schema, node, event.currentTarget.value))}
     ></textarea>
@@ -225,7 +241,7 @@
   </div>
 {:else if shape.kind === "text"}
   <div class="field">
-    <label for={id}>{label}</label>
+    <label for={id}>{label}{@render mark()}</label>
     <input
       {id}
       name={path}
@@ -234,14 +250,23 @@
       spellcheck="false"
       value={String(value ?? "")}
       {placeholder}
+      list={offered ? `${id}-offered` : undefined}
+      required={missing !== undefined}
+      aria-required={missing !== undefined || undefined}
+      data-missing={missing}
       aria-describedby={helpId}
       oninput={(event) => (value = textValue(schema, node, event.currentTarget.value))}
     />
+    {#if offered}
+      <datalist id="{id}-offered">
+        {#each offered as option (option)}<option value={option}></option>{/each}
+      </datalist>
+    {/if}
     {@render hint()}
   </div>
 {:else if shape.kind === "number"}
   <div class="field">
-    <label for={id}>{label}</label>
+    <label for={id}>{label}{@render mark()}</label>
     <input
       {id}
       name={path}
@@ -249,6 +274,8 @@
       step={shape.integer ? 1 : "any"}
       value={String(value ?? "")}
       {placeholder}
+      required={missing !== undefined}
+      data-missing={missing}
       aria-describedby={helpId}
       oninput={(event) => {
         const text = event.currentTarget.value;
@@ -259,7 +286,7 @@
   </div>
 {:else if shape.kind === "boolean"}
   <div class="field">
-    <label for={id}>{label}</label>
+    <label for={id}>{label}{@render mark()}</label>
     <!-- Not a checkbox: "not set" is a third answer (`http3` unset is not `false`). -->
     <select
       {id}
@@ -279,17 +306,19 @@
   </div>
 {:else if shape.kind === "enum"}
   <div class="field">
-    <label for={id}>{label}</label>
+    <label for={id}>{label}{@render mark()}</label>
     <select
       {id}
       name={path}
       value={String(value ?? "")}
+      required={missing !== undefined}
+      data-missing={missing}
       aria-describedby={helpId}
       onchange={(event) => (value = event.currentTarget.value || undefined)}
     >
       <option value="">{unset}</option>
-      {#each shape.options as option (option)}
-        <option value={option}>{option}</option>
+      {#each shape.options as option, index (option)}
+        <option value={option}>{shape.labels?.[index] ?? option}</option>
       {/each}
       {#if typeof value === "string" && !shape.options.includes(value)}
         <option {value}>{value}</option>
@@ -298,12 +327,14 @@
     {@render hint()}
   </div>
 {:else if shape.kind === "list"}
-  {@const count = items().length}
+  <!-- A list that must be set starts with one row to fill in, which stays. -->
+  {@const rows = items().length === 0 && missing ? [undefined] : items()}
+  {@const count = rows.length}
   <fieldset>
-    <legend>{label}</legend>
+    <legend>{label}{@render mark()}</legend>
     {@render hint()}
     <!-- Keyed by the length too: after a removal the fields are drawn anew from the values. -->
-    {#each items() as item, index (`${index}/${count}`)}
+    {#each rows as item, index (`${index}/${count}`)}
       <div class="row">
         <SchemaField
           {schema}
@@ -311,15 +342,18 @@
           label="{one} {index + 1}"
           path="{path}.{index}"
           required
+          missing={index === 0 ? missing : undefined}
           bind:value={() => item, (next) => setItem(index, next)}
         />
-        <button
-          type="button"
-          aria-label="Remove {lower(one)} {index + 1}"
-          onclick={() => removeItem(index)}
-        >
-          Remove
-        </button>
+        {#if !(missing && count === 1)}
+          <button
+            type="button"
+            aria-label="Remove {lower(one)} {index + 1}"
+            onclick={() => removeItem(index)}
+          >
+            Remove
+          </button>
+        {/if}
       </div>
     {/each}
     <button
@@ -330,7 +364,7 @@
     </button>
   </fieldset>
 {:else if shape.kind === "table"}
-  {#if value === undefined && !required}
+  {#if value === undefined && !required && !missing}
     <div class="field">
       <button type="button" aria-describedby={helpId} onclick={() => (value = {})}>
         Add {lower(label)}
@@ -339,7 +373,7 @@
     </div>
   {:else}
     <fieldset>
-      <legend>{label}</legend>
+      <legend>{label}{@render mark()}</legend>
       {@render hint()}
       {#each Object.entries(shape.fields) as [key, field] (key)}
         <SchemaField
@@ -362,14 +396,14 @@
           bind:value={() => table()[key], (next) => setKey(key, next)}
         />
       {/each}
-      {#if !required}
+      {#if !required && !missing}
         <button type="button" onclick={() => (value = undefined)}>Remove {lower(label)}</button>
       {/if}
     </fieldset>
   {/if}
 {:else if shape.kind === "map"}
   <fieldset>
-    <legend>{label}</legend>
+    <legend>{label}{@render mark()}</legend>
     {@render hint()}
     {#each Object.keys(table()) as key (key)}
       <div class="row">
@@ -405,7 +439,7 @@
   </fieldset>
 {:else if shape.kind === "choice"}
   <fieldset>
-    <legend>{label}</legend>
+    <legend>{label}{@render mark()}</legend>
     {@render hint()}
     <div class="field">
       <label for="{id}-as">Written as</label>
@@ -428,7 +462,7 @@
   </fieldset>
 {:else}
   <div class="field">
-    <label for={id}>{label} (JSON)</label>
+    <label for={id}>{label}{@render mark()} (JSON)</label>
     <textarea
       {id}
       name={path}
@@ -527,6 +561,13 @@
   .error {
     margin: 0;
     color: var(--danger);
+  }
+
+  .mark::after {
+    margin-left: 0.2rem;
+    color: var(--danger);
+    font-weight: 600;
+    content: "*";
   }
 
   @media (max-width: 40rem) {

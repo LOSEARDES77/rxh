@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { get } from "svelte/store";
   import { ApiError, api, keep, kept, loadWithToken, needsToken, stopped } from "./lib/api";
+  import { unsaved } from "./lib/EntityEditor.svelte";
   import { refresh as readSession, session, signedIn, signOut } from "./lib/session";
   import SignIn from "./lib/SignIn.svelte";
   import Certificates from "./tabs/Certificates.svelte";
@@ -14,6 +16,8 @@
   type Status = { version: string; uptime_seconds: number; config_path?: string | null };
 
   const SKIPPED_KEY = "rxh-setup-skipped";
+  // The roles of the caller can change on another page: they are read again every this many polls.
+  const SESSION_EVERY = 6;
 
   const all = [
     { id: "overview", label: "Overview", about: "Traffic, latency and health right now", component: Overview },
@@ -38,6 +42,7 @@
   let changing = $state(false);
   let skipped = $state(kept(() => localStorage, SKIPPED_KEY) !== null);
   let dialog: HTMLDialogElement;
+  let polls = 0;
 
   // The first user can be created by this caller. An administrator may have
   // said "not now"; who needs the code has no other way in, but only where the
@@ -68,7 +73,8 @@
     // Signed out, nothing is asked until `loadWithToken` says somebody signed in.
     if ($stopped || $needsToken) return;
     try {
-      if (!$session) await readSession();
+      if (!$session || polls % SESSION_EVERY === 0) await readSession();
+      polls += 1;
       status = signedIn($session) ? await api<Status>("status") : undefined;
       failure = "";
     } catch (err) {
@@ -103,8 +109,28 @@
     return `${minutes}m ${seconds % 60}s`;
   }
 
-  function select(index: number) {
+  /** Whether the page may leave the open editor: it asks first when something is typed. */
+  function mayLeave(): boolean {
+    if (!get(unsaved)) return true;
+    if (!confirm("Discard the unsaved changes?")) return false;
+    unsaved.set(false);
+    return true;
+  }
+
+  function select(index: number): boolean {
+    if (index === selected) return true;
+    if (!mayLeave()) return false;
     location.hash = tabs[index].id;
+    return true;
+  }
+
+  // A link to a tab (`#certificates`) leaves the editor too; a refusal puts the address back.
+  function follow() {
+    if (location.hash !== hash && !mayLeave()) {
+      history.replaceState(null, "", hash || location.pathname + location.search);
+      return;
+    }
+    hash = location.hash;
   }
 
   function onTabKey(event: KeyboardEvent) {
@@ -121,8 +147,7 @@
     }[event.key];
     if (next === undefined) return;
     event.preventDefault();
-    select(next);
-    document.getElementById(`tab-${tabs[next].id}`)?.focus();
+    if (select(next)) document.getElementById(`tab-${tabs[next].id}`)?.focus();
   }
 
   // A 401 takes the place of the password form, which does not come back by itself.
@@ -152,7 +177,7 @@
   });
 </script>
 
-<svelte:window onhashchange={() => (hash = location.hash)} />
+<svelte:window onhashchange={follow} />
 
 {#snippet icon(id: string)}
   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">

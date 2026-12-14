@@ -306,6 +306,7 @@
         id="new-user"
         onclick={() => {
           delete refusals["new-user"];
+          notice = "";
           adding = { name: "", password: "", repeat: "", roles: [] };
         }}>New user</button
       >
@@ -372,6 +373,7 @@
                 aria-label="Set password for {user.name}"
                 onclick={() => {
                   delete refusals.password;
+                  notice = "";
                   passwordFor = { name: user.name, password: "", repeat: "" };
                 }}>Set password</button
               >
@@ -403,7 +405,7 @@
 <section aria-labelledby="roles-title">
   <h2 id="roles-title">Roles</h2>
   {#if editing}
-    <form class="form" aria-labelledby="role-title" onsubmit={saveRole}>
+    <form class="form role" aria-labelledby="role-title" onsubmit={saveRole}>
       <h3 id="role-title">{editing.created ? "New role" : `Role ${editing.name}`}</h3>
       {#if editing.created}
         <label>
@@ -578,6 +580,11 @@
     border-radius: var(--radius);
     background: var(--surface);
     box-shadow: var(--shadow);
+  }
+
+  /* The grants of a role are a table of six columns: it gets the room not to scroll. */
+  .form.role {
+    max-width: 64rem;
   }
 
   .form > label {

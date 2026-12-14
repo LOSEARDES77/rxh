@@ -74,3 +74,21 @@ test("a_server_that_forwards_has_no_none_to_pick", async () => {
   await fireEvent.change(field("Pool"), { target: { value: "@api" } });
   expect(value()).toBe("@api");
 });
+
+test("without_a_pool_a_server_forwards_to_an_address_it_must_give", async () => {
+  const value = draw("forward", undefined, [], true);
+  expect(checked()).toBe("Address");
+  const address = field("Address");
+  expect(address.required).toBe(true);
+  expect(address.placeholder).toBe("127.0.0.1:8080");
+  expect(address.dataset.missing).toBe("Enter the address to forward to.");
+  await type("Address", "127.0.0.1:9000");
+  expect(value()).toBe("127.0.0.1:9000");
+});
+
+test("a_pool_reads_as_its_name_and_is_written_with_its_at", () => {
+  draw("forward", "@web", ["api", "web"]);
+  const options = [...field<HTMLSelectElement>("Pool").options].slice(1);
+  expect(options.map((option) => option.textContent)).toEqual(["api", "web"]);
+  expect(options.map((option) => option.value)).toEqual(["@api", "@web"]);
+});

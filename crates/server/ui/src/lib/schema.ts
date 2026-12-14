@@ -4,8 +4,12 @@ import type { Permission } from "./session";
 export type Node = {
   $ref?: string;
   type?: string | string[];
+  /** Of a constant among alternatives: what a person reads instead of the value. */
+  title?: string;
   description?: string;
   default?: unknown;
+  /** The first is the placeholder of a key without a default. */
+  examples?: unknown[];
   const?: unknown;
   enum?: unknown[];
   properties?: Record<string, Node | boolean>;
@@ -46,7 +50,7 @@ export type Control =
   | { kind: "text" }
   | { kind: "number"; integer: boolean }
   | { kind: "boolean" }
-  | { kind: "enum"; options: string[] }
+  | { kind: "enum"; options: string[]; labels?: string[] }
   | { kind: "list"; item: Node } // arrays, and "one or many" shown as a list
   | { kind: "table"; fields: Record<string, Node>; required: string[] }
   | { kind: "map"; value: Node } // additionalProperties
@@ -132,7 +136,11 @@ export function control(schema: Schema, node: Node): Control {
     if (options.length === 1) return control(schema, options[0]);
     const shapes = options.map((option) => resolve(schema, option));
     if (shapes.every((shape) => typeof shape.const === "string")) {
-      return { kind: "enum", options: shapes.map((shape) => shape.const as string) };
+      return {
+        kind: "enum",
+        options: shapes.map((shape) => shape.const as string),
+        labels: shapes.map((shape) => shape.title ?? (shape.const as string)),
+      };
     }
     if (shapes.every((shape) => typeof shape.type === "string" && SCALARS.includes(shape.type))) {
       return { kind: "text" };
@@ -149,7 +157,9 @@ export function control(schema: Schema, node: Node): Control {
       options: options.map((option) => ({ label: labelOf(schema, option), node: option })),
     };
   }
-  if (typeof resolved.const === "string") return { kind: "enum", options: [resolved.const] };
+  if (typeof resolved.const === "string") {
+    return { kind: "enum", options: [resolved.const], labels: [resolved.title ?? resolved.const] };
+  }
   if (resolved.enum?.every((option) => typeof option === "string")) {
     return { kind: "enum", options: resolved.enum as string[] };
   }

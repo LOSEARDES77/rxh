@@ -45,7 +45,7 @@ function daemon(caller: Session, account: Session = ANA) {
       return Response.json({ error: "sign in first" }, { status: 401 });
     }
     if (url === "schema") return Response.json(rxhSchema);
-    if (url === "certificates") return Response.json([]);
+    if (url === "certificates" || url === "pools") return Response.json([]);
     if (url.startsWith("stats/history")) return Response.json({ interval_seconds: 5, buckets: [], samples: [] });
     if (url === "config/files") {
       return Response.json({ editable: true, files: [{ index: 0, path: "/etc/rxh/rxh.toml", revision: "r1", text: "" }], entities: [] });
@@ -132,7 +132,7 @@ test("a_401_shows_sign_in_and_keeps_the_open_form", async () => {
   location.hash = "hosts";
   const { fetch, state } = daemon(ANA);
   render(App);
-  await fireEvent.click(await screen.findByRole("button", { name: "New host" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "Add your first host" }));
   await fireEvent.click(screen.getByRole("radio", { name: "TOML" }));
   await type("TOML of the table", 'listen = "127.0.0.1:8080"');
 
@@ -162,7 +162,7 @@ test("another_user_signing_in_after_a_401_gets_nothing_of_the_one_before", async
   location.hash = "hosts";
   const { fetch, state } = daemon(ANA, LUIS);
   render(App);
-  await fireEvent.click(await screen.findByRole("button", { name: "New host" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "Add your first host" }));
   await fireEvent.click(screen.getByRole("radio", { name: "TOML" }));
   await type("TOML of the table", 'listen = "127.0.0.1:8080"');
   state.caller = who();
@@ -178,7 +178,7 @@ test("another_user_signing_in_after_a_401_gets_nothing_of_the_one_before", async
   await waitFor(() => expect(screen.queryByLabelText("TOML of the table")).toBeNull());
   expect(tabs()).toEqual(["Overview", "Hosts"]);
   await waitFor(() => expect(asked(fetch, "config/files")).toBeGreaterThan(read));
-  expect(await screen.findByRole("button", { name: "New host" })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: "Add your first host" })).toBeTruthy();
 });
 
 test("a_refused_sign_out_still_asks_who_the_page_is_for", async () => {
@@ -227,7 +227,7 @@ test("signing_in_reloads_the_data", async () => {
 
   await type("Password", "correct horse");
   await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
-  expect(await screen.findByRole("button", { name: "New host" })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: "Add your first host" })).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
   expect(screen.getByText("ana")).toBeTruthy();
   await waitFor(() => expect(asked(fetch, "status")).toBeGreaterThan(0));
@@ -380,4 +380,60 @@ test("once_stopped_the_page_says_so_and_stops_asking", async () => {
   expect(fetch.mock.calls.length).toBe(before);
   stopped.set(false);
   vi.useRealTimers();
+});
+
+test("leaving_an_editor_with_unsaved_changes_asks_first", async () => {
+  location.hash = "hosts";
+  daemon(ANA);
+  const confirm = vi.fn(() => false);
+  vi.stubGlobal("confirm", confirm);
+  render(App);
+  await fireEvent.click(await screen.findByRole("button", { name: "Add your first host" }));
+  await type("Name", "web");
+
+  // A click on a tab, refused: the editor and its text stay.
+  await fireEvent.click(screen.getByRole("tab", { name: "Pools" }));
+  expect(confirm).toHaveBeenCalledWith("Discard the unsaved changes?");
+  expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("web");
+  expect(screen.getByRole("tab", { name: "Hosts" }).getAttribute("aria-selected")).toBe("true");
+
+  // A link to a tab, refused: the address goes back.
+  location.hash = "certificates";
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(location.hash).toBe("#hosts");
+  expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("web");
+
+  // Accepted: the tab changes, once asked.
+  confirm.mockReturnValue(true);
+  await fireEvent.click(screen.getByRole("tab", { name: "Pools" }));
+  await waitFor(() => expect(screen.getByRole("tab", { name: "Pools" }).getAttribute("aria-selected")).toBe("true"));
+  expect(confirm).toHaveBeenCalledTimes(3);
+  expect(screen.queryByLabelText("Name")).toBeNull();
+});
+
+test("a_tab_change_without_changes_asks_nothing", async () => {
+  daemon(ANA);
+  const confirm = vi.fn(() => false);
+  vi.stubGlobal("confirm", confirm);
+  render(App);
+  await fireEvent.click(await screen.findByRole("tab", { name: "Pools" }));
+  await waitFor(() => expect(screen.getByRole("tab", { name: "Pools" }).getAttribute("aria-selected")).toBe("true"));
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+test("a_role_taken_away_elsewhere_is_noticed_by_the_polls", async () => {
+  vi.useFakeTimers();
+  try {
+    const { state } = daemon(ANA);
+    render(App);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(tabs()).toHaveLength(6);
+    // Another administrator takes `admin` from ana: her cookie stays valid.
+    state.caller = who({ user: "ana", roles: ["viewers"] });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(tabs()).toEqual(["Overview", "Hosts"]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

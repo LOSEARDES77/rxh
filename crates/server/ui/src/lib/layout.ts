@@ -6,7 +6,17 @@ export const layout: Record<
   { common: string[]; groups: { title: string; keys: string[] }[] }
 > = {
   server: {
-    common: ["name", "host", "listen", "protocol", "forward", "serve", "redirect", "tls"],
+    common: [
+      "name",
+      "host",
+      "listen",
+      "protocol",
+      "forward",
+      "serve",
+      "redirect",
+      "tls",
+      "https_redirect",
+    ],
     groups: [
       {
         title: "Access",
@@ -42,7 +52,6 @@ export const layout: Record<
           "tls_options",
           "http2",
           "http3",
-          "https_redirect",
           "proxy_protocol",
           "proxy_protocol_in",
         ],
@@ -167,12 +176,19 @@ const HELP: Record<string, string> = {
   tls: "Off: plain connections. Automatic: certificates from ACME for the host names.",
 };
 
+/** Help written for the form, over the description of the schema, which is for the file. */
+const WORDED: Record<string, string> = {
+  https_redirect:
+    "Also answers plain HTTP on port 80 ([acme] http_port) with a redirect to the HTTPS of this host. Default: on when TLS is set.",
+};
+
 /**
  * The help of `key`: its own description, else the text kept here, else the
  * description of its definition. That of a `OneOrMany_*` definition only
  * describes the shape and is never shown.
  */
 export function helpOf(schema: Schema, key: string, node: Node): string | undefined {
+  if (WORDED[key]) return WORDED[key];
   if (node.description) return node.description;
   if (HELP[key]) return HELP[key];
   const name = definition(node);

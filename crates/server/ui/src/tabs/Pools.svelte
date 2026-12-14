@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, loadWithToken } from "../lib/api";
+  import { api, failureOf, loadWithToken } from "../lib/api";
   import EntityEditor from "../lib/EntityEditor.svelte";
   import { poll } from "../lib/poll";
   import type { Entity, Files, Schema } from "../lib/schema";
@@ -31,6 +31,7 @@
   let failure = $state("");
   // Of the last change asked for: it stays until the next one.
   let refused = $state("");
+  let notice = $state("");
   let editing: Entity | { kind: "upstream"; file: number } | undefined = $state.raw();
   let file = $state(0);
 
@@ -63,7 +64,7 @@
       await work();
       failure = "";
     } catch (err) {
-      failure = err instanceof Error ? err.message : String(err);
+      failure = failureOf(err);
     }
   }
 
@@ -79,6 +80,7 @@
 
   async function setState(pool: string, address: string, state: string) {
     refused = "";
+    notice = "";
     try {
       await api(`pools/${encodeURIComponent(pool)}/upstreams/state`, {
         method: "PUT",
@@ -90,7 +92,14 @@
     refresh();
   }
 
-  function close() {
+  function open(next: typeof editing) {
+    refused = "";
+    notice = "";
+    editing = next;
+  }
+
+  function close(message = "") {
+    notice = message;
     editing = undefined;
     load();
     refresh();
@@ -112,6 +121,9 @@
 {#if refused}
   <p class="failure" role="alert">{refused}</p>
 {/if}
+{#if notice}
+  <p class="notice" role="status">{notice}</p>
+{/if}
 
 {#if editing && schema}
   {#key editing}
@@ -127,7 +139,7 @@
 {:else}
   {#if files?.editable}
     <div class="toolbar">
-      <button type="button" class="button primary" onclick={() => (editing = { kind: "upstream", file })}>
+      <button type="button" class="button primary" onclick={() => open({ kind: "upstream", file })}>
         New pool
       </button>
       {#if files.files.length > 1}
@@ -161,7 +173,7 @@
         {/if}
         {#if files?.editable && card.entity}
           {@const entity = card.entity}
-          <button type="button" class="button" aria-label="Edit {card.name}" onclick={() => (editing = entity)}>
+          <button type="button" class="button" aria-label="Edit {card.name}" onclick={() => open(entity)}>
             Edit
           </button>
         {/if}
@@ -169,7 +181,7 @@
       {#if card.pool}
         {@const pool = card.pool}
         <div class="scroll">
-          <table class="list">
+          <table class="list cards">
             <thead>
               <tr>
                 <th scope="col">Backend</th>
@@ -186,12 +198,16 @@
               {#each pool.upstreams as backend (backend.address)}
                 <tr>
                   <th scope="row"><code>{backend.address}</code></th>
-                  <td><span class={["pill", backend.healthy ? "ok" : "bad"]}>{health(backend)}</span></td>
-                  <td><span class={["pill", backend.state === "ready" ? "ok" : "warn"]}>{backend.state}</span></td>
-                  <td class="number">{backend.weight}</td>
-                  <td class="number">{backend.num_requests}</td>
-                  <td class="number">{backend.total_requests}</td>
-                  <td class="number">{backend.fails}</td>
+                  <td data-label="Health">
+                    <span class={["pill", backend.healthy ? "ok" : "bad"]}>{health(backend)}</span>
+                  </td>
+                  <td data-label="State">
+                    <span class={["pill", backend.state === "ready" ? "ok" : "warn"]}>{backend.state}</span>
+                  </td>
+                  <td class="number" data-label="Weight">{backend.weight}</td>
+                  <td class="number" data-label="In flight">{backend.num_requests}</td>
+                  <td class="number" data-label="Requests">{backend.total_requests}</td>
+                  <td class="number" data-label="Fails">{backend.fails}</td>
                   <td class="actions">
                     <div class="segmented">
                     {#each STATES as choice (choice.state)}

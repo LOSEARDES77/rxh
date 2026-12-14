@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ApiError, api, loadWithToken, stopped } from "../lib/api";
+  import { ApiError, api, explain, failureOf, loadWithToken, stopped } from "../lib/api";
   import EntityEditor from "../lib/EntityEditor.svelte";
   import type { Entity, Files, Schema } from "../lib/schema";
 
@@ -92,7 +92,7 @@
       }
       failure = "";
     } catch (err) {
-      failure = message(err);
+      failure = failureOf(err);
     }
   }
 
@@ -104,6 +104,7 @@
 
   async function saveFile(index: number) {
     delete refusals[index];
+    refused = "";
     notice = "";
     try {
       await api(`config/files/${index}`, {
@@ -162,7 +163,14 @@
     }
   }
 
-  function close() {
+  function open(next: typeof editing) {
+    refused = "";
+    notice = "";
+    editing = next;
+  }
+
+  function close(message = "") {
+    notice = message;
     editing = undefined;
     load();
   }
@@ -194,6 +202,7 @@
       onsaved={close}
       oncancel={() => (editing = undefined)}
       onreread={() => load()}
+      label={SECTIONS.find((section) => section.key === editing?.key)?.label}
     />
   {/key}
 {:else}
@@ -235,7 +244,7 @@
                   <button
                     type="button"
                     class="button"
-                    onclick={() => (editing = entity ?? { kind: "section", file, key: section.key })}
+                    onclick={() => open(entity ?? { kind: "section", file, key: section.key })}
                   >
                     {entity ? "Edit" : "Set up"} {section.label}
                   </button>
@@ -268,8 +277,15 @@
             </div>
           {/if}
           {#if refusal}
+            {@const short = explain(refusal.message, /* located= */ true)}
             <div class="failure" role="alert">
-              <p>{refusal.message}</p>
+              <p>{short}</p>
+              {#if short !== refusal.message}
+                <details>
+                  <summary>Show details</summary>
+                  <p>{refusal.message}</p>
+                </details>
+              {/if}
               {#if refusal.status === 409}
                 <p>Reading again keeps what is typed here and shows what the file holds now.</p>
                 <button type="button" class="button" onclick={() => readAgain(file.index)}>Read again</button>

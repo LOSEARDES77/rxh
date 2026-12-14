@@ -1,6 +1,13 @@
+<script lang="ts" module>
+  import { writable as store } from "svelte/store";
+
+  /** Whether an open editor holds changes not saved: leaving it for another tab asks first. */
+  export const unsaved = store(false);
+</script>
+
 <script lang="ts">
-  import { untrack } from "svelte";
-  import { ApiError, api } from "./api";
+  import { getContext, untrack } from "svelte";
+  import { ApiError, api, explain } from "./api";
   import Action, { ACTIONS } from "./controls/Action.svelte";
   import { arrange, helpOf, human } from "./layout";
   import SchemaField from "./SchemaField.svelte";
@@ -29,13 +36,17 @@
     // After "Read again": the list is out of date too. With a message, the
     // entity is no longer the one being edited and the editor must be closed.
     onreread = undefined,
+    // What people call the entity, for a section ("General" for `top`).
+    label = undefined,
   }: {
     schema: Schema;
     entity: Entity | { kind: Kind; file: number; key?: string; initial?: Record<string, unknown> };
     revision: string;
-    onsaved: () => void;
+    // With what to tell the person: "Host web saved and reloaded."
+    onsaved: (message: string) => void;
     oncancel: () => void;
     onreread?: (moved?: string) => void;
+    label?: string;
   } = $props();
 
   const id = $props.id();
@@ -65,17 +76,26 @@
   const writable = untrack(() => !("value" in entity) || can(entity, "modify"));
   const removable = untrack(() => "value" in entity && can(entity, "delete"));
 
-  const noun = { server: "server", upstream: "pool", section: "section" }[kind];
+  const noun = { server: "host", upstream: "pool", section: "section" }[kind];
+  const Noun = `${noun.charAt(0).toUpperCase()}${noun.slice(1)}`;
   // The key of a server is its position, which says nothing to a person.
   const shown = untrack(() =>
     kind === "server" && "value" in entity
       ? String(entity.value.name ?? [entity.value.listen ?? key].flat().join(", "))
       : key,
   );
-  const title =
-    key === undefined
-      ? `New ${noun}${named === undefined ? "" : ` ${named}`}`
-      : `${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${shown}`;
+  const title = untrack(() =>
+    label !== undefined
+      ? `${key === undefined ? "Set up " : ""}${label}`
+      : key === undefined
+        ? `New ${noun}${named === undefined ? "" : ` ${named}`}`
+        : `${Noun} ${shown}`,
+  );
+  // Given by the Hosts tab to a user who may only reuse the addresses of other hosts.
+  const LISTEN_RULE =
+    "Only an address another host already listens on, like those offered: a new address needs an administrator.";
+  const listens = getContext<(() => string[] | undefined) | undefined>("listens");
+  let editor: HTMLElement;
 
   const shape = $derived(control(schema, entitySchema(schema, kind, key ?? name)));
   const fields = $derived(shape.kind === "table" ? shape.fields : {});
@@ -91,6 +111,11 @@
       ? JSON.stringify(prune(draft)) !== JSON.stringify(prune(stored.value))
       : toml !== stored.toml,
   );
+
+  $effect(() => {
+    unsaved.set(dirty);
+    return () => unsaved.set(false);
+  });
 
   function setKey(field: string, next: unknown) {
     const copy = { ...draft };
@@ -126,12 +151,12 @@
     };
   }
 
-  async function send(request: () => Promise<unknown>) {
+  async function send(request: () => Promise<unknown>, done: string) {
     busy = true;
     failure = undefined;
     try {
       await request();
-      onsaved();
+      onsaved(done);
     } catch (err) {
       // The inputs keep their contents: nothing typed is lost to a refusal.
       fail(err);
@@ -140,27 +165,58 @@
     }
   }
 
+  /**
+   * What the form leaves empty and must not: a key the schema requires, or
+   * an input marked so (the address to forward to). The input is focused.
+   */
+  function unfilled(): string | undefined {
+    const required = shape.kind === "table" ? shape.required : [];
+    const value = prune(draft) as Record<string, unknown>;
+    const absent = required.find((field) => value[field] === undefined);
+    const inputs = editor.querySelectorAll<HTMLInputElement>("input, select, textarea");
+    const empty = [...inputs].find((input) => input.validity.valueMissing);
+    empty?.focus();
+    return empty?.dataset.missing ?? (absent && `${human(absent)} is required.`);
+  }
+
+  /** The entity in a message, by the name it has once saved. */
+  function called(): string {
+    if (label !== undefined) return label;
+    if (kind !== "server") return `${Noun} ${key ?? name}`;
+    if (mode === "toml") return key === undefined ? "The new host" : `${Noun} ${shown}`;
+    return `${Noun} ${String(draft.name ?? [draft.listen ?? []].flat().join(", "))}`;
+  }
+
   function save() {
+    const missing = mode === "form" ? unfilled() : undefined;
+    if (missing) {
+      failure = { status: 0, message: missing };
+      return;
+    }
     // The whole table goes back, with the keys no field draws: a key left out is removed.
     const content = mode === "form" ? { value: prune(draft) } : { toml };
-    return send(() =>
-      key === undefined
-        ? api(`config/entities/${kind}`, {
-            method: "POST",
-            body: { ...content, ...(name === "" ? {} : { key: name }), file },
-          })
-        : api(`config/entities/${kind}/${encodeURIComponent(key)}`, {
-            method: "PUT",
-            body: { ...content, revision: stored.revision },
-          }),
+    return send(
+      () =>
+        key === undefined
+          ? api(`config/entities/${kind}`, {
+              method: "POST",
+              body: { ...content, ...(name === "" ? {} : { key: name }), file },
+            })
+          : api(`config/entities/${kind}/${encodeURIComponent(key)}`, {
+              method: "PUT",
+              body: { ...content, revision: stored.revision },
+            }),
+      `${called()} saved and reloaded.`,
     );
   }
 
   function remove() {
-    if (key === undefined || !confirm(`Delete ${noun} ${shown} from the configuration?`)) return;
+    const what = label ?? `${noun} ${shown}`;
+    if (key === undefined || !confirm(`Delete ${what} from the configuration?`)) return;
     const query = `revision=${encodeURIComponent(stored.revision)}`;
-    return send(() =>
-      api(`config/entities/${kind}/${encodeURIComponent(key)}?${query}`, { method: "DELETE" }),
+    return send(
+      () => api(`config/entities/${kind}/${encodeURIComponent(key)}?${query}`, { method: "DELETE" }),
+      `${label ?? `${Noun} ${shown}`} deleted.`,
     );
   }
 
@@ -215,21 +271,37 @@
       node={fields[fieldKey] ?? {}}
       label={fieldKey in fields ? human(fieldKey) : fieldKey}
       name={fieldKey in fields ? fieldKey : undefined}
-      help={fields[fieldKey] && helpOf(schema, fieldKey, fields[fieldKey])}
+      help={fieldKey === "listen" && listens?.()
+        ? LISTEN_RULE
+        : fields[fieldKey] && helpOf(schema, fieldKey, fields[fieldKey])}
       path={fieldKey}
+      missing={shape.kind === "table" && shape.required.includes(fieldKey)
+        ? `${human(fieldKey)} is required.`
+        : undefined}
       bind:value={() => draft[fieldKey], (next) => setKey(fieldKey, next)}
     />
   {/if}
 {/snippet}
 
-<section class="editor card" aria-labelledby="{id}-title">
+<!-- Closing or reloading the page would lose what is typed: the browser asks first. -->
+<svelte:window onbeforeunload={(event) => dirty && event.preventDefault()} />
+
+<section class="editor card" aria-labelledby="{id}-title" bind:this={editor}>
   <h2 id="{id}-title">{title}</h2>
 
   {#if failure}
+    <!-- What the daemon says has the layers of its checks: the end of it is what to fix. -->
+    {@const short =
+      failure.status === 401
+        ? "Your session expired: sign in, then save again. Nothing typed here is lost."
+        : explain(failure.message, /* located= */ mode === "toml")}
     <div class="failure" role="alert">
-      <p>{failure.message}</p>
-      {#if failure.status === 401}
-        <p>Sign in, then save again: nothing typed here is lost.</p>
+      <p>{short}</p>
+      {#if failure.status !== 401 && short !== failure.message}
+        <details>
+          <summary>Show details</summary>
+          <p>{failure.message}</p>
+        </details>
       {/if}
       {#if failure.status === 409 && key !== undefined}
         <p>Reading again replaces what is typed here with what the file holds now.</p>

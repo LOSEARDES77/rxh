@@ -108,7 +108,38 @@ export async function api<T>(
   }
   // The routes of the accounts answer 204: there is nothing to parse.
   if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+  // A captive portal or a misrouted proxy answers 200 with a page of its own.
+  const text = await response.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError(response.status, "unexpected answer: not JSON");
+  }
+}
+
+/** What a failed read says on the page: nothing for a 401, which the sign-in form explains. */
+export function failureOf(err: unknown): string {
+  if (err instanceof ApiError && err.status === 401) return "";
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * The part of a refusal a person acts on, without the layers that wrapped it.
+ * A TOML error keeps the key and the reason; its line only when `located`,
+ * for a text the person typed: behind a form, the page wrote the TOML.
+ */
+export function explain(message: string, located: boolean): string {
+  const text = message
+    .replace(/^the change would break the configuration: /, "")
+    .replace(/^configuration error: /, "");
+  const toml = /^TOML parse error at line (\d+), column \d+\n([\s\S]*)$/.exec(text);
+  if (!toml) return text.trim();
+  // The place (`28 | listen = 5`), a caret under it, then the reason.
+  const lines = toml[2].split("\n");
+  const caret = lines.map((line) => /^\s*\|\s*\^/.test(line)).lastIndexOf(true);
+  const key = lines.map((line) => /^\s*\d+\s*\|\s*([\w.-]+)\s*=/.exec(line)?.[1]).find(Boolean);
+  const reason = lines.slice(caret + 1).join("\n").trim();
+  return [located ? `Line ${toml[1]}` : undefined, key, reason].filter(Boolean).join(": ");
 }
 
 async function errorText(response: Response): Promise<string> {

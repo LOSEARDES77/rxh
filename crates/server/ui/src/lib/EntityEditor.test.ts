@@ -3,7 +3,7 @@ import { get } from "svelte/store";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import rxhSchema from "../../../../../docs/rxh.schema.json";
 import { needsToken, setToken } from "./api";
-import EntityEditor from "./EntityEditor.svelte";
+import EntityEditor, { unsaved } from "./EntityEditor.svelte";
 import { control, entitySchema, type Entity, type Kind, type Schema } from "./schema";
 
 const schema = rxhSchema as unknown as Schema;
@@ -230,9 +230,10 @@ test("a_new_server_has_no_name_to_give", async () => {
   const { container, onsaved } = open({ kind: "server", file: 0 });
   // "Name" is the `name` key of the server, not a key to give the table.
   expect(container.querySelector(".name")).toBeNull();
+  await type(field("Listen address 1"), "127.0.0.1:8080");
   await save();
   await vi.waitFor(() => expect(onsaved).toHaveBeenCalled());
-  expect(sent(fetch).body).toEqual({ value: {}, file: 0 });
+  expect(sent(fetch).body).toEqual({ value: { listen: ["127.0.0.1:8080"] }, file: 0 });
 });
 
 test("every_key_is_reachable_and_every_control_has_a_label", () => {
@@ -330,7 +331,7 @@ test("reading_again_closes_the_editor_of_a_server_that_moved", async () => {
   serve(409, { error: "the file changed since it was read" }, files);
   const onreread = vi.fn();
   render(EntityEditor, { schema, entity: web, revision: "r1", onsaved: vi.fn(), oncancel: vi.fn(), onreread });
-  expect(screen.getByRole("heading", { name: "Server web" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Host web" })).toBeTruthy();
   await save();
   await fireEvent.click(await screen.findByRole("button", { name: "Read again" }));
   await vi.waitFor(() => expect(onreread).toHaveBeenCalledTimes(1));
@@ -420,4 +421,152 @@ test("host_and_listen_have_help_of_their_own", () => {
   expect(container.textContent).not.toContain("one_or_many");
   expect(container.textContent).toContain("Addresses to listen on");
   expect(container.textContent).toContain("Host names this server answers to");
+});
+
+const WEB: Entity = { kind: "server", key: "0:0", file: 0, value: { name: "web", listen: "127.0.0.1:8080", forward: "127.0.0.1:9000" }, toml: "" };
+
+test("a_required_key_is_marked_and_checked_before_the_save", async () => {
+  const fetch = serve(201, { key: "0:0" });
+  const { container, onsaved } = open({ kind: "server", file: 0 });
+  // `Server.required` is `listen`: its first row is there to fill in, and marked.
+  const listen = field("Listen address 1");
+  expect(listen.required).toBe(true);
+  expect(listen.getAttribute("aria-required")).toBe("true");
+  expect(container.querySelectorAll(".mark")).not.toHaveLength(0);
+  expect(field("Name").required).toBe(false);
+
+  await save();
+  expect((await screen.findByRole("alert")).textContent).toContain("Listen is required.");
+  expect(fetch).not.toHaveBeenCalled();
+  expect(onsaved).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(listen);
+});
+
+test("forward_to_an_empty_address_is_stopped_with_what_to_do", async () => {
+  const fetch = serve(201, { key: "0:0" });
+  open({ kind: "server", file: 0 });
+  await type(field("Listen address 1"), "127.0.0.1:80");
+  await fireEvent.click(screen.getByRole("radio", { name: "Forward to" }));
+  await save();
+  expect((await screen.findByRole("alert")).textContent).toContain("Enter the address to forward to.");
+  expect(fetch).not.toHaveBeenCalled();
+  const address: HTMLInputElement = screen.getByLabelText("Address", { selector: "input[type=text]" });
+  expect(document.activeElement).toBe(address);
+  expect(address.placeholder).toBe("127.0.0.1:8080");
+});
+
+test("the_saved_message_names_the_host", async () => {
+  serve(200, { saved: true });
+  const { onsaved } = open(WEB);
+  expect(screen.getByRole("heading", { name: "Host web" })).toBeTruthy();
+  await save();
+  await vi.waitFor(() => expect(onsaved).toHaveBeenCalledWith("Host web saved and reloaded."));
+
+  cleanup();
+  const created = open({ kind: "server", file: 0 });
+  expect(screen.getByRole("heading", { name: "New host" })).toBeTruthy();
+  await type(field("Listen address 1"), "127.0.0.1:81");
+  await save();
+  await vi.waitFor(() => expect(created.onsaved).toHaveBeenCalledWith("Host 127.0.0.1:81 saved and reloaded."));
+});
+
+test("a_delete_says_what_was_deleted", async () => {
+  serve(200, { deleted: true });
+  const { onsaved } = open(WEB);
+  await fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  expect(confirm.mock.calls[0][0]).toBe("Delete host web from the configuration?");
+  await vi.waitFor(() => expect(onsaved).toHaveBeenCalledWith("Host web deleted."));
+});
+
+test("a_section_is_called_by_its_label", async () => {
+  serve(201, { key: "log" });
+  const onsaved = vi.fn();
+  render(EntityEditor, { schema, entity: { kind: "section", file: 0, key: "log" }, revision: "r1", onsaved, oncancel: vi.fn(), label: "Access log" });
+  expect(screen.getByRole("heading", { name: "Set up Access log" })).toBeTruthy();
+  await save();
+  await vi.waitFor(() => expect(onsaved).toHaveBeenCalledWith("Access log saved and reloaded."));
+});
+
+test("a_configuration_error_shows_its_end_and_the_rest_on_demand", async () => {
+  const error = [
+    "the change would break the configuration: configuration error: TOML parse error at line 3, column 10",
+    "  |",
+    '3 | listen = 5',
+    "  |          ^",
+    "data did not match any variant of untagged enum OneOrMany",
+  ].join("\n");
+  serve(400, { error });
+  open(WEB);
+  await save();
+  const alert = await screen.findByRole("alert");
+  expect(alert.querySelector("p")?.textContent).toBe("listen: data did not match any variant of untagged enum OneOrMany");
+  const details = within(alert).getByText("Show details").closest("details");
+  expect(details?.open).toBe(false);
+  expect(details?.textContent).toContain("TOML parse error at line 3");
+});
+
+test("an_expired_session_says_so_in_words", async () => {
+  serve(401, { error: "sign in to use the admin API; on a listen address that is not loopback, use HTTPS" });
+  open(WEB);
+  await save();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("Your session expired: sign in, then save again.");
+  expect(alert.textContent).not.toContain("admin API");
+});
+
+test("unsaved_changes_are_known_outside_and_hold_the_page", async () => {
+  const { unmount } = render(EntityEditor, { schema, entity: WEB, revision: "r1", onsaved: vi.fn(), oncancel: vi.fn() });
+  expect(get(unsaved)).toBe(false);
+  const quiet = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(quiet);
+  expect(quiet.defaultPrevented).toBe(false);
+
+  await type(field("Name"), "shop");
+  expect(get(unsaved)).toBe(true);
+  const leaving = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(leaving);
+  expect(leaving.defaultPrevented).toBe(true);
+
+  unmount();
+  expect(get(unsaved)).toBe(false);
+});
+
+test("a_user_without_admin_is_offered_the_listen_addresses_in_use", () => {
+  render(EntityEditor, {
+    props: { schema, entity: { kind: "server", file: 0 }, revision: "r1", onsaved: vi.fn(), oncancel: vi.fn() },
+    context: new Map([["listens", () => ["127.0.0.1:443", "127.0.0.1:80"]]]),
+  });
+  const listen = field("Listen address 1");
+  const offered = document.getElementById(listen.getAttribute("list") ?? "");
+  expect([...(offered?.querySelectorAll("option") ?? [])].map((option) => option.value)).toEqual(["127.0.0.1:443", "127.0.0.1:80"]);
+  expect(document.body.textContent).toContain("Only an address another host already listens on");
+});
+
+test("an_administrator_types_any_listen_address", () => {
+  render(EntityEditor, {
+    props: { schema, entity: { kind: "server", file: 0 }, revision: "r1", onsaved: vi.fn(), oncancel: vi.fn() },
+    context: new Map([["listens", () => undefined]]),
+  });
+  expect(field("Listen address 1").getAttribute("list")).toBeNull();
+  expect(document.body.textContent).not.toContain("Only an address another host already listens on");
+});
+
+test("https_redirect_sits_beside_tls_with_its_default", async () => {
+  const { container } = open({ ...WEB, value: { ...WEB.value, tls: "auto" } });
+  const common = container.querySelector("fieldset fieldset");
+  expect(common?.querySelector("legend")?.textContent).toBe("Common");
+  const redirect = within(common as HTMLElement).getByLabelText("HTTPS redirect");
+  expect(redirect.closest(".field")?.textContent).toContain("Default: on when TLS is set");
+  // Automatic TLS says what it needs, and where to set it up.
+  const link = within(common as HTMLElement).getByRole("link", { name: "Certificates → Set up ACME" });
+  expect(link.getAttribute("href")).toBe("#certificates");
+  expect(common?.textContent).toContain("tls-alpn-01");
+});
+
+test("the_acme_form_shows_the_defaults_as_placeholders", () => {
+  open({ kind: "section", file: 0, key: "acme" });
+  expect(field("CA").placeholder).toBe("https://acme-v02.api.letsencrypt.org/directory");
+  expect(field("Storage").placeholder).toBe("rxh-data/certificates");
+  expect(field("HTTP port").placeholder).toBe("80");
+  expect(field("Renew before").placeholder).toBe("30d");
 });

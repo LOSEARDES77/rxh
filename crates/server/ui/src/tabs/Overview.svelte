@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { ApiError, api } from "../lib/api";
   import Chart from "../lib/Chart.svelte";
+  import type { Files } from "../lib/schema";
   import { session } from "../lib/session";
   import Sparkline from "../lib/Sparkline.svelte";
   import { append, last, quantile, rate, window, type History, type Point, type Sample } from "../lib/stats";
@@ -20,6 +21,8 @@
   let certificates: Certificate[] = $state([]);
   let failure = $state("");
   let range: Range = $state(3600);
+  // Read once, to tell a fresh install, which has no host yet, where to start.
+  let files: Files | undefined = $state.raw();
 
   // Pools and certificates are an administrator's: anybody else gets its servers only.
   // Alone, as in a test, the tab is an administrator's.
@@ -131,6 +134,36 @@
   );
 
   const expiring = $derived(certificates.filter((certificate) => certificate.days_left <= 30));
+  // Who may add a host, and has no traffic of one to look at.
+  const idle = $derived(
+    history !== undefined &&
+      serverRows.length === 0 &&
+      (admin || ($session?.creatable_groups.length ?? 0) > 0),
+  );
+  const start = $derived(
+    idle &&
+      files?.editable === true &&
+      Array.isArray(files.entities) &&
+      !files.entities.some((entity) => entity.kind === "server"),
+  );
+  let filesAsked = false;
+  $effect(() => {
+    if (!idle || filesAsked) return;
+    filesAsked = true;
+    api<Files>("config/files").then(
+      (read) => (files = read),
+      () => undefined,
+    );
+  });
+
+  /**
+   * The name of a row. Requests no host of a listener matched are counted
+   * under `address (names)`, apart from the hosts named so.
+   */
+  function rowName(name: string): string {
+    const listener = /^(\S+:\d+) \(.+\)$/.exec(name);
+    return listener ? `Listener ${listener[1]} (no matching host)` : `Host ${name}`;
+  }
 
   function fixed(value: number | null | undefined, digits: number, suffix = ""): string {
     return value === null || value === undefined ? "—" : `${value.toFixed(digits)}${suffix}`;
@@ -179,6 +212,17 @@
 
 {#if failure}
   <p class="failure" role="alert">{failure}</p>
+{/if}
+
+{#if start}
+  <section class="card start" aria-labelledby="start-title">
+    <h2 id="start-title">No host yet</h2>
+    <p>
+      A host is a domain name or a listen address whose requests rxh forwards to a backend. Add one
+      to see its traffic here.
+    </p>
+    <a class="primary" href="#hosts">Go to Hosts</a>
+  </section>
 {/if}
 
 <dl class="totals">
@@ -244,7 +288,7 @@
     {/each}
     {#each serverRows as row (row.name)}
       <tr>
-        <th scope="row">Server {row.name}</th>
+        <th scope="row">{rowName(row.name)}</th>
         <td>{fixed(row.perSecond, 1)}</td>
         <td>{percent(row.errors)}</td>
         <td>{fixed(row.latency, 1, " ms")}</td>
@@ -345,6 +389,10 @@
 
   table.list th:first-child {
     text-align: left;
+  }
+
+  .start p {
+    margin: 0 0 1rem;
   }
 
   .certificates ul {

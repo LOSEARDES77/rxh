@@ -105,7 +105,7 @@ test("the_acme_section_of_the_file_is_edited_in_place", async () => {
   serve({ certificates: [], "config/files": { ...FILES, entities: [acme] } });
   render(Certificates);
   await fireEvent.click(await screen.findByRole("button", { name: "Edit ACME" }));
-  expect(screen.getByRole("heading", { name: "Section acme" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "ACME" })).toBeTruthy();
 });
 
 test("without_a_configuration_file_acme_is_read_only", async () => {

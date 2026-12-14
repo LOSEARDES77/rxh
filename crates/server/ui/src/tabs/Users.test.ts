@@ -272,3 +272,24 @@ test("the_users_tab_explains_provider_users", async () => {
   await screen.findByRole("rowheader", { name: "luis" });
   expect(screen.queryByText(/People who sign in through/)).toBeNull();
 });
+
+test("a_new_action_clears_the_notice_of_the_last_one", async () => {
+  serve(ANSWERS, { status: 204, body: null });
+  render(Users);
+  await fireEvent.click(await screen.findByRole("button", { name: "Edit web-editors" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save role" }));
+  expect((await screen.findByRole("status")).textContent).toBe("Role web-editors saved.");
+  const closed = () => expect(screen.queryByRole("form", { name: "Role web-editors" })).toBeNull();
+  await vi.waitFor(closed);
+
+  await fireEvent.click(screen.getByRole("button", { name: "New user" }));
+  expect(screen.queryByRole("status")).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+  await fireEvent.click(screen.getByRole("button", { name: "Edit web-editors" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save role" }));
+  await screen.findByRole("status");
+  await vi.waitFor(closed);
+  await fireEvent.click(screen.getByRole("button", { name: "Set password for luis" }));
+  expect(screen.queryByRole("status")).toBeNull();
+});

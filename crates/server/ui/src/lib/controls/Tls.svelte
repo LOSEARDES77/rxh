@@ -1,6 +1,7 @@
 <script lang="ts">
   import SchemaField from "../SchemaField.svelte";
   import { alternatives, control, isTable, type Node, type Schema } from "../schema";
+  import { session } from "../session";
 
   let {
     schema,
@@ -39,7 +40,17 @@
     </label>
   {/each}
 </div>
-{#if mode === "files"}
+{#if mode === "auto"}
+  <p class="muted">
+    Needs ACME set up, under
+    {#if $session?.admin ?? true}
+      <a href="#certificates">Certificates → Set up ACME</a>,
+    {:else}
+      Certificates → Set up ACME by an administrator,
+    {/if}
+    and public host names: port 80 must reach rxh, or the challenge must be tls-alpn-01.
+  </p>
+{:else if mode === "files"}
   <SchemaField {schema} node={files} label="Certificate files" {path} required bind:value />
 {:else if mode === "written"}
   <SchemaField
@@ -50,3 +61,10 @@
     bind:value
   />
 {/if}
+
+<style>
+  p {
+    margin: 0 0 0.5rem;
+    font-size: 0.85rem;
+  }
+</style>

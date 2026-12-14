@@ -447,6 +447,68 @@ table.list .actions .button + .button {
   margin-left: 0.35rem;
 }
 
+/*
+ * On a phone a wide table of `.cards` is a list of cards: each cell under the
+ * label of its column, and the buttons of a row in view, not off to the right.
+ */
+@media (max-width: 40rem) {
+  table.list.cards thead {
+    display: none;
+  }
+
+  table.list.cards,
+  table.list.cards tbody,
+  table.list.cards tr,
+  table.list.cards th,
+  table.list.cards td {
+    display: block;
+  }
+
+  table.list.cards tr {
+    padding: 0.5rem 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  table.list.cards tbody tr:last-child {
+    border-bottom: none;
+  }
+
+  table.list.cards th,
+  table.list.cards td {
+    padding: 0.2rem 1rem;
+    border: none;
+    text-align: left;
+  }
+
+  table.list.cards td[data-label] {
+    display: grid;
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+    justify-items: start;
+    gap: 0.75rem;
+  }
+
+  table.list.cards td[data-label]::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+
+  table.list.cards td.actions {
+    padding-top: 0.5rem;
+    text-align: left;
+    white-space: normal;
+  }
+
+  table.list.cards td.actions:empty {
+    display: none;
+  }
+
+  table.list.cards code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 dialog {
   padding: 1.5rem;
   border: 1px solid var(--border);

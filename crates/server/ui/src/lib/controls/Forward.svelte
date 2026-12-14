@@ -40,7 +40,8 @@
   const table = others.find((option) => control(schema, option).kind === "table") ?? {};
 
   function modeOf(held: unknown): Mode {
-    if (held === undefined) return required ? "pool" : "none";
+    // Without a pool to pick, an address is what a new server forwards to.
+    if (held === undefined) return required ? (pools?.().length ? "pool" : "address") : "none";
     if (typeof held === "string") return held.startsWith("@") ? "pool" : "address";
     const texts = Array.isArray(held) && held.every((item) => typeof item === "string");
     return texts ? "several" : "advanced";
@@ -53,7 +54,8 @@
     untrack(() => (Array.isArray(value) ? others[pickChoice(schema, others, value)] : table)),
   );
 
-  const names = $derived((pools?.() ?? []).map((name) => `@${name}`));
+  // The value is `@name`; the person reads the name.
+  const names = $derived((pools?.() ?? []).map((name) => ({ const: `@${name}`, title: name })));
 
   function pick(next: Mode) {
     mode = next;
@@ -77,9 +79,16 @@
 </div>
 {#key mode}
   {#if mode === "pool"}
-    <SchemaField {schema} node={{ enum: names }} label="Pool" {path} bind:value />
+    <SchemaField {schema} node={{ anyOf: names }} label="Pool" {path} bind:value />
   {:else if mode === "address"}
-    <SchemaField {schema} node={{ type: "string" }} label="Address" {path} bind:value />
+    <SchemaField
+      {schema}
+      node={{ type: "string", examples: ["127.0.0.1:8080"] }}
+      label="Address"
+      {path}
+      missing={required ? "Enter the address to forward to." : undefined}
+      bind:value
+    />
   {:else if mode === "several"}
     <SchemaField
       {schema}

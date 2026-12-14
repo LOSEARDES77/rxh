@@ -115,7 +115,7 @@ test("the_editor_offers_the_pools_of_the_file_as_targets", async () => {
   serve({ status: STATUS, "config/files": files([WEB]) });
   render(Hosts);
   await fireEvent.click(await screen.findByRole("button", { name: "Edit web" }));
-  expect(screen.getByRole("heading", { name: "Server web" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Host web" })).toBeTruthy();
   const pool: HTMLSelectElement = screen.getByLabelText("Pool", { selector: "select" });
   expect([...pool.options].map((option) => option.value)).toContain("@api");
   await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -141,7 +141,7 @@ test("after_a_conflict_reading_again_keeps_the_editor_only_on_the_same_host", as
   answers["config/files"] = files([FILES_SERVER], "r3");
   await fireEvent.click(await screen.findByRole("button", { name: "Read again" }));
   expect((await screen.findByRole("status")).textContent).toContain("open the host again");
-  expect(screen.queryByRole("heading", { name: "Server web" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Host web" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
   expect(await screen.findByRole("button", { name: "Edit 127.0.0.1:8443, 127.0.0.1:8444" })).toBeTruthy();
 });
@@ -232,7 +232,7 @@ test("buttons_follow_the_permissions_of_each_host", async () => {
   expect(document.body.textContent).not.toContain("undefined");
 
   await fireEvent.click(screen.getByRole("button", { name: "View seen" }));
-  expect(screen.getByRole("heading", { name: "Server seen" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Host seen" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Save and reload" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
   expect(screen.queryByRole("radio", { name: "TOML" })).toBeNull();
@@ -273,10 +273,15 @@ test("new_host_starts_in_a_creatable_group", async () => {
   session.set(who({ user: "luis", roles: ["web-editors"], creatable_groups: ["web", "shop"] }));
   const fetch = serve({ status: { servers: [] }, "config/files": reduced([]) });
   render(Hosts);
-  await fireEvent.click(await screen.findByRole("button", { name: "New host" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "Add your first host" }));
+  await fireEvent.input(screen.getByLabelText("Listen address 1"), { target: { value: "127.0.0.1:8080" } });
   await fireEvent.click(screen.getByRole("button", { name: "Save and reload" }));
   await vi.waitFor(() => expect(writes(fetch)).toHaveLength(1));
-  expect(writes(fetch)[0]).toEqual({ url: "config/entities/server", method: "POST", body: { value: { groups: ["web"] }, file: 0 } });
+  expect(writes(fetch)[0]).toEqual({
+    url: "config/entities/server",
+    method: "POST",
+    body: { value: { groups: ["web"], listen: ["127.0.0.1:8080"] }, file: 0 },
+  });
 });
 
 test("no_new_host_without_a_group_to_create_in", async () => {
@@ -285,4 +290,81 @@ test("no_new_host_without_a_group_to_create_in", async () => {
   render(Hosts);
   await screen.findByRole("button", { name: "View seen" });
   expect(screen.queryByRole("button", { name: "New host" })).toBeNull();
+});
+
+test("a_fresh_install_says_what_a_host_is_and_opens_the_first", async () => {
+  serve({ status: { servers: [] }, "config/files": files([]) });
+  render(Hosts);
+  const start = await screen.findByRole("button", { name: "Add your first host" });
+  expect(screen.getByRole("heading", { name: "No host yet" }).closest("section")?.textContent).toContain("forwards to a backend");
+  // No empty table of ten columns, and no second button doing the same.
+  expect(screen.queryByRole("table")).toBeNull();
+  expect(screen.queryByRole("button", { name: "New host" })).toBeNull();
+  await fireEvent.click(start);
+  expect(screen.getByRole("heading", { name: "New host" })).toBeTruthy();
+});
+
+test("who_cannot_create_sees_an_empty_list", async () => {
+  session.set(who({ user: "luis", roles: ["viewers"] }));
+  serve({ status: { servers: [] }, "config/files": reduced([]) });
+  render(Hosts);
+  expect(await screen.findByText("No host.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Add your first host" })).toBeNull();
+});
+
+test("a_listener_of_no_file_has_its_address_under_listen", async () => {
+  serve({ status: STATUS, "config/files": files([WEB]) });
+  render(Hosts);
+  await screen.findByRole("button", { name: "Edit web" });
+  const heads = screen.getAllByRole("columnheader").map((head) => head.textContent);
+  const cells = [...(screen.getByText("docker-db").closest("tr")?.children ?? [])].map((cell) => cell.textContent?.trim());
+  expect(cells[heads.indexOf("Listen")]).toBe("127.0.0.1:9000");
+  expect(cells[heads.indexOf("Groups")]).toBe("—");
+});
+
+test("on_a_phone_each_cell_carries_the_name_of_its_column", async () => {
+  serve({ status: STATUS, "config/files": files([WEB]) });
+  render(Hosts);
+  await screen.findByRole("button", { name: "Edit web" });
+  const heads = screen.getAllByRole("columnheader").map((head) => head.textContent);
+  for (const name of ["web", "docker-db"]) {
+    const labels = [...(screen.getByText(name).closest("tr")?.querySelectorAll("td[data-label]") ?? [])].map(
+      (cell) => (cell as HTMLElement).dataset.label,
+    );
+    // Every column but the name (the head of the card) and the buttons.
+    expect(labels).toEqual(heads.slice(1, -1));
+  }
+});
+
+test("a_user_without_admin_picks_a_listen_address_in_use", async () => {
+  session.set(who({ user: "luis", roles: ["web-editors"], creatable_groups: ["web"] }));
+  serve({ status: { servers: [live("127.0.0.1:8080", "seen"), live("127.0.0.1:0")] }, "config/files": reduced([host(0, "seen", ["view"])]) });
+  render(Hosts);
+  await fireEvent.click(await screen.findByRole("button", { name: "New host" }));
+  const listen: HTMLInputElement = screen.getByLabelText("Listen address 1");
+  const offered = document.getElementById(listen.getAttribute("list") ?? "");
+  expect([...(offered?.querySelectorAll("option") ?? [])].map((option) => option.value)).toEqual(["127.0.0.1:8080"]);
+  expect(listen.closest("fieldset")?.textContent).toContain("a new address needs an administrator");
+});
+
+test("a_save_and_a_delete_are_confirmed_and_the_next_action_clears_it", async () => {
+  serve({ status: STATUS, "config/files": files([WEB]) });
+  render(Hosts);
+  await fireEvent.click(await screen.findByRole("button", { name: "Edit web" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save and reload" }));
+  expect((await screen.findByRole("status")).textContent).toBe("Host web saved and reloaded.");
+
+  await fireEvent.click(await screen.findByRole("button", { name: "Edit web" }));
+  expect(screen.queryByRole("status")).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+  await fireEvent.click(screen.getByRole("button", { name: "Delete web" }));
+  expect((await screen.findByRole("status")).textContent).toBe("Host web deleted.");
+});
+
+test("a_read_refused_with_a_401_adds_no_alert", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "sign in to use the admin API" }, { status: 401 })));
+  render(Hosts);
+  await new Promise((done) => setTimeout(done, 20));
+  expect(screen.queryByRole("alert")).toBeNull();
 });

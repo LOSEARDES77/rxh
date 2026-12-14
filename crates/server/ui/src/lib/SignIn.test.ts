@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/svelte";
 import { get } from "svelte/store";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { serve, who, writes } from "../tabs/serve";
+import { authorized } from "./api";
 import { session } from "./session";
 import SignIn from "./SignIn.svelte";
 
@@ -183,4 +184,40 @@ test("a_new_password_is_sent_only_when_typed_twice_the_same", async () => {
   ]);
   await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(oncancel).toHaveBeenCalled();
+});
+
+test("a_wrong_setup_code_keeps_the_passwords_and_points_to_the_code", async () => {
+  session.set(who({ setup: true, setup_needs_code: true }));
+  serve({}, { status: 403, body: { error: "creating the first user needs an administrator or the setup code" } });
+  render(SignIn, { form: "setup" });
+  await type("Name", "ana");
+  await type("Password", "first password");
+  await type("Repeat the password", "first password");
+  await type("Setup code", "wrong");
+  await fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("setup code");
+  expect(value("Password")).toBe("first password");
+  expect(value("Repeat the password")).toBe("first password");
+  expect(document.activeElement).toBe(screen.getByLabelText("Setup code"));
+});
+
+test("a_wrong_password_is_cleared", async () => {
+  session.set(who());
+  serve({}, { status: 401, body: { error: "wrong name or password" } });
+  render(SignIn, { form: "sign-in" });
+  await type("Name", "ana");
+  await type("Password", "wrong horse");
+  await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("wrong name or password");
+  expect(value("Password")).toBe("");
+  // The 401 is forgotten, as a sign-in would.
+  authorized();
+});
+
+test("the_token_is_one_of_the_other_ways_in_not_the_first", () => {
+  session.set(who());
+  render(SignIn, { form: "sign-in" });
+  const token = screen.getByRole("button", { name: "Use the admin token" });
+  expect(token.closest("details")?.querySelector("summary")?.textContent).toBe("Other ways to sign in");
+  expect(token.closest(".actions")).toBeNull();
 });

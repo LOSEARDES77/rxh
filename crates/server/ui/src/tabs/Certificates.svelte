@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, loadWithToken } from "../lib/api";
+  import { api, failureOf, loadWithToken } from "../lib/api";
   import EntityEditor from "../lib/EntityEditor.svelte";
   import { poll } from "../lib/poll";
   import type { Entity, Files, Schema } from "../lib/schema";
@@ -41,7 +41,7 @@
       await work();
       failure = "";
     } catch (err) {
-      failure = err instanceof Error ? err.message : String(err);
+      failure = failureOf(err);
     }
   }
 
@@ -70,7 +70,14 @@
     refresh();
   }
 
-  function close() {
+  function open(next: typeof editing) {
+    refused = "";
+    notice = "";
+    editing = next;
+  }
+
+  function close(message = "") {
+    notice = message;
     editing = undefined;
     load();
     refresh();
@@ -103,6 +110,7 @@
       entity={editing}
       revision={fileOf(editing.file)?.revision ?? ""}
       onsaved={close}
+      label="ACME"
       oncancel={() => (editing = undefined)}
       onreread={load}
     />
@@ -164,7 +172,7 @@
         <button
           type="button"
           class="button"
-          onclick={() => (editing = acme ?? { kind: "section", file: files?.files[0]?.index ?? 0, key: "acme" })}
+          onclick={() => open(acme ?? { kind: "section", file: files?.files[0]?.index ?? 0, key: "acme" })}
         >
           {acme ? "Edit ACME" : "Set up ACME"}
         </button>

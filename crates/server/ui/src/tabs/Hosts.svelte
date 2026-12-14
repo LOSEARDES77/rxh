@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, setContext } from "svelte";
-  import { api, loadWithToken } from "../lib/api";
+  import { api, failureOf, loadWithToken } from "../lib/api";
   import EntityEditor from "../lib/EntityEditor.svelte";
   import { poll } from "../lib/poll";
   import { isTable, type Entity, type Files, type Schema } from "../lib/schema";
@@ -26,6 +26,7 @@
   const admin = $derived($session?.admin ?? true);
   // A user creates a host only in a group a role lets it create in.
   const creatable = $derived($session?.creatable_groups ?? []);
+  const creates = $derived(files?.editable === true && (admin || creatable.length > 0));
 
   const entities = $derived(files?.entities ?? []);
   const hosts = $derived(
@@ -45,11 +46,20 @@
   // While a server of the files cannot be told from its listen address, a
   // listener without a name may be its own: it is not called "runtime".
   const unsure = $derived(hosts.some((host) => host.open && host.listeners.length === 0));
+  const empty = $derived(files !== undefined && hosts.length + others.length === 0);
+  // The addresses a host listens on, which a user without `admin` may reuse.
+  const listens = $derived(
+    [...new Set([...servers.map((server) => server.listen), ...hosts.flatMap((host) => list(host.value.listen))])]
+      .filter((listen) => !listen.endsWith(":0") && !listen.includes("{"))
+      .sort(),
+  );
 
   // The `forward` control of the editor offers the pools of the files.
   setContext("pools", () =>
     entities.filter((entity) => entity.kind === "upstream").map((entity) => entity.key),
   );
+  // An administrator listens anywhere: undefined offers nothing and states no rule.
+  setContext("listens", () => (admin ? undefined : listens));
 
   function list(value: unknown): string[] {
     return [value ?? []].flat().map(String);
@@ -112,7 +122,7 @@
       await work();
       failure = "";
     } catch (err) {
-      failure = err instanceof Error ? err.message : String(err);
+      failure = failureOf(err);
     }
   }
 
@@ -156,6 +166,7 @@
       await api(`config/entities/server/${encodeURIComponent(entity.key)}?revision=${revision}`, {
         method: "DELETE",
       });
+      notice = `Host ${title(entity.value)} deleted.`;
     } catch (err) {
       refused = err instanceof Error ? err.message : String(err);
     }
@@ -175,7 +186,7 @@
 
 <!-- The name of the file is enough at a glance; its path is one hover away. -->
 {#snippet source(path: string)}
-  <td class="muted" title={path}>{path.split("/").pop()}</td>
+  <td class="muted" title={path} data-label="Source">{path.split("/").pop()}</td>
 {/snippet}
 
 {#if failure}
@@ -194,13 +205,13 @@
       {schema}
       entity={editing}
       revision={fileOf(editing.file)?.revision ?? ""}
-      onsaved={() => close()}
+      onsaved={close}
       oncancel={() => (editing = undefined)}
       onreread={(moved) => (moved ? close(moved) : load())}
     />
   {/key}
 {:else}
-  {#if files?.editable && (admin || creatable.length > 0)}
+  {#if files && creates && !empty}
     <div class="toolbar">
       <button type="button" class="button primary" onclick={create}>New host</button>
       {#if files.files.length > 1}
@@ -216,8 +227,19 @@
     <p class="notice">No configuration file: read only</p>
   {/if}
 
+  {#if empty && creates}
+    <!-- A fresh install lands here: what a host is, and the way to the first one. -->
+    <section class="card start" aria-labelledby="start-title">
+      <h2 id="start-title">No host yet</h2>
+      <p>
+        A host is a domain name or a listen address whose requests rxh forwards to a backend: for
+        one, <code>example.com</code> on port 443 to an application on <code>127.0.0.1:8080</code>.
+      </p>
+      <button type="button" class="button primary" onclick={create}>Add your first host</button>
+    </section>
+  {:else}
   <div class="scroll table-card">
-    <table class="list">
+    <table class="list cards">
       <thead>
         <tr>
           <th scope="col">Name</th>
@@ -239,13 +261,14 @@
           {@const verb = can(entity, "modify") ? "Edit" : "View"}
           <tr>
             <th scope="row">{value.name ?? "—"}</th>
-            <td>{list(value.host).join(", ") || "any"}</td>
-            <td>{list(value.groups).join(", ") || "—"}</td>
-            <td><code>{list(value.listen).join(", ")}</code></td>
-            <td>{value.protocol ?? "http"}</td>
-            <td>{target(value)}</td>
-            <td>{tls(value.tls)}</td>
+            <td data-label="Host names">{list(value.host).join(", ") || "any"}</td>
+            <td data-label="Groups">{list(value.groups).join(", ") || "—"}</td>
+            <td data-label="Listen"><code>{list(value.listen).join(", ")}</code></td>
+            <td data-label="Protocol">{value.protocol ?? "http"}</td>
+            <td data-label="Target">{target(value)}</td>
+            <td data-label="TLS">{tls(value.tls)}</td>
             <td
+              data-label="State"
               title={text === "unknown"
                 ? "The listen address of the file is a placeholder or port 0: its listener cannot be told apart"
                 : undefined}
@@ -278,14 +301,16 @@
         {#each others as server (server.listen)}
           <tr>
             <th scope="row">{server.name ?? "—"}</th>
-            <td>—</td>
-            <td><code>{server.listen}</code></td>
-            <td>—</td>
-            <td>{server.protocol}</td>
-            <td>—</td>
-            <td>—</td>
-            <td><span class={["pill", server.state === "listening" ? "ok" : "bad"]}>{server.state}</span></td>
-            <td>
+            <td data-label="Host names">—</td>
+            <td data-label="Groups">—</td>
+            <td data-label="Listen"><code>{server.listen}</code></td>
+            <td data-label="Protocol">{server.protocol}</td>
+            <td data-label="Target">—</td>
+            <td data-label="TLS">—</td>
+            <td data-label="State">
+              <span class={["pill", server.state === "listening" ? "ok" : "bad"]}>{server.state}</span>
+            </td>
+            <td data-label="Source">
               {#if unsure && server.name === null}
                 <span
                   class="badge"
@@ -294,20 +319,24 @@
                   not matched
                 </span>
               {:else}
-                <span class="badge" title="Not in a configuration file: made by a provider or a PATCH">
+                <span
+                  class="badge"
+                  title="Not in a configuration file: the HTTPS redirect of a TLS host, or made by a provider or a PATCH"
+                >
                   runtime
                 </span>
               {/if}
             </td>
-            <td></td>
+            <td class="actions"></td>
           </tr>
         {/each}
-        {#if files && hosts.length + others.length === 0}
+        {#if empty}
           <tr><td colspan="10" class="muted empty">No host.</td></tr>
         {/if}
       </tbody>
     </table>
   </div>
+  {/if}
 {/if}
 
 <style>
@@ -317,5 +346,19 @@
 
   .actions {
     text-align: right;
+  }
+
+  .start {
+    max-width: 40rem;
+    padding: 1.5rem;
+  }
+
+  .start h2 {
+    margin: 0 0 0.5rem;
+    font-size: 1.1rem;
+  }
+
+  .start p {
+    margin: 0 0 1rem;
   }
 </style>

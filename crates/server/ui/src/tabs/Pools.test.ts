@@ -131,12 +131,35 @@ test("a_new_pool_goes_to_the_chosen_file", async () => {
 
 test("the_files_are_read_again_once_a_token_is_given", async () => {
   // The first reads are made without the token and refused.
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "token" }, { status: 401 })));
+  const refused = vi.fn(async () => Response.json({ error: "token" }, { status: 401 }));
+  vi.stubGlobal("fetch", refused);
   render(Pools);
-  await screen.findAllByRole("alert");
+  await vi.waitFor(() => expect(refused).toHaveBeenCalled());
+  await new Promise((done) => setTimeout(done, 20));
+  // The sign-in form says what a 401 means: the tab adds no alert of its own.
+  expect(screen.queryByRole("alert")).toBeNull();
   serve({ pools: POOLS, "config/files": FILES });
   setToken("0123456789abcdef");
   // Without the files the pool would read "runtime", with no way to edit it.
   expect(await screen.findByRole("button", { name: "Edit api" })).toBeTruthy();
   sessionStorage.clear();
+});
+
+test("on_a_phone_each_cell_of_a_backend_carries_the_name_of_its_column", async () => {
+  serve({ pools: POOLS, "config/files": FILES });
+  render(Pools);
+  const api = within(await screen.findByRole("region", { name: "Pool api" }));
+  const heads = api.getAllByRole("columnheader").map((head) => head.textContent);
+  const row = api.getByText("127.0.0.1:1").closest("tr") as HTMLElement;
+  const labels = [...row.querySelectorAll("td[data-label]")].map((cell) => (cell as HTMLElement).dataset.label);
+  // Every column but the address (the head of the card) and the buttons, which stay in view.
+  expect(labels).toEqual(heads.slice(1, -1));
+});
+
+test("a_saved_pool_is_confirmed", async () => {
+  serve({ pools: POOLS, "config/files": FILES });
+  render(Pools);
+  await fireEvent.click(await screen.findByRole("button", { name: "Edit api" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save and reload" }));
+  expect((await screen.findByRole("status")).textContent).toBe("Pool api saved and reloaded.");
 });

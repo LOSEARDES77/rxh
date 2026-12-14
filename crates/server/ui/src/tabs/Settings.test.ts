@@ -54,15 +54,20 @@ test("a_section_missing_from_the_file_is_created_with_post", async () => {
   const fetch = serve({ "config/files": FILES }, { status: 201, body: { key: "tracing" } });
   render(Settings);
   await fireEvent.click(await screen.findByRole("button", { name: "Set up Tracing" }));
-  expect(screen.getByRole("heading", { name: "New section tracing" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Set up Tracing" })).toBeTruthy();
   // The name of a section is fixed: it is not asked for.
   expect(screen.queryByLabelText("Name")).toBeNull();
+  // `endpoint` is required by the schema: the save waits for it.
+  await fireEvent.click(screen.getByRole("button", { name: "Save and reload" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("Endpoint is required.");
+  expect(writes(fetch)).toEqual([]);
+  await fireEvent.input(screen.getByLabelText("Endpoint"), { target: { value: "http://127.0.0.1:4318" } });
   await fireEvent.click(screen.getByRole("button", { name: "Save and reload" }));
   await vi.waitFor(() => expect(writes(fetch)).toHaveLength(1));
   expect(writes(fetch)[0]).toEqual({
     url: "config/entities/section",
     method: "POST",
-    body: { value: {}, key: "tracing", file: 0 },
+    body: { value: { endpoint: "http://127.0.0.1:4318" }, key: "tracing", file: 0 },
   });
 });
 
@@ -278,11 +283,54 @@ test("reload_keeps_the_typed_text_and_moves_the_untouched_files", async () => {
 });
 
 test("the_files_are_read_again_once_a_token_is_given", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "token" }, { status: 401 })));
+  const refused = vi.fn(async () => Response.json({ error: "token" }, { status: 401 }));
+  vi.stubGlobal("fetch", refused);
   render(Settings);
-  await screen.findByRole("alert");
+  await vi.waitFor(() => expect(refused).toHaveBeenCalled());
+  await new Promise((done) => setTimeout(done, 20));
+  // The sign-in form says what a 401 means: the tab adds no alert of its own.
+  expect(screen.queryByRole("alert")).toBeNull();
   serve({ "config/files": FILES });
   setToken("0123456789abcdef");
   expect(await screen.findByRole("button", { name: "Edit Access log" })).toBeTruthy();
   sessionStorage.clear();
+});
+
+test("a_refused_reload_goes_away_when_a_file_is_saved", async () => {
+  const fetch = serve({ "config/files": FILES });
+  fetch.mockImplementation(async (url: string, init: RequestInit) => {
+    if (init.method === "GET") return Response.json(url === "schema" ? {} : FILES);
+    return url === "reload" ? Response.json({ error: "reload failed: port in use" }, { status: 500 }) : Response.json({});
+  });
+  render(Settings);
+  await fireEvent.click(await screen.findByRole("button", { name: "Reload" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("port in use");
+  await fireEvent.click(screen.getByRole("button", { name: "Save and reload /etc/rxh/rxh.toml" }));
+  expect((await screen.findByRole("status")).textContent).toBe("/etc/rxh/rxh.toml saved and reloaded.");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a_toml_error_in_a_file_says_its_line_and_keeps_the_rest_on_demand", async () => {
+  const error = [
+    "the change would break the configuration: configuration error: TOML parse error at line 3, column 10",
+    "  |",
+    "3 | listen = 5",
+    "  |          ^",
+    "data did not match any variant of untagged enum OneOrMany",
+  ].join("\n");
+  serve({ "config/files": FILES }, { status: 400, body: { error } });
+  render(Settings);
+  await fireEvent.click(await screen.findByRole("button", { name: "Save and reload /etc/rxh/rxh.toml" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert.querySelector("p")?.textContent).toBe("Line 3: listen: data did not match any variant of untagged enum OneOrMany");
+  expect(within(alert).getByText("Show details").closest("details")?.textContent).toContain(error);
+});
+
+test("a_saved_section_is_named_by_its_label", async () => {
+  serve({ "config/files": FILES });
+  render(Settings);
+  await fireEvent.click(await screen.findByRole("button", { name: "Edit Access log" }));
+  expect(screen.getByRole("heading", { name: "Access log" })).toBeTruthy();
+  await fireEvent.click(screen.getByRole("button", { name: "Save and reload" }));
+  expect((await screen.findByRole("status")).textContent).toBe("Access log saved and reloaded.");
 });

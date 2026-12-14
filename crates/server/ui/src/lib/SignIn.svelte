@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { get } from "svelte/store";
-  import { setToken } from "./api";
+  import { ApiError, setToken } from "./api";
   import { changePassword, refresh, session, setup, signedIn, signIn } from "./session";
 
   let {
@@ -56,6 +56,7 @@
   let token = $state("");
   let failure = $state("");
   let busy = $state(false);
+  let codeField: HTMLInputElement | undefined = $state();
 
   async function send() {
     if (view === "token") {
@@ -81,12 +82,20 @@
     busy = true;
     try {
       await send();
+      password = repeat = current = token = "";
       ondone?.();
     } catch (err) {
       failure = err instanceof Error ? err.message : String(err);
+      // A wrong setup code (or too many guesses) is about the code alone:
+      // the new password stays, and the code is the field to fix.
+      const aboutCode = view === "setup" && err instanceof ApiError && [403, 429].includes(err.status);
+      if (aboutCode) {
+        codeField?.focus();
+      } else {
+        password = repeat = current = token = "";
+      }
     } finally {
       busy = false;
-      password = repeat = current = token = "";
     }
   }
 
@@ -166,7 +175,15 @@
     {#if view === "setup" && $session?.setup_needs_code}
       <label>
         Setup code
-        <input type="text" bind:value={code} autocomplete="off" autocapitalize="none" spellcheck="false" required />
+        <input
+          type="text"
+          bind:this={codeField}
+          bind:value={code}
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          required
+        />
       </label>
       <p class="hint">The daemon writes it to its log when it starts without a user.</p>
     {/if}
@@ -176,10 +193,18 @@
     <p class="failure" role="alert">{failure}</p>
   {/if}
 
+  <!-- The daemon does not say whether it has a token: the way stays, out of the way. -->
+  {#if form === "sign-in" && !byToken}
+    <details class="other">
+      <summary>Other ways to sign in</summary>
+      <button type="button" class="link" onclick={swap}>Use the admin token</button>
+    </details>
+  {/if}
+
   <div class="actions">
-    {#if form === "sign-in" && (!byToken || byPassword || overHttp)}
+    {#if form === "sign-in" && byToken && (byPassword || overHttp)}
       <button type="button" class="link" onclick={swap}>
-        {byToken ? (overHttp ? "Back" : "Sign in with a password") : "Use the admin token"}
+        {overHttp ? "Back" : "Sign in with a password"}
       </button>
     {/if}
     {#if oncancel}
@@ -239,6 +264,15 @@
 
   p a {
     overflow-wrap: anywhere;
+  }
+
+  .other {
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+
+  .other .link {
+    margin-top: 0.35rem;
   }
 
   .link {
