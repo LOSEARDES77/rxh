@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use rxh_core::config::Config;
+use serde_json::Value as Json;
 use toml_edit::{Decor, DocumentMut, Item, Value};
 
 /// What a secret reads as outside the daemon.
@@ -27,6 +29,11 @@ pub(crate) const PATHS: &[&[&str]] = &[
     &["upstream", "*", "**", "fallback", "secret"],
     &["server", "*", "**", "forward", "secret"],
     &["server", "*", "**", "forward", "**", "fallback", "secret"],
+    // Health check headers carry credentials (`Authorization`).
+    &["upstream", "*", "**", "health", "headers", "*"],
+    &[
+        "server", "*", "**", "forward", "**", "health", "headers", "*",
+    ],
 ];
 
 /// Replaces every secret of `document` written as a literal string with
@@ -52,10 +59,9 @@ pub(crate) fn restore(edited: &mut DocumentMut, stored: &DocumentMut) -> Result<
         match secret {
             Some(secret) => replace(edited.as_item_mut(), &steps, secret),
             None => {
-                let names: Vec<String> = steps.iter().map(Step::to_string).collect();
                 return Err(format!(
                     "{} is {MASK} but no value is stored",
-                    names.join(".")
+                    dotted(&steps)
                 ));
             }
         }
@@ -73,34 +79,126 @@ pub(crate) fn restore_file(edited: &mut DocumentMut, stored: &DocumentMut) -> Re
     let edited_servers: Vec<Option<String>> = identities(edited);
     let stored_servers: Vec<Option<String>> = identities(stored);
     for steps in secrets(edited.as_item(), |text| text == MASK) {
-        let [Step::Key(key), Step::Index(index), ..] = steps.as_slice() else {
-            continue;
-        };
-        if key != "server" {
-            continue;
-        }
-        let identity: Option<&Option<String>> = edited_servers.get(*index);
-        if identity != stored_servers.get(*index) {
-            return Err(format!(
-                "server {index} is not the server stored at that position, type its secret again \
-                 instead of {MASK}"
-            ));
-        }
-        let is_unique = |servers: &[Option<String>]| {
-            servers
-                .iter()
-                .filter(|other| Some(*other) == identity)
-                .count()
-                == 1
-        };
-        if !is_unique(&edited_servers) || !is_unique(&stored_servers) {
-            return Err(format!(
-                "server {index} has the name or the address of another server, type its secret \
-                 again instead of {MASK}"
-            ));
-        }
+        same_server(&steps, &edited_servers, &stored_servers)?;
     }
     restore(edited, stored)
+}
+
+/// Fails when the secret at `steps` is in a server that is not the stored
+/// server at its position, see [`restore_file`]. `edited` and `stored` are
+/// the identities of the servers of both documents.
+fn same_server(
+    steps: &[Step],
+    edited: &[Option<String>],
+    stored: &[Option<String>],
+) -> Result<(), String> {
+    let [Step::Key(key), Step::Index(index), ..] = steps else {
+        return Ok(());
+    };
+    if key != "server" {
+        return Ok(());
+    }
+    let identity: Option<&Option<String>> = edited.get(*index);
+    if identity != stored.get(*index) {
+        return Err(format!(
+            "server {index} is not the server stored at that position, type its secret again \
+             instead of {MASK}"
+        ));
+    }
+    let is_unique = |servers: &[Option<String>]| {
+        servers
+            .iter()
+            .filter(|other| Some(*other) == identity)
+            .count()
+            == 1
+    };
+    if !is_unique(edited) || !is_unique(stored) {
+        return Err(format!(
+            "server {index} has the name or the address of another server, type its secret \
+             again instead of {MASK}"
+        ));
+    }
+    Ok(())
+}
+
+/// `config` as JSON with every secret masked, see [`mask_json`]: what leaves
+/// the daemon in `GET /config` and what `rxh config show` prints.
+///
+/// # Errors
+///
+/// Fails if `config` cannot be serialized.
+pub fn masked_config(config: &Config) -> serde_json::Result<Json> {
+    let mut json: Json = serde_json::to_value(config)?;
+    mask_json(&mut json);
+    Ok(json)
+}
+
+/// Replaces every secret string of a configuration serialized as JSON with
+/// [`MASK`], placeholders or not: the values of a running configuration have
+/// their placeholders replaced already.
+pub(crate) fn mask_json(config: &mut Json) {
+    for steps in json_secrets(config, |_| true) {
+        if let Some(secret) = config.pointer_mut(&pointer(&steps)) {
+            *secret = Json::from(MASK);
+        }
+    }
+}
+
+/// [`restore_file`] for a whole configuration serialized as JSON, such as
+/// `GET /config` hands out: puts the secret of `stored` wherever `edited`
+/// has [`MASK`]. Returns whether it put back any.
+///
+/// Fails, naming the path, when `edited` has [`MASK`] where `stored` has no
+/// secret, or in a server that is not the stored one at its position.
+pub(crate) fn restore_json(edited: &mut Json, stored: &Json) -> Result<bool, String> {
+    let json_identities = |config: &Json| -> Vec<Option<String>> {
+        let servers: &[Json] = config
+            .get("server")
+            .and_then(Json::as_array)
+            .map_or(&[], Vec::as_slice);
+        servers
+            .iter()
+            .map(|server| {
+                let named = server.get("name").filter(|name| !name.is_null());
+                Some(named.or_else(|| server.get("listen"))?.to_string())
+            })
+            .collect()
+    };
+    let (edited_servers, stored_servers) = (json_identities(edited), json_identities(stored));
+    let masked: Vec<Vec<Step>> = json_secrets(edited, |text| text == MASK);
+    for steps in &masked {
+        same_server(steps, &edited_servers, &stored_servers)?;
+        let pointer: String = pointer(steps);
+        let Some(secret) = stored.pointer(&pointer).filter(|secret| secret.is_string()) else {
+            return Err(format!(
+                "{} is {MASK} but no value is stored",
+                dotted(steps)
+            ));
+        };
+        if let Some(slot) = edited.pointer_mut(&pointer) {
+            slot.clone_from(secret);
+        }
+    }
+    Ok(!masked.is_empty())
+}
+
+/// The JSON pointer (RFC 6901) of `steps`.
+fn pointer(steps: &[Step]) -> String {
+    steps
+        .iter()
+        .map(|step| {
+            format!(
+                "/{}",
+                step.to_string().replace('~', "~0").replace('/', "~1")
+            )
+        })
+        .collect()
+}
+
+/// `steps` as `a.b.0.c`.
+fn dotted(steps: &[Step]) -> String {
+    let names: Vec<String> = steps.iter().map(Step::to_string).collect();
+    names.join(".")
 }
 
 /// What tells each server of `document` from the others: its `name`, else
@@ -139,10 +237,27 @@ impl fmt::Display for Step {
 
 /// Where the strings of [`PATHS`] that `wanted` accepts are, each once.
 fn secrets(root: &Item, wanted: impl Fn(&str) -> bool) -> Vec<Vec<Step>> {
+    found(root, children, Item::as_str, wanted)
+}
+
+/// [`secrets`] in a configuration serialized as JSON.
+fn json_secrets(root: &Json, wanted: impl Fn(&str) -> bool) -> Vec<Vec<Step>> {
+    found(root, json_children, Json::as_str, wanted)
+}
+
+/// Where the strings of [`PATHS`] that `wanted` accepts are in the tree
+/// `root`, each once. `children` lists the entries of a node and `text`
+/// reads a string.
+fn found<T>(
+    root: &T,
+    children: fn(&T) -> Vec<(Step, &T)>,
+    text: fn(&T) -> Option<&str>,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<Vec<Step>> {
     let mut found: Vec<Vec<Step>> = Vec::new();
     for path in PATHS {
-        walk(root, path, &mut Vec::new(), &mut |item, steps| {
-            if item.as_str().is_some_and(&wanted) && !found.iter().any(|seen| seen == steps) {
+        walk(root, path, &mut Vec::new(), children, &mut |item, steps| {
+            if text(item).is_some_and(&wanted) && !found.iter().any(|seen| seen == steps) {
                 found.push(steps.to_vec());
             }
         });
@@ -150,14 +265,20 @@ fn secrets(root: &Item, wanted: impl Fn(&str) -> bool) -> Vec<Vec<Step>> {
     found
 }
 
-/// Calls `visit` with every item `path` reaches from `item`, and its steps.
-fn walk(item: &Item, path: &[&str], steps: &mut Vec<Step>, visit: &mut dyn FnMut(&Item, &[Step])) {
+/// Calls `visit` with every node `path` reaches from `item`, and its steps.
+fn walk<T>(
+    item: &T,
+    path: &[&str],
+    steps: &mut Vec<Step>,
+    children: fn(&T) -> Vec<(Step, &T)>,
+    visit: &mut dyn FnMut(&T, &[Step]),
+) {
     let Some((&segment, rest)) = path.split_first() else {
         visit(item, steps);
         return;
     };
     if segment == "**" {
-        walk(item, rest, steps, visit);
+        walk(item, rest, steps, children, visit);
     }
     for (step, child) in children(item) {
         let next: &[&str] = match segment {
@@ -167,8 +288,24 @@ fn walk(item: &Item, path: &[&str], steps: &mut Vec<Step>, visit: &mut dyn FnMut
             _ => continue,
         };
         steps.push(step);
-        walk(child, next, steps, visit);
+        walk(child, next, steps, children, visit);
         steps.pop();
+    }
+}
+
+/// The entries of an object, or the elements of an array.
+fn json_children(value: &Json) -> Vec<(Step, &Json)> {
+    match value {
+        Json::Object(object) => object
+            .iter()
+            .map(|(key, child)| (Step::Key(key.clone()), child))
+            .collect(),
+        Json::Array(values) => values
+            .iter()
+            .enumerate()
+            .map(|(index, child)| (Step::Index(index), child))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -219,8 +356,7 @@ fn replace(mut item: &mut Item, steps: &[Step], text: &str) {
 mod tests {
     use std::collections::BTreeSet;
 
-    use rxh_core::config::Config;
-    use serde_json::{Map, Value as Json};
+    use serde_json::Map;
 
     use super::*;
     use crate::entity::{self, Entity, Kind};
@@ -490,6 +626,126 @@ match = [
             r#"server = [{ listen = "127.0.0.1:80", forward = { backends = ["127.0.0.1:1"], secret = "arr" } }]"#,
         );
         assert_eq!(array["server"][0]["forward"]["secret"].as_str(), Some(MASK));
+    }
+
+    /// A running configuration with a secret at every kind of path, and the
+    /// secrets.
+    fn running_with_secrets() -> (Json, [&'static str; 16]) {
+        let text: &str = r#"
+consul = { token = "consul-token" }
+etcd = { token = "etcd-token" }
+nomad = { token = "nomad-token" }
+kubernetes = { token = "kubernetes-token" }
+
+[upstream.a]
+backends = ["127.0.0.1:8080"]
+policy = "cookie"
+secret = "pool-secret-a"
+health = { uri = "/up", headers = { Authorization = "Bearer from-a-file", Host = "a.example" } }
+fallback = { policy = "cookie", secret = "fallback-secret" }
+
+[cluster]
+secret = "cluster-secret-0123456789"
+peers = ["127.0.0.1:7946"]
+
+[acme.dns]
+provider = "cloudflare"
+api_token = "dns-api-token"
+secret_access_key = "dns-secret-access-key"
+tsig_secret = "dns-tsig-secret"
+
+[admin]
+token = "admin-token-0123456789"
+public_url = "https://rxh.example.com:2019"
+
+[admin.oidc]
+issuer = "https://id.example.com"
+client_id = "rxh"
+client_secret = "oidc-client-secret"
+
+[[server]]
+name = "web"
+listen = "127.0.0.1:80"
+forward = { backends = ["127.0.0.1:8080"], policy = "cookie", secret = "server-secret {env.NOT_A_PLACEHOLDER}" }
+
+[[server]]
+listen = "127.0.0.1:81"
+forward = { backends = ["127.0.0.1:8080"], health = { uri = "/", headers = { "X-Key" = "inline-key" } } }
+"#;
+        // Not validated: no DNS provider takes all three of its secrets.
+        let config: Config = toml::from_str(text).unwrap();
+        let secrets = [
+            "pool-secret-a",
+            "Bearer from-a-file",
+            "a.example",
+            "fallback-secret",
+            "cluster-secret-0123456789",
+            "dns-api-token",
+            "admin-token-0123456789",
+            "server-secret {env.NOT_A_PLACEHOLDER}",
+            "inline-key",
+            "consul-token",
+            "etcd-token",
+            "nomad-token",
+            "kubernetes-token",
+            "dns-secret-access-key",
+            "dns-tsig-secret",
+            "oidc-client-secret",
+        ];
+        (serde_json::to_value(config).unwrap(), secrets)
+    }
+
+    #[test]
+    fn the_json_of_a_running_configuration_has_every_secret_masked() {
+        let (mut json, secrets) = running_with_secrets();
+        let before: String = json.to_string();
+        for secret in secrets {
+            assert!(before.contains(secret), "{secret} is in the JSON: {before}");
+        }
+        mask_json(&mut json);
+        let after: String = json.to_string();
+        for secret in secrets {
+            assert!(!after.contains(secret), "{secret}: {after}");
+        }
+        assert_eq!(json["upstream"]["a"]["secret"], MASK);
+        assert_eq!(json["upstream"]["a"]["health"]["uri"], "/up");
+        assert_eq!(json["server"][0]["name"], "web");
+    }
+
+    #[test]
+    fn a_masked_json_configuration_gets_its_secrets_back() {
+        let (stored, secrets) = running_with_secrets();
+        let mut edited: Json = stored.clone();
+        mask_json(&mut edited);
+        assert_eq!(restore_json(&mut edited, &stored), Ok(true));
+        assert_eq!(edited, stored);
+        let mut plain: Json = stored.clone();
+        assert_eq!(restore_json(&mut plain, &stored), Ok(false));
+
+        // A secret typed again is kept.
+        let mut typed: Json = edited.clone();
+        mask_json(&mut typed);
+        typed["upstream"]["a"]["secret"] = Json::from("typed-again");
+        restore_json(&mut typed, &stored).unwrap();
+        assert_eq!(typed["upstream"]["a"]["secret"], "typed-again");
+        assert_eq!(typed["upstream"]["a"]["fallback"]["secret"], secrets[3]);
+
+        // A server that moved does not get the secret of another one.
+        let mut swapped: Json = stored.clone();
+        mask_json(&mut swapped);
+        swapped["server"].as_array_mut().unwrap().swap(0, 1);
+        let err: String = restore_json(&mut swapped, &stored).unwrap_err();
+        assert!(
+            err.contains("not the server stored at that position"),
+            "{err}"
+        );
+
+        // A mask where nothing is stored is refused.
+        let mut new_pool: Json = stored.clone();
+        new_pool["upstream"]["b"] =
+            serde_json::json!({ "backends": ["127.0.0.1:1"], "secret": MASK });
+        let err: String = restore_json(&mut new_pool, &stored).unwrap_err();
+        assert_eq!(err, "upstream.b.secret is *** but no value is stored");
     }
 
     #[test]

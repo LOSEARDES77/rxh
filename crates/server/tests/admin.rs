@@ -7,7 +7,9 @@ use std::fs;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 
-use hyper::{Method, StatusCode, header};
+use bytes::Bytes;
+use http_body_util::Empty;
+use hyper::{HeaderMap, Method, Request, StatusCode, header};
 use rxh_server::Daemon;
 use rxh_server::config::Config;
 use rxh_test_util::free_address;
@@ -26,6 +28,12 @@ fn addresses(pool: &Value) -> Vec<&str> {
         .iter()
         .map(|upstream| upstream["address"].as_str().expect("address"))
         .collect()
+}
+
+/// `method uri` without a body or headers: status, headers and raw body.
+async fn bare(admin: SocketAddr, method: Method, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
+    let request = Request::builder().method(method).uri(uri);
+    util::send(admin, request.body(Empty::new()).expect("valid request")).await
 }
 
 async fn body_of(address: SocketAddr) -> String {
@@ -118,9 +126,10 @@ async fn routes_answer_with_status_codes_and_json() {
     assert!(error_text(&json).starts_with("invalid JSON body"), "{json}");
     let huge = format!("{{\"address\": \"{}\"}}", "x".repeat(70 * 1024));
     let (status, json) = send(admin, Method::POST, "/pools/api/upstreams", &huge).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        error_text(&json).starts_with("could not read body"),
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        error_text(&json),
+        "the body is larger than 65536 bytes",
         "{json}"
     );
     let (status, json) = send(admin, Method::POST, "/pools/nope/upstreams", &add).await;
@@ -159,8 +168,12 @@ async fn routes_answer_with_status_codes_and_json() {
     let (status, json) = get(admin, "/nope").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error_text(&json), "no route for GET /nope");
-    let (status, _) = send(admin, Method::POST, "/status", "").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, json) = send(admin, Method::POST, "/status", "").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        error_text(&json),
+        "POST is not allowed on /status, only GET, HEAD"
+    );
 }
 
 const FORBIDDEN: &str = "admin API only accepts a loopback Host and its own Origin";
@@ -540,9 +553,9 @@ async fn load_runs_the_uploaded_configuration_until_the_next_reload() {
     }
     let huge = format!("# {}\n", "x".repeat(5 * 1024 * 1024));
     let (status, json) = send(admin, Method::POST, "/load", &huge).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(
-        error_text(&json).starts_with("could not read body"),
+        error_text(&json).starts_with("the body is larger"),
         "{json}"
     );
 
@@ -563,6 +576,40 @@ async fn load_runs_the_uploaded_configuration_until_the_next_reload() {
     assert_eq!(body_of(other).await, "first");
     let (_, config) = get(admin, "/config").await;
     assert_eq!(config["acme"]["dns"]["api_token"], "***");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_masks_every_secret_also_the_ones_from_placeholders() {
+    let admin = free_address();
+    let directory = tempfile::tempdir().expect("temp dir");
+    fs::write(directory.path().join("probe"), "probe-credential\n").expect("write secret");
+    let config_path = directory.path().join("rxh.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[admin]\nlisten = \"{admin}\"\n\
+             [upstream.sticky]\nbackends = [\"127.0.0.1:1\"]\npolicy = \"cookie\"\n\
+             secret = \"cookie-secret\"\n\
+             health = {{ uri = \"/up\", headers = {{ Authorization = \"Bearer {{file.probe}}\" }} }}\n"
+        ),
+    )
+    .expect("write config");
+    let _daemon = start(&config_path, admin).await;
+
+    let (status, config) = get(admin, "/config").await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    let sticky = &config["upstream"]["sticky"];
+    assert_eq!(sticky["secret"], "***", "{config}");
+    assert_eq!(sticky["health"]["headers"]["Authorization"], "***");
+    assert_eq!(sticky["health"]["uri"], "/up");
+    let text = config.to_string();
+    assert!(!text.contains("cookie-secret") && !text.contains("probe-credential"));
+
+    // What it printed loads again: the masks stand for the running secrets.
+    let (status, json) = send(admin, Method::POST, "/load", &text).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (_, again) = get(admin, "/config").await;
+    assert_eq!(again["upstream"]["sticky"]["secret"], "***");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -697,11 +744,12 @@ async fn dashboard_is_a_page_served_to_local_browsers_only() {
     }
 
     // The page calls the API with relative URLs: from `/dashboard/` they
-    // would resolve to `/dashboard/status`, so that path redirects instead.
+    // would resolve to `/dashboard/status`, so that path redirects instead,
+    // with a relative `Location` that keeps a path prefix of a proxy.
     for uri in ["/dashboard/", "//dashboard"] {
         let (status, headers, body) = util::get(admin, uri).await;
         assert_eq!(status, StatusCode::PERMANENT_REDIRECT, "{uri}");
-        assert_eq!(headers[header::LOCATION], "/dashboard", "{uri}");
+        assert_eq!(headers[header::LOCATION], "../dashboard", "{uri}");
         assert!(body.is_empty(), "{uri}");
     }
     // Every URL the page fetches answers from where the page is served.
@@ -715,14 +763,15 @@ async fn dashboard_is_a_page_served_to_local_browsers_only() {
     let browser = [(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")];
     let (status, headers, _) = call(admin, Method::GET, "/", "", &browser).await;
     assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
-    assert_eq!(headers[header::LOCATION], "/dashboard");
+    assert_eq!(headers[header::LOCATION], "dashboard");
     let (status, json) = get(admin, "/").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["version"], rxh_server::VERSION);
 
     // The page is read only, and so is its route.
-    let (status, _) = send(admin, Method::POST, "/dashboard", "").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, headers, json) = call(admin, Method::POST, "/dashboard", "", &[]).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{json}");
+    assert_eq!(headers[header::ALLOW], "GET, HEAD");
 
     // A page of another site cannot load it through DNS rebinding.
     let foreign = [(header::HOST, "evil.example")];
@@ -760,12 +809,61 @@ async fn assets_are_served_without_the_token_and_with_the_policy() {
         );
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-cache", "{uri}");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer", "{uri}");
         assert!(!body.is_empty(), "{uri}");
+
+        // `HEAD` answers as `GET`, to the same callers, without the body.
+        let (status, head, body) = bare(admin, Method::HEAD, uri).await;
+        assert_eq!(status, StatusCode::OK, "HEAD {uri}");
+        assert_eq!(head[header::CONTENT_TYPE], content_type, "HEAD {uri}");
+        assert_eq!(
+            head[header::CONTENT_LENGTH],
+            headers[header::CONTENT_LENGTH],
+            "HEAD {uri}"
+        );
+        assert!(body.is_empty(), "HEAD {uri}");
     }
 
-    // The API the page calls still needs the token.
-    let (status, _, _) = util::get(admin, "/status").await;
+    // The API the page calls still needs the token, also with `HEAD`, and
+    // its answers are neither stored nor sniffed.
+    for method in [Method::GET, Method::HEAD] {
+        let (status, headers, _) = bare(admin, method, "/status").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert!(headers.get(header::STRICT_TRANSPORT_SECURITY).is_none());
+    }
+    let authorized = format!("Bearer {TOKEN}");
+    let token = [(header::AUTHORIZATION, authorized.as_str())];
+    let (status, headers, json) = call(admin, Method::GET, "/status", "", &token).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+    // A method a route does not have is `405` with the ones it has, before
+    // the token is asked for; a path that is no route is still the token's.
+    for (method, uri, allow) in [
+        (Method::POST, "/status", "GET, HEAD"),
+        (Method::DELETE, "/", "GET, HEAD"),
+        (Method::GET, "/reload", "POST"),
+        (Method::GET, "/pools/api/upstreams", "POST, PUT, DELETE"),
+        (Method::OPTIONS, "/users/ana", "PUT, DELETE"),
+    ] {
+        for headers in [&token[..], &[]] {
+            let (status, answer, json) = call(admin, method.clone(), uri, "", headers).await;
+            assert_eq!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}: {json}"
+            );
+            assert_eq!(answer[header::ALLOW], allow, "{method} {uri}");
+        }
+    }
+    let (status, _, _) = call(admin, Method::GET, "/nope", "", &[]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(admin, Method::GET, "/nope", "", &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -825,11 +923,14 @@ async fn token_is_required_on_every_route_when_set() {
     // Its trailing slash form redirects there without the token as well.
     let (status, headers, _) = util::get(admin, "/dashboard/").await;
     assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
-    assert_eq!(headers[header::LOCATION], "/dashboard");
+    assert_eq!(headers[header::LOCATION], "../dashboard");
+    // Other methods there are not served either.
+    for uri in ["/dashboard", "/dashboard/app.js"] {
+        let (status, _, _) = call(admin, Method::POST, uri, "", &[]).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "POST {uri}");
+    }
     for (method, uri) in [
-        (Method::POST, "/dashboard"),
         (Method::GET, "/dashboard/x"),
-        (Method::POST, "/dashboard/app.js"),
         (Method::GET, "/dashboard/app.js/x"),
         (Method::GET, "/dashboard//app.css"),
     ] {

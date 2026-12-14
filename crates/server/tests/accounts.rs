@@ -710,7 +710,6 @@ async fn a_user_without_admin_is_forbidden_on_every_admin_route() {
     let unknown = [
         (Method::GET, "/nope".to_owned()),
         (Method::GET, "/users/x/y".to_owned()),
-        (Method::DELETE, "/auth/session".to_owned()),
         (Method::GET, "/dashboard/x".to_owned()),
     ];
     for (method, uri) in routes.iter().chain(&unknown) {
@@ -721,6 +720,11 @@ async fn a_user_without_admin_is_forbidden_on_every_admin_route() {
         let (status, _, _) = call(admin, method.clone(), uri, "{}", &[]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
+    // A method a route of anybody does not have runs nothing either: `405`.
+    let (status, headers, _) =
+        call_with_cookie(admin, &luis, Method::DELETE, "/auth/session", "").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers[header::ALLOW], "GET, HEAD");
 
     // None of them ran (`/stop` is one), and the role opens every one.
     for (method, uri) in &routes {

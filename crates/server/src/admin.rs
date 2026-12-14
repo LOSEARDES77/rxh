@@ -62,7 +62,10 @@
 //! a route that is not listed there is for administrators.
 //!
 //! With `[admin] tls` the listener answers HTTPS, and plain HTTP to
-//! connections from this machine, on the same port.
+//! connections from this machine, on the same port. Plain HTTP from another
+//! machine, and a browser opening a page over plain HTTP where it could not
+//! sign in (see [`Peer::may_hold_session`]), are sent to the same URL over
+//! HTTPS, see [`Opening`].
 //!
 //! `/dashboard` is a static web UI (built from `ui/`, served with
 //! `/dashboard/app.js` and `/dashboard/app.css`) that calls the routes from
@@ -73,7 +76,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -111,6 +114,7 @@ use crate::history::Sample;
 use crate::master::ServerInfo;
 use crate::oidc;
 use crate::registry::Registry;
+use crate::secret;
 use crate::server::{ShutdownState, State};
 use crate::session::{self, Session, Sessions};
 use crate::systemd;
@@ -311,11 +315,15 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 enum Opening {
     /// A handshake: served over TLS, wherever it comes from.
     Tls,
-    /// Plain HTTP from this machine: served as it is.
+    /// Plain HTTP from this machine: served as it is, for the CLI, except
+    /// that a browser opening a page where it could not sign in is sent to
+    /// HTTPS, see [`sends_to_https`].
     Plain,
-    /// Plain HTTP from another machine: closed, so nothing travels in
-    /// clear text over the network, a token least of all.
-    Closed,
+    /// Plain HTTP from another machine: every request is answered with a
+    /// redirect to the same URL over HTTPS (see [`https_redirect`]) and
+    /// nothing else, then the connection is closed. No route, no data and
+    /// no gate: a token sent in clear text is never read.
+    Redirect,
 }
 
 impl Opening {
@@ -323,7 +331,7 @@ impl Opening {
         match (first, local) {
             (TLS_HANDSHAKE, _) => Self::Tls,
             (_, true) => Self::Plain,
-            (_, false) => Self::Closed,
+            (_, false) => Self::Redirect,
         }
     }
 }
@@ -332,11 +340,12 @@ impl Opening {
 enum Opened {
     Tls(Box<TlsStream<TcpStream>>),
     Plain(TcpStream),
+    Redirect(TcpStream),
 }
 
 /// Reads how a connection to a TLS listener opens and finishes its
 /// handshake, within `limit`. `None` when the connection is to be closed:
-/// see [`Opening::Closed`], a failed handshake, or a peer that is too slow.
+/// a failed handshake, or a peer that is too slow.
 async fn open(
     stream: TcpStream,
     acceptor: &TlsAcceptor,
@@ -354,7 +363,7 @@ async fn open(
                 Some(Opened::Tls(Box::new(stream)))
             }
             Opening::Plain => Some(Opened::Plain(stream)),
-            Opening::Closed => None,
+            Opening::Redirect => Some(Opened::Redirect(stream)),
         }
     };
     tokio::time::timeout(limit, opening).await.ok().flatten()
@@ -512,7 +521,8 @@ pub(crate) async fn serve(listener: Listener, state: Arc<AdminState>) {
                         address: None,
                     };
                     let state = Arc::clone(&state);
-                    tokio::task::spawn(serve_connection(stream, peer, state, HEADER_TIMEOUT));
+                    let serve = serve_connection(stream, peer, state, HEADER_TIMEOUT, None);
+                    tokio::task::spawn(serve);
                 }
             }
         }
@@ -558,35 +568,58 @@ fn tcp_peer(listen: &AdminListen, address: IpAddr, local: Option<IpAddr>) -> (Pe
 
 /// Serves one TCP connection. On a TLS listener a connection that opens
 /// with a handshake is served over TLS, one from this machine that opens
-/// with anything else as plain HTTP, and any other is closed.
+/// with anything else as plain HTTP, and one from another machine that
+/// opens with anything else gets redirects to HTTPS: see [`Opening`].
 async fn serve_tcp(stream: TcpStream, address: IpAddr, state: Arc<AdminState>) {
-    let local: Option<IpAddr> = stream.local_addr().ok().map(|local| local.ip());
-    let (peer, from_machine) = tcp_peer(&state.listen, address, local);
+    let local: Option<SocketAddr> = stream.local_addr().ok();
+    let (peer, from_machine) = tcp_peer(&state.listen, address, local.map(|local| local.ip()));
     let Some(acceptor) = state.tls.as_ref().map(|tls| tls.acceptor.clone()) else {
-        return serve_connection(stream, peer, state, HEADER_TIMEOUT).await;
+        return serve_connection(stream, peer, state, HEADER_TIMEOUT, None).await;
     };
-    match open(stream, &acceptor, from_machine, OPENING_TIMEOUT).await {
-        Some(Opened::Tls(stream)) => {
-            serve_connection(stream, Peer { tls: true, ..peer }, state, HEADER_TIMEOUT).await;
+    // `local` is the address the client connected to, for a redirect
+    // without a usable `Host`. A plain connection without one is not from
+    // this machine (see `tcp_peer`) and has nothing to be sent to: closed.
+    match (
+        open(stream, &acceptor, from_machine, OPENING_TIMEOUT).await,
+        local,
+    ) {
+        (Some(Opened::Tls(stream)), _) => {
+            let peer = Peer { tls: true, ..peer };
+            serve_connection(stream, peer, state, HEADER_TIMEOUT, None).await;
         }
-        Some(Opened::Plain(stream)) => {
-            serve_connection(stream, peer, state, HEADER_TIMEOUT).await;
+        (Some(Opened::Plain(stream)), Some(local)) => {
+            serve_connection(stream, peer, state, HEADER_TIMEOUT, Some(local)).await;
         }
-        None => {}
+        (Some(Opened::Redirect(stream)), Some(local)) => {
+            serve_redirects(stream, local, HEADER_TIMEOUT).await;
+        }
+        (Some(Opened::Plain(_) | Opened::Redirect(_)), None) | (None, _) => {}
     }
 }
 
 /// Serves the requests of one connection, each of which has
-/// `header_timeout` to send its head.
+/// `header_timeout` to send its head. `https` is the address a plain
+/// connection to a TLS listener was accepted on: there a browser opening a
+/// page where it could not sign in is sent to HTTPS, see [`sends_to_https`].
 async fn serve_connection<S>(
     stream: S,
     peer: Peer,
     state: Arc<AdminState>,
     header_timeout: Duration,
+    https: Option<SocketAddr>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let service = service_fn(move |request| handle(request, Arc::clone(&state), peer));
+    let service = service_fn(move |request| {
+        let state = Arc::clone(&state);
+        async move {
+            let response = match https {
+                Some(local) if sends_to_https(&request, peer) => https_redirect(&request, local),
+                _ => handle(request, state, peer).await,
+            };
+            Ok::<_, Infallible>(finish(response, peer))
+        }
+    });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
@@ -594,26 +627,145 @@ async fn serve_connection<S>(
         .await;
 }
 
+/// Answers plain HTTP from another machine to a TLS listener accepted on
+/// `local`: the request gets [`https_redirect`] and nothing else, and the
+/// connection is closed after it. The head still has `header_timeout` to
+/// arrive.
+async fn serve_redirects<S>(stream: S, local: SocketAddr, header_timeout: Duration)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |request: Request<Incoming>| async move {
+        Ok::<_, Infallible>(https_redirect(&request, local))
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+}
+
+/// True if a plain HTTP request from this machine to a TLS listener goes to
+/// HTTPS instead of being served: a browser opening a page (`GET` or `HEAD`
+/// that accepts HTML) where no session can be held over plain HTTP, see
+/// [`Peer::may_hold_session`], so it could not sign in. The CLI and `curl`
+/// are served as they are.
+fn sends_to_https<B>(request: &Request<B>, peer: Peer) -> bool {
+    let opens_page =
+        matches!(*request.method(), Method::GET | Method::HEAD) && accepts_html(request);
+    opens_page && !peer.may_hold_session()
+}
+
+/// A redirect to the URL of `request` over HTTPS, on the authority of its
+/// `Host`, or on `local`, the address the connection came to, when `Host`
+/// is missing or not a host name or address with an optional port.
+fn https_redirect<B>(request: &Request<B>, local: SocketAddr) -> Response<Full<Bytes>> {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .filter(|host| is_authority(host));
+    let authority = match host {
+        Some(host) => host.to_owned(),
+        None => SocketAddr::new(local.ip().to_canonical(), local.port()).to_string(),
+    };
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|path| path.as_str())
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or("/");
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
+    if let Ok(location) = header::HeaderValue::try_from(format!("https://{authority}{path}")) {
+        response.headers_mut().insert(header::LOCATION, location);
+    }
+    response
+}
+
+/// True if `host` is a `Host` fit for a URL: a name of letters, digits,
+/// `-`, `.` and `_`, or an IP address (IPv6 in brackets), and an optional
+/// port of digits.
+fn is_authority(host: &str) -> bool {
+    let (name_is_valid, port) = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((address, port)) => (address.parse::<Ipv6Addr>().is_ok(), port),
+            None => return false,
+        },
+        None => {
+            let (name, port) = host.split_at(host.find(':').unwrap_or(host.len()));
+            let allowed =
+                |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
+            (!name.is_empty() && name.bytes().all(allowed), port)
+        }
+    };
+    let port_is_valid = match port.strip_prefix(':') {
+        Some(digits) => {
+            digits.bytes().all(|byte| byte.is_ascii_digit()) && digits.parse::<u16>().is_ok()
+        }
+        None => port.is_empty(),
+    };
+    name_is_valid && port_is_valid
+}
+
+/// HSTS of the responses over TLS: a year, this host only. Not on plain
+/// HTTP, where an attacker could forge it.
+const STRICT_TRANSPORT_SECURITY: &str = "max-age=31536000";
+
+/// What every response of the admin API gets on its way out: not cached
+/// unless it says otherwise (the dashboard), not sniffed, and HSTS over TLS.
+fn finish(mut response: Response<Full<Bytes>>, peer: Peer) -> Response<Full<Bytes>> {
+    let headers = response.headers_mut();
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(header::HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    if peer.tls {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            header::HeaderValue::from_static(STRICT_TRANSPORT_SECURITY),
+        );
+    }
+    response
+}
+
 async fn handle(
     request: Request<Incoming>,
     state: Arc<AdminState>,
     peer: Peer,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Response<Full<Bytes>> {
     // The page calls the API with relative URLs, which only resolve to the
     // API routes from this exact path.
     let is_dashboard_page = request.uri().path() == "/dashboard";
-    let method = request.method().clone();
+    // `HEAD` is `GET` without the body (RFC 9110 9.3.2), which hyper leaves
+    // out of the answer.
+    let method = match request.method() {
+        &Method::HEAD => Method::GET,
+        method => method.clone(),
+    };
     let path = request.uri().path().trim_matches('/').to_owned();
 
     // A browser opening the address gets the page, not the JSON of `rxh
     // status`: nothing is said before the page signs in.
     if method == Method::GET && path.is_empty() && accepts_html(&request) {
-        return Ok(dashboard_redirect());
+        return dashboard_redirect(request.uri().path());
+    }
+
+    // A route that exists with other methods says which, to anybody: the
+    // routes are no secret, and the gate would answer as for a route of
+    // administrators.
+    let allowed = allowed_methods(&path);
+    if !allowed.is_empty() && !allowed.contains(&method.as_str()) {
+        return method_not_allowed(&method, &path, &allowed);
     }
 
     let caller = caller(&request, &state, peer);
     if let Some(refused) = gate(&request, &state, peer, &caller, audience(&method, &path)) {
-        return Ok(refused);
+        return refused;
     }
 
     let decoded: Vec<String> = path
@@ -623,7 +775,7 @@ async fn handle(
         .collect();
     let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
 
-    let response = match (&method, segments.as_slice()) {
+    match (&method, segments.as_slice()) {
         (&Method::GET, [] | ["status"]) => {
             json_response(StatusCode::OK, &status(&state, &caller.scope()))
         }
@@ -664,12 +816,15 @@ async fn handle(
         (&Method::GET, ["dashboard"]) if is_dashboard_page => {
             dashboard(UI_INDEX, "text/html; charset=utf-8")
         }
-        (&Method::GET, ["dashboard"]) => dashboard_redirect(),
+        (&Method::GET, ["dashboard"]) => dashboard_redirect(request.uri().path()),
         (&Method::GET, ["dashboard", "app.js"]) => {
             dashboard(UI_SCRIPT, "text/javascript; charset=utf-8")
         }
         (&Method::GET, ["dashboard", "app.css"]) => dashboard(UI_STYLE, "text/css; charset=utf-8"),
-        (&Method::GET, ["config"]) => json_response(StatusCode::OK, &live_config(&state)),
+        (&Method::GET, ["config"]) => match live_config(&state) {
+            Ok(config) => json_response(StatusCode::OK, &config),
+            Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        },
         (&Method::GET, ["config", "files"]) => config_api::files(&state, &caller).await,
         (&Method::GET, ["schema"]) => config_api::schema(),
         (&Method::POST, ["config", "edit"]) => config_api::edit(&state, &caller, request).await,
@@ -794,9 +949,7 @@ async fn handle(
             StatusCode::NOT_FOUND,
             &format!("no route for {method} /{path}"),
         ),
-    };
-
-    Ok(response)
+    }
 }
 
 /// Who sends a request.
@@ -923,18 +1076,53 @@ pub(crate) fn roles(access: &Access, session: &Session) -> Option<Vec<String>> {
 /// decoded) answers. A route that [`ROUTES`] does not list is for
 /// administrators, and so is a listed one spelled another way.
 fn audience(method: &Method, path: &str) -> Audience {
-    let is_route = |pattern: &str| {
-        let mut segments = path.split('/');
-        pattern.split('/').all(|expected| {
-            segments
-                .next()
-                .is_some_and(|s| expected == "{}" || expected == s)
-        }) && segments.next().is_none()
-    };
     ROUTES
         .iter()
-        .find(|(route_method, pattern, _)| method.as_str() == *route_method && is_route(pattern))
+        .find(|(route_method, pattern, _)| {
+            method.as_str() == *route_method && is_route(pattern, path)
+        })
         .map_or(Audience::Admin, |(_, _, audience)| *audience)
+}
+
+/// True if `path` (without its outer slashes, not decoded) is one of the
+/// paths of the [`ROUTES`] `pattern`.
+fn is_route(pattern: &str, path: &str) -> bool {
+    let mut segments = path.split('/');
+    pattern.split('/').all(|expected| {
+        segments
+            .next()
+            .is_some_and(|segment| expected == "{}" || expected == segment)
+    }) && segments.next().is_none()
+}
+
+/// The methods [`ROUTES`] has for `path`, in their order, without `HEAD`;
+/// empty when there is no such route.
+fn allowed_methods(path: &str) -> Vec<&'static str> {
+    let mut methods: Vec<&'static str> = Vec::new();
+    for (method, pattern, _) in ROUTES {
+        if is_route(pattern, path) && !methods.contains(method) {
+            methods.push(method);
+        }
+    }
+    methods
+}
+
+/// `405` to `method` on a route of `path` that has only the methods
+/// `allowed`, which `Allow` names, with `HEAD` where `GET` is.
+fn method_not_allowed(method: &Method, path: &str, allowed: &[&str]) -> Response<Full<Bytes>> {
+    let mut methods: Vec<&str> = allowed.to_vec();
+    if let Some(get) = methods.iter().position(|method| *method == "GET") {
+        methods.insert(get + 1, "HEAD");
+    }
+    let methods: String = methods.join(", ");
+    let mut response = error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        &format!("{method} is not allowed on /{path}, only {methods}"),
+    );
+    if let Ok(allow) = header::HeaderValue::from_str(&methods) {
+        response.headers_mut().insert(header::ALLOW, allow);
+    }
+    response
 }
 
 /// The check every request goes through before its route: the answer that
@@ -1352,22 +1540,15 @@ fn viewed_series(servers: &[ServerInfo], scope: &Scope) -> BTreeSet<String> {
         .collect()
 }
 
-/// Running configuration with live pool membership and without the secrets
-/// of the DNS provider.
-fn live_config(state: &AdminState) -> Config {
-    let mut config = state
+/// Running configuration with live pool membership, every secret of
+/// [`secret::PATHS`] masked.
+fn live_config(state: &AdminState) -> serde_json::Result<serde_json::Value> {
+    let config = state
         .current
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .live_config();
-    if let Some(dns) = &mut config.acme.dns {
-        dns.redact();
-    }
-    config.admin.redact();
-    if let Some(cluster) = &mut config.cluster {
-        cluster.redact();
-    }
-    config
+    secret::masked_config(&config)
 }
 
 fn state_name(state: State) -> String {
@@ -1460,19 +1641,42 @@ pub(crate) async fn read_json<T: for<'de> Deserialize<'de>>(
     })
 }
 
+/// The body of `request`, up to `limit` bytes. `413` for a longer one: once
+/// the limit is passed, or at once when the client waits for `100 Continue`
+/// and its `Content-Length` says so, before it gets that and sends the body.
+/// A client that sends the body without waiting is read up to the limit
+/// first: one that is still writing when the connection closes may never
+/// read the answer.
 pub(crate) async fn read_body(
     request: Request<Incoming>,
     limit: usize,
 ) -> Result<Bytes, Box<Response<Full<Bytes>>>> {
-    let body = Limited::new(request.into_body(), limit)
-        .collect()
-        .await
-        .map_err(|err| {
-            Box::new(error(
-                StatusCode::BAD_REQUEST,
-                &format!("could not read body: {err}"),
-            ))
-        })?;
+    use http_body_util::LengthLimitError;
+    use hyper::body::Body;
+
+    let too_large = || {
+        Box::new(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("the body is larger than {limit} bytes"),
+        ))
+    };
+    let waits = request
+        .headers()
+        .get(header::EXPECT)
+        .is_some_and(|expect| expect.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let body = request.into_body();
+    if waits && body.size_hint().lower() > u64::try_from(limit).unwrap_or(u64::MAX) {
+        return Err(too_large());
+    }
+    let body = Limited::new(body, limit).collect().await.map_err(|err| {
+        if err.is::<LengthLimitError>() {
+            return too_large();
+        }
+        Box::new(error(
+            StatusCode::BAD_REQUEST,
+            &format!("could not read body: {err}"),
+        ))
+    })?;
     Ok(body.to_bytes())
 }
 
@@ -1502,6 +1706,7 @@ fn dashboard(body: &'static str, content_type: &'static str) -> Response<Full<By
         (header::CONTENT_SECURITY_POLICY, DASHBOARD_POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::CACHE_CONTROL, "no-cache"),
+        (header::REFERRER_POLICY, "no-referrer"),
     ] {
         headers.insert(name, header::HeaderValue::from_static(value));
     }
@@ -1519,15 +1724,24 @@ fn accepts_html<B>(request: &Request<B>) -> bool {
         .any(|accept| accept.contains("text/html"))
 }
 
-/// Sends `/`, `/dashboard/` and the like to the one path the page works from.
-fn dashboard_redirect() -> Response<Full<Bytes>> {
+/// Sends `/`, `/dashboard/` and the like (`path`, slashes kept) to the one
+/// path the page works from, with a relative `Location`: behind a proxy that
+/// serves the API under a path prefix it stays under that prefix.
+fn dashboard_redirect(path: &str) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
-    response.headers_mut().insert(
-        header::LOCATION,
-        header::HeaderValue::from_static("/dashboard"),
-    );
+    if let Ok(location) = header::HeaderValue::try_from(dashboard_location(path)) {
+        response.headers_mut().insert(header::LOCATION, location);
+    }
     response
+}
+
+/// The relative reference from `path`, made of `dashboard` segments and
+/// slashes, to `dashboard` in the directory of the root: one `../` for each
+/// directory below it.
+fn dashboard_location(path: &str) -> String {
+    let depth: usize = path.matches('/').count().saturating_sub(1);
+    format!("{}dashboard", "../".repeat(depth))
 }
 
 pub(crate) fn error(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
@@ -1842,7 +2056,7 @@ pub(crate) mod tests {
         ))));
 
         // A connection whose own address cannot be read is not local, and
-        // neither is one from another machine: its plain HTTP is closed.
+        // neither is one from another machine: its plain HTTP is redirected.
         let loopback = AdminListen::Tcp("127.0.0.1:2019".parse().unwrap());
         let (peer, from_machine) = tcp_peer(&loopback, "127.0.0.9".parse().unwrap(), None);
         assert!(!from_machine && !peer.local);
@@ -1850,7 +2064,7 @@ pub(crate) mod tests {
         let own: IpAddr = "192.0.2.7".parse().unwrap();
         let (peer, from_machine) = tcp_peer(&wide, "192.0.2.8".parse().unwrap(), Some(own));
         assert!(!from_machine && !peer.local);
-        assert_eq!(Opening::of(b'G', from_machine), Opening::Closed);
+        assert_eq!(Opening::of(b'G', from_machine), Opening::Redirect);
         assert_eq!(Opening::of(TLS_HANDSHAKE, from_machine), Opening::Tls);
     }
 
@@ -1861,7 +2075,8 @@ pub(crate) mod tests {
         let state = Arc::new(state(None, PathBuf::new()));
         let serve = |timeout: Duration| {
             let (client, server) = tokio::io::duplex(4096);
-            tokio::task::spawn(serve_connection(server, LOCAL, Arc::clone(&state), timeout));
+            let serve = serve_connection(server, LOCAL, Arc::clone(&state), timeout, None);
+            tokio::task::spawn(serve);
             client
         };
         let mut answer = Vec::new();
@@ -1884,6 +2099,179 @@ pub(crate) mod tests {
         answer.clear();
         prompt.read_to_end(&mut answer).await.unwrap();
         assert!(answer.starts_with(b"HTTP/1.1 200"));
+    }
+
+    /// Sends `raw`, a whole request that closes the connection, on a
+    /// connection from `peer` and returns the answer as text. A write the
+    /// server no longer reads does not fail the test.
+    async fn exchange(state: &Arc<AdminState>, peer: Peer, raw: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, server) = tokio::io::duplex(4096);
+        let serve = serve_connection(server, peer, Arc::clone(state), HEADER_TIMEOUT, None);
+        tokio::task::spawn(serve);
+        let (mut reader, mut writer) = tokio::io::split(client);
+        tokio::task::spawn(async move { writer.write_all(&raw).await });
+        let mut answer = Vec::new();
+        reader.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    /// A request of `method` for `uri` from this machine with `headers`
+    /// (`Name: value` lines) that closes the connection.
+    fn raw(method: &str, uri: &str, headers: &str) -> Vec<u8> {
+        format!("{method} {uri} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n")
+            .into_bytes()
+    }
+
+    /// The value of the header `name` (lowercase) of a raw answer.
+    fn header_of<'a>(answer: &'a str, name: &str) -> Option<&'a str> {
+        let head = answer.split("\r\n\r\n").next()?;
+        head.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    #[test]
+    fn every_answer_is_neither_stored_nor_sniffed_and_has_hsts_over_tls() {
+        let tls = Peer { tls: true, ..LOCAL };
+        for peer in [LOCAL, tls] {
+            for answer in [
+                json_response(StatusCode::OK, &json!({})),
+                error(StatusCode::NOT_FOUND, "no"),
+                dashboard_redirect("/"),
+            ] {
+                let answer = finish(answer, peer);
+                let headers = answer.headers();
+                assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+                assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(
+                    headers.get(header::STRICT_TRANSPORT_SECURITY).is_some(),
+                    peer.tls
+                );
+            }
+        }
+        // The dashboard keeps its own caching.
+        let page = finish(dashboard(UI_INDEX, "text/html"), tls);
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(
+            page.headers()[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_is_answered_as_get_without_the_body() {
+        let state = Arc::new(state(None, PathBuf::new()));
+        for uri in ["/status", "/dashboard", "/dashboard/app.css"] {
+            let get = exchange(&state, LOCAL, raw("GET", uri, "")).await;
+            let head = exchange(&state, LOCAL, raw("HEAD", uri, "")).await;
+            assert!(head.starts_with("HTTP/1.1 200"), "{uri}: {head}");
+            assert!(head.ends_with("\r\n\r\n"), "no body: {head}");
+            for name in ["content-type", "content-length"] {
+                assert_eq!(
+                    header_of(&head, name),
+                    header_of(&get, name),
+                    "{uri} {name}"
+                );
+            }
+        }
+        // Nobody gets what `GET` gives anybody: the page, not a `401`.
+        let head = exchange(&state, REMOTE, raw("HEAD", "/dashboard", "")).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let head = exchange(&state, REMOTE, raw("HEAD", "/status", "")).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+        // A browser opening the address with `HEAD` is sent to the page too.
+        let accept = "Accept: text/html\r\n";
+        let head = exchange(&state, LOCAL, raw("HEAD", "/", accept)).await;
+        assert_eq!(header_of(&head, "location"), Some("dashboard"), "{head}");
+    }
+
+    #[test]
+    fn a_route_lists_its_methods_and_head_with_get() {
+        assert_eq!(allowed_methods("status"), ["GET"]);
+        assert_eq!(
+            allowed_methods("pools/api/upstreams"),
+            ["POST", "PUT", "DELETE"]
+        );
+        assert_eq!(allowed_methods("config/files/0"), ["PUT", "PATCH"]);
+        assert!(allowed_methods("nope").is_empty());
+        assert!(allowed_methods("status/more").is_empty());
+        let answer = method_not_allowed(&Method::POST, "status", &allowed_methods("status"));
+        assert_eq!(answer.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(answer.headers()[header::ALLOW], "GET, HEAD");
+    }
+
+    #[tokio::test]
+    async fn a_method_a_route_does_not_have_is_405_for_anybody() {
+        let state = Arc::new(state(None, PathBuf::new()));
+        for peer in [LOCAL, REMOTE] {
+            let answer = exchange(&state, peer, raw("DELETE", "/status", "")).await;
+            assert!(answer.starts_with("HTTP/1.1 405"), "{answer}");
+            assert_eq!(header_of(&answer, "allow"), Some("GET, HEAD"));
+            let answer = exchange(&state, peer, raw("GET", "/auth/login", "")).await;
+            assert_eq!(header_of(&answer, "allow"), Some("POST"), "{answer}");
+        }
+        // No route at all is still for administrators.
+        let answer = exchange(&state, REMOTE, raw("GET", "/nope", "")).await;
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        let answer = exchange(&state, LOCAL, raw("GET", "/nope", "")).await;
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_413_before_100_continue() {
+        let state = Arc::new(state(None, PathBuf::new()));
+        // Declared too long: refused before the client sends it.
+        let declared = format!(
+            "Content-Length: {}\r\nExpect: 100-continue\r\n",
+            MAX_BODY + 1
+        );
+        let answer = exchange(
+            &state,
+            LOCAL,
+            raw("POST", "/pools/api/upstreams", &declared),
+        )
+        .await;
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+        assert!(!answer.contains("100 Continue"), "{answer}");
+
+        // Chunked: refused once the limit is passed.
+        let mut chunked = raw("POST", "/load", "Transfer-Encoding: chunked\r\n");
+        let chunk = vec![b'#'; MAX_CONFIG_BODY + 1];
+        chunked.extend(format!("{:x}\r\n", chunk.len()).into_bytes());
+        chunked.extend(chunk);
+        chunked.extend(b"\r\n0\r\n\r\n");
+        let answer = exchange(&state, LOCAL, chunked).await;
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+        assert!(answer.contains("the body is larger than"), "{answer}");
+    }
+
+    #[test]
+    fn the_redirect_to_the_page_is_relative_to_the_path_it_comes_from() {
+        for (path, location) in [
+            ("/", "dashboard"),
+            ("//", "../dashboard"),
+            ("/dashboard/", "../dashboard"),
+            ("//dashboard", "../dashboard"),
+            ("/dashboard//", "../../dashboard"),
+        ] {
+            let answer = dashboard_redirect(path);
+            assert_eq!(answer.status(), StatusCode::PERMANENT_REDIRECT);
+            assert_eq!(answer.headers()[header::LOCATION], location, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_dashboard_sends_no_referrer() {
+        for (body, content_type) in [
+            (UI_INDEX, "text/html; charset=utf-8"),
+            (UI_SCRIPT, "text/javascript; charset=utf-8"),
+        ] {
+            let page = dashboard(body, content_type);
+            assert_eq!(page.headers()[header::REFERRER_POLICY], "no-referrer");
+        }
     }
 
     /// A TLS connection from another machine.
@@ -2265,15 +2653,164 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn plain_http_from_another_machine_is_closed_on_a_tls_listener() {
+    fn plain_http_from_another_machine_is_redirected_on_a_tls_listener() {
         for local in [true, false] {
             assert_eq!(Opening::of(0x16, local), Opening::Tls);
         }
         // `G` of `GET`, and a byte that starts neither protocol.
         for first in [b'G', 0x00, 0x15, 0x17, 0x80] {
             assert_eq!(Opening::of(first, /* local= */ true), Opening::Plain);
-            assert_eq!(Opening::of(first, /* local= */ false), Opening::Closed);
+            assert_eq!(Opening::of(first, /* local= */ false), Opening::Redirect);
         }
+    }
+
+    /// A plain HTTP request with `Host` (when given) and `Accept`.
+    fn opening(method: Method, uri: &str, host: Option<&str>, accept: &str) -> Request<()> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(host) = host {
+            builder = builder.header(header::HOST, host);
+        }
+        builder.header(header::ACCEPT, accept).body(()).unwrap()
+    }
+
+    const PAGE: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
+
+    #[test]
+    fn a_browser_goes_to_https_where_plain_http_cannot_hold_a_session() {
+        // Plain HTTP from this machine to a listener on every address: no
+        // session there, so a browser could not sign in.
+        let forwarded = forwarded();
+        assert!(!forwarded.may_hold_session());
+        for method in [Method::GET, Method::HEAD] {
+            let page = opening(method, "/dashboard", Some("rxh.example:81"), PAGE);
+            assert!(sends_to_https(&page, forwarded));
+            // On a loopback listener the browser signs in over plain HTTP.
+            assert!(!sends_to_https(&page, LOCAL));
+        }
+        // The CLI and `curl`, and requests that are not a page, are served.
+        for accept in ["application/json", "*/*", ""] {
+            let api = opening(Method::GET, "/status", Some("rxh.example:81"), accept);
+            assert!(!sends_to_https(&api, forwarded), "{accept}");
+        }
+        let post = opening(Method::POST, "/auth/login", Some("rxh.example:81"), PAGE);
+        assert!(!sends_to_https(&post, forwarded));
+    }
+
+    #[test]
+    fn the_redirect_to_https_keeps_host_path_and_query() {
+        let local: SocketAddr = "10.88.0.5:81".parse().unwrap();
+        let location = |uri: &str, host: Option<&str>| {
+            let response = https_redirect(&opening(Method::GET, uri, host, PAGE), local);
+            assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+            response.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            location("/dashboard?tab=hosts", Some("rxh.example:8081")),
+            "https://rxh.example:8081/dashboard?tab=hosts"
+        );
+        assert_eq!(location("/", Some("rxh.example")), "https://rxh.example/");
+        assert_eq!(
+            location("/status", Some("192.0.2.7:81")),
+            "https://192.0.2.7:81/status"
+        );
+        assert_eq!(
+            location("/status", Some("[2001:db8::7]:81")),
+            "https://[2001:db8::7]:81/status"
+        );
+        assert_eq!(
+            location("/status", Some("my_host.lan:81")),
+            "https://my_host.lan:81/status"
+        );
+        // An absolute URI keeps only its path.
+        assert_eq!(
+            location("http://other.example:81/dashboard", Some("rxh.example:81")),
+            "https://rxh.example:81/dashboard"
+        );
+        assert_eq!(
+            location("*", Some("rxh.example:81")),
+            "https://rxh.example:81/"
+        );
+
+        // No `Host`, or one that is not a host and a port: the address the
+        // connection came to, never the header.
+        assert_eq!(
+            location("/dashboard", None),
+            "https://10.88.0.5:81/dashboard"
+        );
+        for host in [
+            "",
+            ":81",
+            "evil.example/path",
+            "evil.example?x",
+            "evil.example#x",
+            "user@evil.example",
+            "evil.example:81:82",
+            "evil.example:",
+            "evil.example:+81",
+            "evil.example:65536",
+            "evil.example:http",
+            "evil example",
+            "evil.example\\x",
+            "[evil.example]:81",
+            "[2001:db8::7",
+            "[2001:db8::7]x",
+            "%65vil.example",
+        ] {
+            assert_eq!(
+                location("/dashboard", Some(host)),
+                "https://10.88.0.5:81/dashboard",
+                "{host:?}"
+            );
+        }
+        let mapped: SocketAddr = "[::ffff:10.88.0.5]:81".parse().unwrap();
+        let response = https_redirect(&opening(Method::GET, "/", None, PAGE), mapped);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "https://10.88.0.5:81/"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_http_from_another_machine_gets_only_a_redirect_and_is_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let local: SocketAddr = "192.0.2.7:81".parse().unwrap();
+        let (mut client, server) = tokio::io::duplex(4096);
+        tokio::task::spawn(serve_redirects(server, local, HEADER_TIMEOUT));
+        // A token and a second request on the same connection.
+        client
+            .write_all(
+                b"GET /config?x=1 HTTP/1.1\r\nHost: rxh.example:81\r\n\
+                  Authorization: Bearer secret\r\n\r\n\
+                  GET /status HTTP/1.1\r\nHost: rxh.example:81\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut answer));
+        read.await.expect("closed after the answer").unwrap();
+        let answer = String::from_utf8(answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 308"), "{answer}");
+        assert!(
+            answer.contains("location: https://rxh.example:81/config?x=1\r\n"),
+            "{answer}"
+        );
+        assert!(answer.contains("connection: close"), "{answer}");
+        assert_eq!(answer.matches("HTTP/1.1").count(), 1, "{answer}");
+        assert!(answer.ends_with("\r\n\r\n"), "no body: {answer}");
+
+        // A head that does not arrive in time gets nothing.
+        let (mut slow, server) = tokio::io::duplex(4096);
+        let limit = Duration::from_millis(100);
+        tokio::task::spawn(serve_redirects(server, local, limit));
+        slow.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), slow.read_to_end(&mut answer));
+        read.await.expect("closed in time").unwrap();
+        assert!(!answer.starts_with(b"HTTP/1.1 308"), "no request was sent");
     }
 
     /// The acceptor of a new certificate, and an accepted connection to it
@@ -2331,7 +2868,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let opened = open(accepted, &acceptor, /* local= */ false, limit).await;
-        assert!(opened.is_none(), "plain HTTP from another machine");
+        assert!(
+            matches!(opened, Some(Opened::Redirect(_))),
+            "plain HTTP from another machine"
+        );
     }
 
     #[test]

@@ -670,7 +670,11 @@ fn count_attempt(
 pub(crate) const TOO_MANY_ATTEMPTS: &str = "too many sign-in attempts; try again in a minute";
 
 fn too_many_attempts() -> Response<Full<Bytes>> {
-    admin::error(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_ATTEMPTS)
+    let mut response = admin::error(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_ATTEMPTS);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, session::retry_after());
+    response
 }
 
 /// Whether `password` is the one of user `name`: `Some` with the hash it
@@ -1169,6 +1173,7 @@ mod tests {
         // The right code now is not even compared.
         let response = create_first_user(&state, &Caller::Nobody, REMOTE, body(Some(&code))).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "60");
         assert!(users(directory.path()).user.is_empty());
 
         let other = Peer {

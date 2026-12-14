@@ -66,6 +66,7 @@ pub use include::covers as include_covers;
 pub use master::{Master, ServerInfo};
 pub use registry::{Group, Registry};
 pub use rxh_core::{VERSION, config, pool};
+pub use secret::masked_config;
 pub use server::{Replica, Server, ShutdownState, State};
 pub use tls::CertResolver;
 pub use upgrade::is_upgrade;

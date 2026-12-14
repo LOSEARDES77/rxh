@@ -724,8 +724,10 @@ async fn starting_a_flow_shares_the_attempt_limit_with_sign_in() {
         "too many sign-in attempts",
     );
     assert_eq!(page.cookie("rxh_oidc"), None);
-    let (status, _, json) = sign_in(fixture.admin, "ana", "password-ana").await;
+    assert_eq!(page.headers[header::RETRY_AFTER], "60");
+    let (status, headers, json) = sign_in(fixture.admin, "ana", "password-ana").await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{json}");
+    assert_eq!(headers[header::RETRY_AFTER], "60");
 
     // The callback is not an attempt: a flow that was started ends, and
     // one that was not does nothing.

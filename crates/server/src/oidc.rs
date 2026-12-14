@@ -807,13 +807,17 @@ fn counted(
         "Admin => Sign-in through the provider refused from {}: too many attempts",
         auth_api::client(peer)
     );
-    Err(Box::new(page(
+    let mut response = page(
         StatusCode::TOO_MANY_REQUESTS,
         "Not signed in",
         &format!("The sign-in was refused: {}.", auth_api::TOO_MANY_ATTEMPTS),
         &client.dashboard,
         false,
-    )))
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, session::retry_after());
+    Err(Box::new(response))
 }
 
 /// Logs a sign-in that did not happen and answers with its page.

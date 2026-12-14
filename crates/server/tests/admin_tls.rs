@@ -1,5 +1,6 @@
 //! `[admin] tls`: the admin listener answers HTTPS, and plain HTTP to this
-//! machine, on one port.
+//! machine, on one port; a browser that could not sign in over plain HTTP is
+//! sent to HTTPS.
 
 mod util;
 
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper::{Method, StatusCode};
+use hyper::{Method, StatusCode, header};
 use rxh_server::Daemon;
 use rxh_test_util::free_address;
 use tokio::net::TcpStream;
@@ -79,10 +80,26 @@ async fn status_answers_over_tls() {
     let _daemon = util::admin::start(&config_path, admin).await;
 
     let stream = connect(admin, &[&certificate]).await;
-    let (status, _, json) =
+    let (status, headers, json) =
         util::admin::call_on(stream, &admin.to_string(), Method::GET, "/status", "", &[]).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["admin"], admin.to_string());
+    assert_eq!(
+        headers[header::STRICT_TRANSPORT_SECURITY],
+        "max-age=31536000"
+    );
+
+    // Every answer over TLS has it: errors and the dashboard too.
+    for (method, uri) in [(Method::GET, "/dashboard"), (Method::POST, "/status")] {
+        let stream = connect(admin, &[&certificate]).await;
+        let (_, headers, _) =
+            util::admin::call_on(stream, &admin.to_string(), method, uri, "", &[]).await;
+        assert_eq!(
+            headers[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000",
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -92,9 +109,66 @@ async fn plain_http_from_this_machine_still_answers_on_a_tls_listener() {
     let (config_path, admin) = write_config(dir.path());
     let _daemon = util::admin::start(&config_path, admin).await;
 
-    let (status, json) = util::admin::get(admin, "/status").await;
+    let (status, headers, json) = util::admin::call(admin, Method::GET, "/status", "", &[]).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["admin"], admin.to_string());
+    // Plain HTTP says nothing about HTTPS: anybody on the way could forge it.
+    assert!(headers.get(header::STRICT_TRANSPORT_SECURITY).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_on_plain_http_goes_to_https_where_it_could_not_sign_in() {
+    let page = || (header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8");
+
+    // On every address, plain HTTP holds no session, even from this machine.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write_certificate(dir.path());
+    let admin = free_address();
+    let (cert, key) = (dir.path().join("admin.pem"), dir.path().join("admin.key"));
+    let config_path = dir.path().join("rxh.toml");
+    let port = admin.port();
+    fs::write(
+        &config_path,
+        format!(
+            "[admin]\nlisten = \"0.0.0.0:{port}\"\ntls = {{ cert = {cert:?}, key = {key:?} }}\n"
+        ),
+    )
+    .expect("write config");
+    let _daemon = util::admin::start(&config_path, admin).await;
+
+    let host = || (header::HOST, "rxh.example:8081");
+    for method in [Method::GET, Method::HEAD] {
+        let (status, headers, _) =
+            util::admin::call(admin, method, "/dashboard?tab=hosts", "", &[page(), host()]).await;
+        assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            headers[header::LOCATION],
+            "https://rxh.example:8081/dashboard?tab=hosts"
+        );
+    }
+    // A `Host` that is not a host and a port is not echoed: the address the
+    // connection came to is.
+    let forged = || (header::HOST, "evil.example/phish");
+    let (status, headers, _) =
+        util::admin::call(admin, Method::GET, "/dashboard", "", &[page(), forged()]).await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        headers[header::LOCATION],
+        format!("https://{admin}/dashboard").as_str()
+    );
+    // The CLI is still answered over plain HTTP.
+    let (status, json) = util::admin::get(admin, "/dashboard").await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+
+    // On loopback a session works over plain HTTP: the page is served.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write_certificate(dir.path());
+    let (config_path, admin) = write_config(dir.path());
+    let _daemon = util::admin::start(&config_path, admin).await;
+    let (status, headers, _) =
+        util::admin::call(admin, Method::GET, "/dashboard", "", &[page()]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::LOCATION).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

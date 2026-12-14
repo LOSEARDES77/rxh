@@ -16,6 +16,10 @@ const COOKIE: &str = "rxh_session";
 /// Time a session lasts from sign-in. Using it does not extend it.
 const LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 
+/// Time a session lasts unused: one that no request used for this long
+/// ends, within its [`LIFETIME`].
+const IDLE: Duration = Duration::from_secs(60 * 60);
+
 /// Sessions kept at most; the oldest goes when one more is created.
 const MAX_SESSIONS: usize = 1000;
 
@@ -32,7 +36,7 @@ const MAX_FAILURES: u32 = 5;
 
 /// Time a name stays locked for an address after its last failure, and time
 /// after which older failures no longer count.
-const LOCKOUT: Duration = Duration::from_secs(60);
+pub(crate) const LOCKOUT: Duration = Duration::from_secs(60);
 
 /// Sign-ins, right or wrong and under any name, one client address may try
 /// within [`LOCKOUT`]. Each can cost a hash, and the per name count does
@@ -53,6 +57,8 @@ pub(crate) struct Session {
     pub(crate) user: String,
     /// When the user signed in.
     pub(crate) created: Instant,
+    /// When a request last used the session.
+    pub(crate) used: Instant,
     /// Roles fixed at sign-in, for a user that is not in the users file
     /// (OIDC). `None` for a local user, whose roles are read from the file
     /// on every request.
@@ -145,7 +151,8 @@ impl Sessions {
         self.create_at(user, roles, password, Instant::now())
     }
 
-    /// The session with this id, until it is 12 hours old.
+    /// The session with this id, until it is 12 hours old or was not used
+    /// for an hour. Getting it counts as using it.
     pub(crate) fn get(&self, id: &str) -> Option<Session> {
         self.get_at(id, Instant::now())
     }
@@ -242,6 +249,7 @@ impl Sessions {
         let session = Session {
             user: user.to_owned(),
             created: now,
+            used: now,
             roles,
             password: password.map(str::to_owned),
         };
@@ -251,11 +259,13 @@ impl Sessions {
 
     fn get_at(&self, id: &str, now: Instant) -> Option<Session> {
         let mut tables = self.lock();
-        if expired(tables.sessions.get(id)?, now) {
+        let session = tables.sessions.get_mut(id)?;
+        if expired(session, now) {
             tables.sessions.remove(id);
             return None;
         }
-        tables.sessions.get(id).cloned()
+        session.used = session.used.max(now);
+        Some(session.clone())
     }
 
     fn guess_at(&self, address: Option<IpAddr>, now: Instant) -> bool {
@@ -330,6 +340,13 @@ fn address_may_try(tables: &mut Tables, address: Option<IpAddr>, now: Instant) -
 
 fn expired(session: &Session, now: Instant) -> bool {
     now.saturating_duration_since(session.created) >= LIFETIME
+        || now.saturating_duration_since(session.used) >= IDLE
+}
+
+/// `Retry-After` of an answer to a client that tried too often: the time
+/// after which its attempts no longer count, [`LOCKOUT`].
+pub(crate) fn retry_after() -> HeaderValue {
+    HeaderValue::from(LOCKOUT.as_secs())
 }
 
 fn fill_random(bytes: &mut [u8]) {
@@ -392,6 +409,13 @@ mod tests {
         let sessions = Sessions::new();
         let start = Instant::now();
         let id = sessions.create_at("ana", None, None, start);
+        // Used every half hour, it lasts until the end of its lifetime.
+        let half_hour = Duration::from_secs(30 * 60);
+        let mut now = start;
+        while now + half_hour < start + LIFETIME {
+            now += half_hour;
+            assert!(sessions.get_at(&id, now).is_some(), "{:?}", now - start);
+        }
         let almost = start + LIFETIME - Duration::from_secs(1);
         let session = sessions.get_at(&id, almost).expect("still valid");
         assert_eq!(session.user, "ana");
@@ -403,6 +427,27 @@ mod tests {
             "an ended session is gone"
         );
         assert!(sessions.get_at("no such id", start).is_none());
+    }
+
+    #[test]
+    fn a_session_unused_for_an_hour_ends() {
+        let sessions = Sessions::new();
+        let start = Instant::now();
+        let id = sessions.create_at("ana", None, None, start);
+        let other = sessions.create_at("luis", None, None, start);
+        let used = start + IDLE - Duration::from_secs(1);
+        assert!(sessions.get_at(&id, used).is_some(), "used just in time");
+        assert!(
+            sessions.get_at(&other, start + IDLE).is_none(),
+            "unused for an hour"
+        );
+        // The use moved its hour on.
+        assert!(sessions.get_at(&id, start + IDLE).is_some());
+        assert!(sessions.get_at(&id, start + IDLE + IDLE).is_none());
+        assert!(
+            sessions.get_at(&id, start).is_none(),
+            "an ended session is gone"
+        );
     }
 
     #[test]
@@ -425,10 +470,12 @@ mod tests {
         assert!(sessions.get_at(&newest, now).is_some());
         assert_eq!(sessions.lock().sessions.len(), 1000);
 
-        // Sessions that ended make room first.
-        let later = start + LIFETIME + second * 500;
+        // Sessions that ended make room first: the ones unused for an hour,
+        // all but the 499 newest of the first thousand, the second one and
+        // `luis`, which were read at `now`.
+        let later = start + IDLE + second * 500;
         sessions.create_at("eva", None, None, later);
-        assert_eq!(sessions.lock().sessions.len(), 501);
+        assert_eq!(sessions.lock().sessions.len(), 502);
     }
 
     #[test]

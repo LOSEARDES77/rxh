@@ -14,6 +14,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use crate::secret;
+
 /// Part of the configuration a patch addresses, named like its key in
 /// `GET /config`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +91,23 @@ impl Change {
                 config
             }
         };
+        // A whole configuration or a pool taken from `GET /config` comes
+        // back with its secrets masked.
+        let config = unmasked(config, running)?;
         config.validate().map_err(|err| err.to_string())?;
         Ok(config)
     }
+}
+
+/// `config` with the secrets that `GET /config` masks put back from
+/// `running`, so what it printed loads again, see [`secret::restore_json`].
+fn unmasked(config: Config, running: &Config) -> Result<Config, String> {
+    let mut edited: Value = serde_json::to_value(&config).map_err(|err| err.to_string())?;
+    let stored: Value = serde_json::to_value(running).map_err(|err| err.to_string())?;
+    if !secret::restore_json(&mut edited, &stored)? {
+        return Ok(config);
+    }
+    serde_json::from_value(edited).map_err(|err| err.to_string())
 }
 
 /// Whether `config` has the pool or server a patch addresses.
@@ -271,6 +287,59 @@ forward = "127.0.0.1:3"
         assert_eq!(dns.api_token.as_deref(), Some("real-secret"));
         assert_eq!(config.servers.len(), 1);
         assert!(config.upstreams.is_empty());
+    }
+
+    #[test]
+    fn what_get_config_prints_loads_again_with_its_secrets() {
+        let running = Config::from_toml(&format!(
+            "{RUNNING}\n[upstream.sticky]\nbackends = [\"127.0.0.1:4\"]\npolicy = \"cookie\"\n\
+             secret = \"cookie-secret\"\n"
+        ))
+        .unwrap();
+        let printed: Value = secret::masked_config(&running).unwrap();
+        assert_eq!(printed["upstream"]["sticky"]["secret"], secret::MASK);
+        let uploaded: Config = serde_json::from_value(printed.clone()).unwrap();
+        let config = Change::Load(Box::new(uploaded)).apply(&running).unwrap();
+        assert_eq!(
+            config.upstreams["sticky"].secret.as_deref(),
+            Some("cookie-secret")
+        );
+
+        // A mask with nothing behind it is refused, not loaded as `***`.
+        let mut renamed: Value = printed;
+        let sticky: Value = renamed["upstream"]["sticky"].take();
+        renamed["upstream"]["other"] = sticky;
+        renamed["upstream"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sticky");
+        let uploaded: Config = serde_json::from_value(renamed).unwrap();
+        let err: String = Change::Load(Box::new(uploaded))
+            .apply(&running)
+            .unwrap_err();
+        assert!(err.contains("upstream.other.secret"), "{err}");
+    }
+
+    #[test]
+    fn a_patch_with_a_masked_secret_keeps_the_running_one() {
+        let running = Config::from_toml(&format!(
+            "{RUNNING}\n[upstream.sticky]\nbackends = [\"127.0.0.1:4\"]\npolicy = \"cookie\"\n\
+             secret = \"cookie-secret\"\n"
+        ))
+        .unwrap();
+        let patch = |key: &str, patch: Value| Change::Patch {
+            section: Section::Upstream,
+            key: key.to_owned(),
+            patch,
+        };
+        let masked = json!({ "secret": secret::MASK, "backends": ["127.0.0.1:5"] });
+        let config = patch("sticky", masked.clone()).apply(&running).unwrap();
+        let sticky = &config.upstreams["sticky"];
+        assert_eq!(sticky.secret.as_deref(), Some("cookie-secret"));
+        assert_eq!(sticky.backends[0].address, "127.0.0.1:5");
+        // Where no secret runs, a mask is refused.
+        let err: String = patch("api", masked).apply(&running).unwrap_err();
+        assert!(err.contains("upstream.api.secret"), "{err}");
     }
 
     #[test]
