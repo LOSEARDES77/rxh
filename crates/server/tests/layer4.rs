@@ -62,6 +62,59 @@ async fn tcp_retries_dead_backend_and_ip_hash_sticks() {
 }
 
 #[tokio::test]
+async fn tcp_first_policy_retries_on_the_next_backend_without_health_checks() {
+    let alive = util::tcp_echo("alive:").await;
+    let dead = util::dead_address();
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nforward = {{ policy = \"first\", \
+         retries = 2, try_interval = \"1ms\", backends = [\"{dead}\", \"{alive}\"] }}"
+    ))[0];
+
+    for _ in 0..3 {
+        assert_eq!(tcp_round_trip(proxy, b"x").await, b"alive:x");
+    }
+}
+
+#[tokio::test]
+async fn tcp_drained_backend_share_goes_to_every_other() {
+    let backends = [
+        util::tcp_echo("a:").await,
+        util::tcp_echo("b:").await,
+        util::tcp_echo("c:").await,
+    ];
+    let [a, b, c] = backends;
+    let (proxies, registry) = util::spawn_with_registry(&format!(
+        "[upstream.rr]\npolicy = \"round_robin\"\nbackends = [\"{a}\", \"{b}\", \"{c}\"]\n\
+         [[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nforward = \"@rr\""
+    ));
+    let pool = &registry.get("rr").unwrap().pool;
+    assert!(pool.set_state(&a.to_string(), rxh_server::pool::BackendState::Drain));
+
+    let mut replies = Vec::new();
+    for _ in 0..6 {
+        replies.push(tcp_round_trip(proxies[0], b"x").await);
+    }
+    let count = |reply: &[u8]| replies.iter().filter(|r| r.as_slice() == reply).count();
+    assert_eq!([count(b"a:x"), count(b"b:x"), count(b"c:x")], [0, 3, 3]);
+}
+
+#[tokio::test]
+async fn tcp_pool_with_huge_weights_starts_and_follows_them() {
+    let one = util::tcp_echo("one:").await;
+    let two = util::tcp_echo("two:").await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nforward = {{ backends = [\
+         {{ address = \"{one}\", weight = 4000000000 }}, {{ address = \"{two}\", weight = 3999999999 }}] }}"
+    ))[0];
+
+    let mut replies = Vec::new();
+    for _ in 0..4 {
+        replies.push(tcp_round_trip(proxy, b"x").await);
+    }
+    assert_eq!(replies, [b"one:x", b"two:x", b"one:x", b"two:x"]);
+}
+
+#[tokio::test]
 async fn tcp_sends_proxy_protocol_header() {
     let (backend, mut captured) = util::tcp_capture(16).await;
     let proxy = util::spawn(&format!(
@@ -357,6 +410,52 @@ async fn tcp_forwards_proxy_protocol_source_upstream() {
     stream.write_all(&header).await.unwrap();
     let received = captured.recv().await.unwrap();
     assert_eq!(received, b"PROXY TCP4 203.0.113.7 ");
+}
+
+#[tokio::test]
+async fn tcp_proxy_protocol_keeps_an_ipv6_client_behind_an_ipv4_listener() {
+    let proxy_header_from = |source: [u8; 16]| {
+        let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x21\x00\x24".to_vec();
+        header.extend_from_slice(&source);
+        header.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        header.extend_from_slice(&[0x9c, 0x40, 0, 80]);
+        header.extend_from_slice(b"payload");
+        header
+    };
+    let client: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
+
+    // Version 2: TCP over IPv6, the listener address mapped to IPv6.
+    let (backend, mut captured) = util::tcp_capture(16 + 36).await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nproxy_protocol_in = true\n\
+         proxy_protocol = \"v2\"\nforward = \"{backend}\""
+    ))[0];
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream
+        .write_all(&proxy_header_from(client.octets()))
+        .await
+        .unwrap();
+    let received = captured.recv().await.unwrap();
+    assert_eq!(&received[12..16], &[0x21, 0x21, 0, 36]);
+    assert_eq!(&received[16..32], &client.octets());
+    let listener = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    assert_eq!(&received[32..48], &listener.octets());
+    assert_eq!(&received[48..50], &40000_u16.to_be_bytes());
+
+    // Version 1: TCP6.
+    let expected = format!("PROXY TCP6 {client} {listener} 40000 ");
+    let (backend, mut captured) = util::tcp_capture(expected.len()).await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nproxy_protocol_in = true\n\
+         proxy_protocol = \"v1\"\nforward = \"{backend}\""
+    ))[0];
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream
+        .write_all(&proxy_header_from(client.octets()))
+        .await
+        .unwrap();
+    let received = captured.recv().await.unwrap();
+    assert_eq!(String::from_utf8(received).unwrap(), expected);
 }
 
 #[tokio::test]

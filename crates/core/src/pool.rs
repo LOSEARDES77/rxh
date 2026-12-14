@@ -22,6 +22,7 @@ use tokio::sync::Notify;
 use crate::config::{
     Backend, CircuitBreaker, Fallback, HashType, PassiveHealth, Policy, UpstreamGroup,
 };
+use crate::duration;
 use crate::random;
 
 /// Default cookie name of the `cookie` policy, same as Caddy.
@@ -288,7 +289,7 @@ impl Breaker {
         window.started = now;
         window.phase = if open {
             Phase::Open {
-                until: now + settings.open_duration,
+                until: now + settings.open_duration.min(duration::MAX),
             }
         } else {
             Phase::Closed
@@ -798,8 +799,8 @@ impl Drop for RetryPermit {
 #[derive(Debug, Default)]
 struct Members {
     upstreams: Vec<Arc<Upstream>>,
-    /// Smooth weighted round robin order, as indexes into `upstreams`.
-    weighted_order: Vec<usize>,
+    /// Smooth weighted round robin state of `upstreams`.
+    weighted: SmoothWeighted,
     /// Maglev lookup table, as indexes into `upstreams`. Empty unless the
     /// pool uses `hash_type = "maglev"`.
     maglev: Vec<u32>,
@@ -807,8 +808,6 @@ struct Members {
 
 impl Members {
     fn new(upstreams: Vec<Arc<Upstream>>, hash_type: HashType) -> Self {
-        let weights: Vec<u32> = upstreams.iter().map(|upstream| upstream.weight).collect();
-        let weighted_order = smooth_weighted_order(&weights);
         let maglev = match hash_type {
             HashType::Rendezvous => Vec::new(),
             HashType::Maglev => {
@@ -818,7 +817,7 @@ impl Members {
         };
         Self {
             upstreams,
-            weighted_order,
+            weighted: SmoothWeighted::default(),
             maglev,
         }
     }
@@ -1135,6 +1134,17 @@ impl Pool {
     /// Picks a backend for a request, or `None` if no backend is available.
     #[must_use]
     pub fn select(&self, context: &SelectContext<'_>) -> Option<Selection> {
+        self.select_avoiding(context, &[])
+    }
+
+    /// Like [`Pool::select`], but passes over the members with the address
+    /// of one in `avoid`, the backends a request already failed on, as long
+    /// as another member is available.
+    fn select_avoiding(
+        &self,
+        context: &SelectContext<'_>,
+        avoid: &[Arc<Upstream>],
+    ) -> Option<Selection> {
         let members = self.members();
         let settings = &self.settings;
         let node = Node {
@@ -1143,15 +1153,31 @@ impl Pool {
             key: settings.key.as_deref(),
             fallback: settings.fallback.as_ref(),
         };
-        self.choose(node, &members, context)
+        let avoided = |upstream: &Upstream| avoid.iter().any(|a| a.address == upstream.address);
+        self.choose(node, &members, context, &avoided).or_else(|| {
+            (!avoid.is_empty())
+                .then(|| self.choose(node, &members, context, &|_| false))
+                .flatten()
+        })
     }
 
     /// Selects a backend and counts a request in flight on it, within its
     /// `max_connections`. `None` if no backend is available.
     #[must_use]
     pub fn try_acquire(&self, context: &SelectContext<'_>) -> Option<(Selection, RequestGuard)> {
+        self.try_acquire_avoiding(context, &[])
+    }
+
+    /// [`Pool::try_acquire`] that passes over the backends in `avoid`, see
+    /// [`Pool::acquire_avoiding`].
+    #[must_use]
+    pub fn try_acquire_avoiding(
+        &self,
+        context: &SelectContext<'_>,
+        avoid: &[Arc<Upstream>],
+    ) -> Option<(Selection, RequestGuard)> {
         loop {
-            let selection = self.select(context)?;
+            let selection = self.select_avoiding(context, avoid)?;
             // Lost only to a concurrent request that took the last slot.
             if let Some(guard) = selection.upstream.try_start_request() {
                 return Some((selection, guard));
@@ -1165,7 +1191,19 @@ impl Pool {
     /// reason, or if `queue_size` requests are waiting already. The caller
     /// bounds the wait (`queue_timeout`) by dropping the future.
     pub async fn acquire(&self, context: &SelectContext<'_>) -> Option<(Selection, RequestGuard)> {
-        if let Some(acquired) = self.try_acquire(context) {
+        self.acquire_avoiding(context, &[]).await
+    }
+
+    /// [`Pool::acquire`] that passes over the members with the address of
+    /// one in `avoid`, the backends a request already failed on, so a retry
+    /// goes to another backend whatever the policy. When every available
+    /// member is in `avoid`, they are picked again.
+    pub async fn acquire_avoiding(
+        &self,
+        context: &SelectContext<'_>,
+        avoid: &[Arc<Upstream>],
+    ) -> Option<(Selection, RequestGuard)> {
+        if let Some(acquired) = self.try_acquire_avoiding(context, avoid) {
             return Some(acquired);
         }
         if self.queued.fetch_add(1, Ordering::Relaxed) >= self.settings.queue_size {
@@ -1178,7 +1216,7 @@ impl Pool {
             let mut released = std::pin::pin!(self.released.notified());
             // Registered before looking, so a release in between is not lost.
             released.as_mut().enable();
-            if let Some(acquired) = self.try_acquire(context) {
+            if let Some(acquired) = self.try_acquire_avoiding(context, avoid) {
                 return Some(acquired);
             }
             if !self.is_saturated() {
@@ -1227,37 +1265,49 @@ impl Pool {
     }
 
     /// Selects with `node`; when its policy cannot decide, with its fallback.
+    /// Members `avoided` accepts are left out.
     fn choose(
         &self,
         node: Node<'_>,
         members: &Members,
         context: &SelectContext<'_>,
+        avoided: Ready<'_>,
     ) -> Option<Selection> {
         let upstreams = &members.upstreams;
+        let usable = |upstream: &Upstream| upstream.is_available() && !avoided(upstream);
+        let slow_start =
+            |pick: &dyn Fn(Ready<'_>) -> Option<Arc<Upstream>>| slow_start(&usable, pick);
         let missing = || match node.fallback {
-            Some(next) => self.choose(Node::from(next), members, context),
-            None => slow_start(|ready| pick_random(upstreams, ready)).map(Selection::plain),
+            Some(next) => self.choose(Node::from(next), members, context, avoided),
+            None => slow_start(&|ready| pick_random(upstreams, ready)).map(Selection::plain),
         };
 
-        let hash = |key: &[u8]| pick_hash(members, key, self.settings.hash_balance_factor);
+        let hash = |key: &[u8]| pick_hash(members, key, self.settings.hash_balance_factor, &usable);
 
         let picked = match node.policy {
-            Policy::Cookie => return self.select_cookie(node, members, context, missing),
-            Policy::Random => slow_start(|ready| pick_random(upstreams, ready)),
+            Policy::Cookie => {
+                return self.select_cookie(node, members, context, avoided, missing);
+            }
+            Policy::Random => slow_start(&|ready| pick_random(upstreams, ready)),
             Policy::RandomChoose => {
-                slow_start(|ready| pick_random_choose(upstreams, node.choose, ready))
+                slow_start(&|ready| pick_random_choose(upstreams, node.choose, ready))
             }
             Policy::First => {
-                slow_start(|ready| upstreams.iter().find(|upstream| ready(upstream)).cloned())
+                slow_start(&|ready| upstreams.iter().find(|upstream| ready(upstream)).cloned())
             }
-            Policy::RoundRobin => {
-                slow_start(|ready| self.rotate(upstreams, upstreams.len(), |turn| turn, ready))
-            }
-            Policy::WeightedRoundRobin => {
-                let order = &members.weighted_order;
-                slow_start(|ready| self.rotate(upstreams, order.len(), |turn| order[turn], ready))
-            }
-            Policy::LeastConn => slow_start(|ready| pick_least_conn(upstreams, ready)),
+            Policy::RoundRobin => slow_start(&|ready| self.rotate(upstreams, ready)),
+            Policy::WeightedRoundRobin => slow_start(&|ready| {
+                let weights = upstreams.iter().map(|upstream| {
+                    if upstream.weight > 0 && ready(upstream) {
+                        upstream.weight
+                    } else {
+                        0
+                    }
+                });
+                let index = members.weighted.pick(weights)?;
+                Some(Arc::clone(&upstreams[index]))
+            }),
+            Policy::LeastConn => slow_start(&|ready| pick_least_conn(upstreams, ready)),
             Policy::IpHash => hash(ip_key(context.peer_ip).as_bytes()),
             Policy::ClientIpHash => hash(ip_key(context.client_ip).as_bytes()),
             Policy::UriHash => match context.uri.and_then(Uri::path_and_query) {
@@ -1276,23 +1326,20 @@ impl Pool {
         picked.map(Selection::plain)
     }
 
-    /// First available member of a cycle of `turns` turns, starting one turn
-    /// later on every call. `member` is the index of the member of a turn.
-    fn rotate(
-        &self,
-        upstreams: &[Arc<Upstream>],
-        turns: usize,
-        member: impl Fn(usize) -> usize,
-        ready: Ready<'_>,
-    ) -> Option<Arc<Upstream>> {
-        if turns == 0 {
-            return None;
+    /// Round robin over the ready members. A turn that falls on a member
+    /// that is not ready takes the next value of the cursor, so the turns of
+    /// a member that is down are spread over all the others instead of going
+    /// to its neighbour.
+    fn rotate(&self, upstreams: &[Arc<Upstream>], ready: Ready<'_>) -> Option<Arc<Upstream>> {
+        let len = upstreams.len();
+        for _ in 0..len {
+            let upstream = &upstreams[self.cursor.fetch_add(1, Ordering::Relaxed) % len];
+            if ready(upstream) {
+                return Some(Arc::clone(upstream));
+            }
         }
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed);
-        (0..turns)
-            .map(|offset| &upstreams[member((start + offset) % turns)])
-            .find(|upstream| ready(upstream))
-            .cloned()
+        // Concurrent picks took the turns of the ready members.
+        upstreams.iter().find(|upstream| ready(upstream)).cloned()
     }
 
     fn select_cookie(
@@ -1300,6 +1347,7 @@ impl Pool {
         node: Node<'_>,
         members: &Members,
         context: &SelectContext<'_>,
+        avoided: Ready<'_>,
         missing: impl FnOnce() -> Option<Selection>,
     ) -> Option<Selection> {
         let name = node.key.unwrap_or(DEFAULT_COOKIE_NAME);
@@ -1308,7 +1356,9 @@ impl Pool {
             .headers
             .and_then(|headers| find_cookie(headers, name))
             && let Some(upstream) = members.upstreams.iter().find(|upstream| {
-                upstream.cookie.as_deref() == Some(value) && upstream.takes_sticky()
+                upstream.cookie.as_deref() == Some(value)
+                    && upstream.takes_sticky()
+                    && !avoided(upstream)
             })
         {
             return Some(Selection::plain(Arc::clone(upstream)));
@@ -1404,12 +1454,15 @@ fn ip_key(ip: IpAddr) -> String {
 /// Test of whether a member may take the request being placed.
 type Ready<'a> = &'a dyn Fn(&Upstream) -> bool;
 
-/// Runs a policy with slow start: members still ramping up are turned away
-/// at random. When that leaves no member, the policy runs again without
-/// slow start, so a pool of ramping members still answers.
-fn slow_start(pick: impl Fn(Ready<'_>) -> Option<Arc<Upstream>>) -> Option<Arc<Upstream>> {
-    pick(&|upstream| upstream.is_available() && upstream.ramp_admits())
-        .or_else(|| pick(&Upstream::is_available))
+/// Runs a policy over the `usable` members with slow start: members still
+/// ramping up are turned away at random. When that leaves no member, the
+/// policy runs again without slow start, so a pool of ramping members still
+/// answers.
+fn slow_start(
+    usable: Ready<'_>,
+    pick: &dyn Fn(Ready<'_>) -> Option<Arc<Upstream>>,
+) -> Option<Arc<Upstream>> {
+    pick(&|upstream| usable(upstream) && upstream.ramp_admits()).or_else(|| pick(usable))
 }
 
 fn pick_random(upstreams: &[Arc<Upstream>], ready: Ready<'_>) -> Option<Arc<Upstream>> {
@@ -1479,14 +1532,19 @@ fn pick_least_conn(upstreams: &[Arc<Upstream>], ready: Ready<'_>) -> Option<Arc<
 /// one, otherwise the member with the highest random weight (rendezvous
 /// hashing). When the owner is unavailable, or at the load bound of
 /// `balance_factor`, the key goes to the next member in rendezvous order.
-fn pick_hash(members: &Members, key: &[u8], balance_factor: Option<u32>) -> Option<Arc<Upstream>> {
+fn pick_hash(
+    members: &Members,
+    key: &[u8],
+    balance_factor: Option<u32>,
+    usable: Ready<'_>,
+) -> Option<Arc<Upstream>> {
     let key_hash = hash_bytes(key);
     let upstreams = &members.upstreams;
 
     // Consistent hashing with bounded loads: no backend takes more than
     // `balance_factor` percent of the average load, this request included.
     let bound = balance_factor.map(|factor| {
-        let available = upstreams.iter().filter(|upstream| upstream.is_available());
+        let available = upstreams.iter().filter(|upstream| usable(upstream));
         let (count, load) = available.fold((0, 1), |(count, load), upstream| {
             (count + 1, load + upstream.active_requests())
         });
@@ -1502,7 +1560,7 @@ fn pick_hash(members: &Members, key: &[u8], balance_factor: Option<u32>) -> Opti
             .and_then(|slot| usize::try_from(members.maglev[slot]).ok()),
     };
     if let Some(upstream) = owner.map(|index| &upstreams[index])
-        && upstream.is_available()
+        && usable(upstream)
         && fits(upstream)
     {
         return Some(Arc::clone(upstream));
@@ -1512,7 +1570,7 @@ fn pick_hash(members: &Members, key: &[u8], balance_factor: Option<u32>) -> Opti
     // move while they are read, so the bound can leave nobody.
     upstreams
         .iter()
-        .filter(|upstream| upstream.is_available())
+        .filter(|upstream| usable(upstream))
         .max_by_key(|upstream| (fits(upstream), mix(key_hash ^ mix(upstream.address_hash))))
         .cloned()
 }
@@ -1573,42 +1631,42 @@ fn mix(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-/// Nginx style smooth weighted round robin. Weights `[5, 1, 1]` produce
-/// `[a, a, b, a, c, a, a]` instead of `[a, a, a, a, a, b, c]`.
-/// Nginx style smooth weighted round robin: one cycle of picks, as indexes
-/// into `weights`, where index `i` appears `weights[i] / gcd` times and the
-/// picks of each index are spread over the cycle. Empty when every weight is
-/// zero.
-#[must_use]
-pub fn smooth_weighted_order(weights: &[u32]) -> Vec<usize> {
-    let divisor = weights.iter().copied().fold(0, gcd).max(1);
-    let weights: Vec<i64> = weights
-        .iter()
-        .map(|weight| i64::from(weight / divisor))
-        .collect();
-    let total: i64 = weights.iter().sum();
-
-    let mut current = vec![0_i64; weights.len()];
-    let mut order = Vec::with_capacity(usize::try_from(total).unwrap_or_default());
-
-    for _ in 0..total {
-        for (value, weight) in current.iter_mut().zip(&weights) {
-            *value += weight;
-        }
-        let (best, _) = current
-            .iter()
-            .enumerate()
-            .max_by_key(|(index, value)| (**value, std::cmp::Reverse(*index)))
-            .expect("total > 0 means at least one member");
-        current[best] -= total;
-        order.push(best);
-    }
-
-    order
+/// Nginx style smooth weighted round robin. Weights `[5, 1, 1]` give the
+/// picks `a, a, b, a, c, a, a` instead of `a, a, a, a, a, b, c`, and over
+/// `sum(weights)` picks among the same members each one is picked exactly
+/// its weight in times. A pick costs O(members) whatever the weights.
+#[derive(Debug, Default)]
+pub struct SmoothWeighted {
+    /// Current weight of each member.
+    current: Mutex<Vec<i64>>,
 }
 
-fn gcd(a: u32, b: u32) -> u32 {
-    if b == 0 { a } else { gcd(b, a % b) }
+impl SmoothWeighted {
+    /// Next pick, as an index into `weights`. A weight of zero leaves the
+    /// member out of this pick: it keeps its current weight, so the share of
+    /// a member that is down goes to the others in proportion to their
+    /// weights. `None` when every weight is zero.
+    pub fn pick(&self, weights: impl IntoIterator<Item = u32>) -> Option<usize> {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut total = 0_i64;
+        let mut best: Option<usize> = None;
+        for (index, weight) in weights.into_iter().enumerate() {
+            if index == current.len() {
+                current.push(0);
+            }
+            if weight == 0 {
+                continue;
+            }
+            current[index] += i64::from(weight);
+            total += i64::from(weight);
+            if best.is_none_or(|best| current[index] > current[best]) {
+                best = Some(index);
+            }
+        }
+        let best = best?;
+        current[best] -= total;
+        Some(best)
+    }
 }
 
 #[cfg(test)]
@@ -1780,6 +1838,96 @@ mod tests {
         let pool = Pool::new("t", &group(Policy::RoundRobin, &[("a:1", 9), ("b:1", 1)])).unwrap();
         let picks: Vec<String> = (0..4).map(|_| pick(&pool, &context())).collect();
         assert_eq!(picks, ["a:1", "b:1", "a:1", "b:1"]);
+    }
+
+    /// Picks of each member over `picks` selections.
+    fn shares(pool: &Pool, picks: usize) -> HashMap<String, usize> {
+        let mut shares = HashMap::new();
+        for _ in 0..picks {
+            *shares.entry(pick(pool, &context())).or_default() += 1;
+        }
+        shares
+    }
+
+    #[test]
+    fn huge_weights_cost_nothing() {
+        let pool = Pool::new(
+            "t",
+            &group(
+                Policy::WeightedRoundRobin,
+                &[("a:1", 4_000_000_000), ("b:1", 3_999_999_999)],
+            ),
+        )
+        .unwrap();
+        let picks: Vec<String> = (0..4).map(|_| pick(&pool, &context())).collect();
+        assert_eq!(picks, ["a:1", "b:1", "a:1", "b:1"]);
+        pool.add(Backend {
+            address: "c:1".into(),
+            weight: u32::MAX,
+        })
+        .unwrap();
+        let shares = shares(&pool, 3000);
+        assert!((1000..1400).contains(&shares["c:1"]), "{shares:?}");
+    }
+
+    #[test]
+    fn a_drained_member_shares_its_turns_with_every_other() {
+        for (policy, weights, expected) in [
+            (Policy::RoundRobin, [1, 1, 1], [15, 15]),
+            (Policy::WeightedRoundRobin, [2, 1, 1], [15, 15]),
+            (Policy::WeightedRoundRobin, [3, 1, 2], [10, 20]),
+        ] {
+            let pool = Pool::new(
+                "t",
+                &group(
+                    policy,
+                    &[
+                        ("a:1", weights[0]),
+                        ("b:1", weights[1]),
+                        ("c:1", weights[2]),
+                    ],
+                ),
+            )
+            .unwrap();
+            pool.set_state("a:1", BackendState::Drain);
+            let shares = shares(&pool, 30);
+            assert_eq!([shares["b:1"], shares["c:1"]], expected, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn avoided_members_are_passed_over_until_none_is_left() {
+        let context = context();
+        let address = |acquired: Option<(Selection, RequestGuard)>| {
+            acquired.unwrap().0.upstream.address.clone()
+        };
+        for policy in [
+            Policy::First,
+            Policy::RoundRobin,
+            Policy::WeightedRoundRobin,
+            Policy::IpHash,
+            Policy::Cookie,
+        ] {
+            let pool = Pool::new("t", &group(policy, &[("a:1", 1), ("b:1", 1)])).unwrap();
+            let [a, b] = [0, 1].map(|index| Arc::clone(&pool.upstreams()[index]));
+            for _ in 0..4 {
+                assert_eq!(
+                    address(pool.try_acquire_avoiding(&context, std::slice::from_ref(&a))),
+                    "b:1",
+                    "{policy:?}"
+                );
+                assert_eq!(
+                    address(pool.try_acquire_avoiding(&context, std::slice::from_ref(&b))),
+                    "a:1",
+                    "{policy:?}"
+                );
+            }
+            // Every member tried: any of them again.
+            assert!(
+                pool.try_acquire_avoiding(&context, &[a, b]).is_some(),
+                "{policy:?}"
+            );
+        }
     }
 
     #[test]
@@ -2462,6 +2610,18 @@ mod tests {
         first.record_response(200, fast);
         assert_eq!(first.circuit(), Some(CircuitState::Closed));
         assert_eq!(selected(&pool), "10.0.0.1:80");
+    }
+
+    #[test]
+    fn breaker_open_for_ever_does_not_overflow() {
+        let mut settings = breaker(Some(0.5), None);
+        settings.open_duration = Duration::MAX;
+        let (pool, first) = breaker_pool(settings);
+        for _ in 0..4 {
+            first.record_failure();
+        }
+        assert_eq!(first.circuit(), Some(CircuitState::Open));
+        assert_eq!(selected(&pool), "10.0.0.2:80");
     }
 
     #[test]

@@ -26,62 +26,58 @@ pub(crate) struct Header {
     /// unix or unspecified addresses).
     pub(crate) source: Option<SocketAddr>,
 
+    /// Address the client connected to, `None` when `source` is.
+    pub(crate) destination: Option<SocketAddr>,
+
     /// Length of the header in bytes.
     pub(crate) len: usize,
 }
 
 /// Builds a header announcing a connection from `source` to `destination`.
+/// When only one of them is IPv6, the other one is sent as an IPv4-mapped
+/// IPv6 address, as HAProxy does, so the client address is never lost.
 pub(crate) fn header(
     version: ProxyProtocol,
     source: SocketAddr,
     destination: SocketAddr,
 ) -> Vec<u8> {
-    let (source_ip, destination_ip) = (source.ip().to_canonical(), destination.ip().to_canonical());
+    let v6 = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    let addresses = match (source.ip().to_canonical(), destination.ip().to_canonical()) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => (IpAddr::V4(src), IpAddr::V4(dst)),
+        (src, dst) => (IpAddr::V6(v6(src)), IpAddr::V6(v6(dst))),
+    };
 
     match version {
         ProxyProtocol::V1 => {
-            let line = match (source_ip, destination_ip) {
-                (IpAddr::V4(src), IpAddr::V4(dst)) => {
-                    format!(
-                        "PROXY TCP4 {src} {dst} {} {}\r\n",
-                        source.port(),
-                        destination.port()
-                    )
-                }
-                (IpAddr::V6(src), IpAddr::V6(dst)) => {
-                    format!(
-                        "PROXY TCP6 {src} {dst} {} {}\r\n",
-                        source.port(),
-                        destination.port()
-                    )
-                }
-                _ => String::from("PROXY UNKNOWN\r\n"),
-            };
-            line.into_bytes()
+            let (src, dst) = addresses;
+            let family = if src.is_ipv4() { "TCP4" } else { "TCP6" };
+            format!(
+                "PROXY {family} {src} {dst} {} {}\r\n",
+                source.port(),
+                destination.port()
+            )
+            .into_bytes()
         }
         ProxyProtocol::V2 => {
             let mut header = V2_SIGNATURE.to_vec();
             // Version 2, PROXY command.
             header.push(0x21);
 
-            match (source_ip, destination_ip) {
+            match addresses {
                 (IpAddr::V4(src), IpAddr::V4(dst)) => {
                     header.push(0x11);
                     header.extend_from_slice(&12_u16.to_be_bytes());
                     header.extend_from_slice(&src.octets());
                     header.extend_from_slice(&dst.octets());
                 }
-                (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                (src, dst) => {
                     header.push(0x21);
                     header.extend_from_slice(&36_u16.to_be_bytes());
-                    header.extend_from_slice(&src.octets());
-                    header.extend_from_slice(&dst.octets());
-                }
-                _ => {
-                    // Mixed families: UNSPEC, no address block.
-                    header.push(0x00);
-                    header.extend_from_slice(&0_u16.to_be_bytes());
-                    return header;
+                    header.extend_from_slice(&v6(src).octets());
+                    header.extend_from_slice(&v6(dst).octets());
                 }
             }
 
@@ -148,8 +144,8 @@ fn parse_v1(bytes: &[u8]) -> Result<Option<Header>, &'static str> {
     let line = std::str::from_utf8(line).map_err(|_| "PROXY v1 header is not text")?;
     let fields: Vec<&str> = line.split(' ').collect();
 
-    let source = match fields.as_slice() {
-        ["PROXY", "UNKNOWN", ..] => None,
+    let (source, destination) = match fields.as_slice() {
+        ["PROXY", "UNKNOWN", ..] => (None, None),
         [
             "PROXY",
             family @ ("TCP4" | "TCP6"),
@@ -167,13 +163,14 @@ fn parse_v1(bytes: &[u8]) -> Result<Option<Header>, &'static str> {
                 let port: u16 = port.parse().map_err(|_| "invalid PROXY v1 port")?;
                 Ok(SocketAddr::new(ip, port))
             };
-            address(destination, destination_port)?;
-            Some(address(source, source_port)?)
+            let destination = address(destination, destination_port)?;
+            (Some(address(source, source_port)?), Some(destination))
         }
         _ => return Err("malformed PROXY v1 header"),
     };
     Ok(Some(Header {
         source,
+        destination,
         len: end + 2,
     }))
 }
@@ -191,29 +188,38 @@ fn parse_v2(bytes: &[u8]) -> Result<Option<Header>, &'static str> {
         return Ok(None);
     };
 
-    let source = match version_command & 0x0f {
+    let socket =
+        |ip: IpAddr, [high, low]: [u8; 2]| SocketAddr::new(ip, u16::from_be_bytes([high, low]));
+    let (source, destination) = match version_command & 0x0f {
         // LOCAL: health checks of the proxy itself, keep the real peer.
-        0x0 => None,
+        0x0 => (None, None),
         0x1 => match family >> 4 {
             // UNSPEC and unix sockets: no usable client address.
-            0x0 | 0x3 => None,
+            0x0 | 0x3 => (None, None),
             0x1 => {
-                let Some(&[a, b, c, d, _, _, _, _, high, low, _, _]) = addresses.first_chunk()
+                let Some(&[a, b, c, d, e, f, g, h, sh, sl, dh, dl]) = addresses.first_chunk()
                 else {
                     return Err("PROXY v2 IPv4 address block too short");
                 };
-                let ip = Ipv4Addr::new(a, b, c, d);
-                Some(SocketAddr::new(ip.into(), u16::from_be_bytes([high, low])))
+                (
+                    Some(socket(Ipv4Addr::new(a, b, c, d).into(), [sh, sl])),
+                    Some(socket(Ipv4Addr::new(e, f, g, h).into(), [dh, dl])),
+                )
             }
             0x2 => {
-                let Some((&ip, rest)) = addresses.split_first_chunk::<16>() else {
+                let Some((&src, rest)) = addresses.split_first_chunk::<16>() else {
                     return Err("PROXY v2 IPv6 address block too short");
                 };
-                let Some(&[high, low]) = rest.get(16..).and_then(<[u8]>::first_chunk) else {
+                let Some((&dst, rest)) = rest.split_first_chunk::<16>() else {
                     return Err("PROXY v2 IPv6 address block too short");
                 };
-                let ip = Ipv6Addr::from(ip);
-                Some(SocketAddr::new(ip.into(), u16::from_be_bytes([high, low])))
+                let Some(&[sh, sl, dh, dl]) = rest.first_chunk() else {
+                    return Err("PROXY v2 IPv6 address block too short");
+                };
+                (
+                    Some(socket(Ipv6Addr::from(src).into(), [sh, sl])),
+                    Some(socket(Ipv6Addr::from(dst).into(), [dh, dl])),
+                )
             }
             _ => return Err("unsupported PROXY v2 address family"),
         },
@@ -221,6 +227,7 @@ fn parse_v2(bytes: &[u8]) -> Result<Option<Header>, &'static str> {
     };
     Ok(Some(Header {
         source,
+        destination,
         len: 16 + len,
     }))
 }
@@ -273,10 +280,47 @@ mod tests {
                     parse(&bytes),
                     Ok(Some(Header {
                         source: Some(address(source)),
+                        destination: Some(address(destination)),
                         len
                     })),
                     "{version:?} {source}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_families_are_sent_as_ipv6() {
+        for (source, destination, mapped_source, mapped_destination) in [
+            (
+                "[2001:db8::1]:5000",
+                "198.51.100.1:443",
+                "[2001:db8::1]:5000",
+                "[::ffff:198.51.100.1]:443",
+            ),
+            (
+                "192.0.2.1:5000",
+                "[2001:db8::2]:443",
+                "[::ffff:192.0.2.1]:5000",
+                "[2001:db8::2]:443",
+            ),
+        ] {
+            let v1 = header(ProxyProtocol::V1, address(source), address(destination));
+            let expected = format!(
+                "PROXY TCP6 {} {} 5000 443\r\n",
+                address(mapped_source).ip(),
+                address(mapped_destination).ip()
+            );
+            assert_eq!(String::from_utf8(v1).unwrap(), expected);
+
+            let v2 = header(ProxyProtocol::V2, address(source), address(destination));
+            assert_eq!(&v2[12..16], &[0x21, 0x21, 0, 36], "{source}");
+            assert_eq!(v2.len(), 16 + 36);
+
+            for bytes in [expected.into_bytes(), v2] {
+                let parsed = parse(&bytes).unwrap().unwrap();
+                assert_eq!(parsed.source, Some(address(mapped_source)));
+                assert_eq!(parsed.destination, Some(address(mapped_destination)));
             }
         }
     }
@@ -287,6 +331,7 @@ mod tests {
             parse(b"PROXY UNKNOWN\r\nrest"),
             Ok(Some(Header {
                 source: None,
+                destination: None,
                 len: 15
             }))
         );
@@ -320,6 +365,7 @@ mod tests {
             parse(&local),
             Ok(Some(Header {
                 source: None,
+                destination: None,
                 len: 19
             }))
         );
@@ -342,6 +388,7 @@ mod tests {
             parse(&with_family(0x21, 0x11, &block)),
             Ok(Some(Header {
                 source: Some(address("10.0.0.1:80")),
+                destination: Some(address("10.0.0.2:443")),
                 len: 16 + 16
             }))
         );

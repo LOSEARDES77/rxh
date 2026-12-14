@@ -3,13 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use regex::Regex;
 use rxh_core::config::{
     Action, Config, ConfigError, Forward, Protocol, Server as ServerConfig, UpstreamGroup,
 };
-use rxh_core::pool::{self, Pool};
+use rxh_core::pool::{Pool, SmoothWeighted};
 use tokio::task::JoinSet;
 
 use crate::admin_guard::AdminGuard;
@@ -128,6 +127,12 @@ impl Registry {
             for (pattern_index, pattern) in &server.entries() {
                 if let Action::Forward(Forward::Inline(group)) = &pattern.action {
                     let name = Self::inline_name(server_index, server, pattern_index);
+                    if config.upstreams.contains_key(&name) {
+                        return Err(invalid(format!(
+                            "upstream {name}: the name is taken by an inline forward pool, \
+                             rename the upstream"
+                        )));
+                    }
                     let pool = pool_for(&name, group)?;
                     groups.insert(name, Arc::new(Group::new(pool, runtimes, guard.clone())?));
                 }
@@ -186,11 +191,10 @@ impl Registry {
                 for target in targets {
                     groups.push(lookup(&target.pool)?);
                 }
-                let weights: Vec<u32> = targets.iter().map(|target| target.weight).collect();
                 Ok(Split {
                     groups,
-                    order: pool::smooth_weighted_order(&weights),
-                    cursor: AtomicUsize::new(0),
+                    weights: targets.iter().map(|target| target.weight).collect(),
+                    weighted: SmoothWeighted::default(),
                 })
             }
         }
@@ -263,34 +267,45 @@ impl Registry {
 #[derive(Debug)]
 pub(crate) struct Split {
     groups: Vec<Arc<Group>>,
-    /// Smooth weighted round robin cycle, as indexes into `groups`.
-    order: Vec<usize>,
-    cursor: AtomicUsize,
+    /// Weight of each group.
+    weights: Vec<u32>,
+    weighted: SmoothWeighted,
 }
 
 impl Split {
     fn single(group: Arc<Group>) -> Self {
         Self {
             groups: vec![group],
-            order: vec![0],
-            cursor: AtomicUsize::new(0),
+            weights: vec![1],
+            weighted: SmoothWeighted::default(),
         }
     }
 
-    /// Group for the next request or connection. The weighted turn goes to
-    /// the next group of the cycle with an available member, so a canary
-    /// whose members are all down sends its share to the other pools; when
-    /// none has one, the turn's group answers (with its usual error).
+    /// Group for the next request or connection, by smooth weighted round
+    /// robin over the groups with an available member, so a canary whose
+    /// members are all down sends its share to the other pools; when none
+    /// has one, over all of them (the group answers with its usual error).
     pub(crate) fn pick(&self) -> &Arc<Group> {
         if let [group] = self.groups.as_slice() {
             return group;
         }
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed);
-        let turn = |offset: usize| &self.groups[self.order[(start + offset) % self.order.len()]];
-        (0..self.order.len())
-            .map(turn)
-            .find(|group| group.pool.is_available())
-            .unwrap_or_else(|| turn(0))
+        let available = self
+            .groups
+            .iter()
+            .zip(&self.weights)
+            .map(|(group, weight)| {
+                if group.pool.is_available() {
+                    *weight
+                } else {
+                    0
+                }
+            });
+        let index = self
+            .weighted
+            .pick(available)
+            .or_else(|| self.weighted.pick(self.weights.iter().copied()))
+            .unwrap_or_default();
+        &self.groups[index]
     }
 }
 
@@ -301,6 +316,46 @@ fn invalid(message: String) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_with_huge_weights_follows_them() {
+        let config = Config::from_toml(
+            "[upstream.a]\nbackends = [\"10.0.0.1:80\"]\n\
+             [upstream.b]\nbackends = [\"10.0.0.2:80\"]\n\
+             [[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\n\
+             forward = [{ pool = \"a\", weight = 4000000000 }, \
+             { pool = \"b\", weight = 1000000000 }]\n",
+        )
+        .unwrap();
+        let registry = Registry::build(&config).unwrap();
+        let server = &config.servers[0];
+        let Action::Forward(forward) = &server.entries()[0].1.action else {
+            panic!("the server forwards");
+        };
+        let split = registry.resolve(forward, 0, server, 0).unwrap();
+        let picks: Vec<&str> = (0..5).map(|_| split.pick().pool.name()).collect();
+        assert_eq!(picks, ["a", "a", "b", "a", "a"]);
+
+        // A pool without an available member gives its share to the others.
+        registry
+            .get("a")
+            .unwrap()
+            .pool
+            .set_state("10.0.0.1:80", rxh_core::pool::BackendState::Drain);
+        assert!((0..10).all(|_| split.pick().pool.name() == "b"));
+    }
+
+    #[test]
+    fn inline_pool_named_like_an_upstream_is_rejected() {
+        let config = Config::from_toml(
+            "[upstream.\"web#0\"]\nbackends = [\"10.0.0.1:80\"]\n\
+             [[server]]\nname = \"web\"\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\n\
+             forward = \"10.0.0.2:80\"\n",
+        )
+        .unwrap();
+        let err = Registry::build(&config).unwrap_err().to_string();
+        assert!(err.contains("web#0"), "{err}");
+    }
 
     #[test]
     fn rebuilt_registry_inherits_dynamic_members_by_name() {

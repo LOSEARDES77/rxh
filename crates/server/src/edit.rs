@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use rxh_core::config::{Config, Policy};
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value, value};
+use toml_edit::{
+    Array, ArrayOfTables, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value, value,
+};
 
 /// New pool definition.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -126,7 +128,7 @@ impl ConfigFile {
         self.document
             .get("upstream")
             .and_then(|upstreams| upstreams.get(name))
-            .is_some_and(Item::is_table)
+            .is_some_and(Item::is_table_like)
     }
 
     /// Entries of the top level `include` list.
@@ -157,11 +159,11 @@ impl ConfigFile {
         Ok(())
     }
 
-    fn pool_mut(&mut self, pool: &str) -> Result<&mut Table, String> {
+    fn pool_mut(&mut self, pool: &str) -> Result<&mut dyn TableLike, String> {
         self.document
             .get_mut("upstream")
             .and_then(|upstreams| upstreams.get_mut(pool))
-            .and_then(Item::as_table_mut)
+            .and_then(Item::as_table_like_mut)
             .ok_or_else(|| {
                 format!(
                     "pool {pool} is not defined in {}; create it with `rxh pool add {pool}`",
@@ -206,12 +208,15 @@ impl ConfigFile {
     pub fn remove_backend(&mut self, pool: &str, address: &str) -> Result<(), String> {
         let table = self.pool_mut(pool)?;
         for key in ["backends", "to"] {
-            if let Some(backends) = table.get_mut(key).and_then(Item::as_array_mut) {
-                let before = backends.len();
-                backends.retain(|backend| backend_address(backend) != Some(address));
-                if backends.len() != before {
-                    return Ok(());
-                }
+            let Some(backends) = table.get_mut(key).and_then(Item::as_array_mut) else {
+                continue;
+            };
+            let found = backends
+                .iter()
+                .position(|backend| backend_address(backend) == Some(address));
+            if let Some(index) = found {
+                remove_line(backends, index);
+                return Ok(());
             }
         }
         Err(format!("{address} is not in pool {pool}"))
@@ -529,6 +534,42 @@ fn strings(values: &[String]) -> Item {
     }
 }
 
+/// Removes element `index` of `array` with the comment at the end of its
+/// line, which toml_edit keeps in the prefix of the next element, or in the
+/// trailing text of the array after the last one.
+fn remove_line(array: &mut Array, index: usize) {
+    let text = |raw: Option<&RawString>| {
+        raw.and_then(RawString::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let removed = text(array.remove(index).decor().prefix());
+    // An element that shares its line with the previous one leaves the
+    // layout alone.
+    let Some(line_start) = removed.rfind('\n') else {
+        return;
+    };
+    match array.get_mut(index) {
+        Some(next) => {
+            let prefix = text(next.decor().prefix());
+            let joined = match prefix.find('\n') {
+                Some(line_end) => format!("{}{}", &removed[..=line_start], &prefix[line_end + 1..]),
+                // The next element was on the line of the removed one: it
+                // takes its place.
+                None => removed,
+            };
+            next.decor_mut().set_prefix(joined);
+        }
+        None => {
+            let trailing = text(Some(array.trailing()));
+            if let Some(line_end) = trailing.find('\n') {
+                let joined = format!("{}{}", &removed[..=line_start], &trailing[line_end + 1..]);
+                array.set_trailing(joined);
+            }
+        }
+    }
+}
+
 fn backend_address(backend: &Value) -> Option<&str> {
     match backend {
         Value::String(address) => Some(address.value()),
@@ -799,6 +840,50 @@ forward = "@api"
         assert!(file.remove_backend("api", "127.0.0.1:8082").is_err());
         let config = Config::from_toml(&file.document.to_string()).unwrap();
         assert_eq!(config.upstreams["api"].backends.len(), 2);
+    }
+
+    #[test]
+    fn removed_backends_take_their_comment_along() {
+        let mut file = ConfigFile::from_text(
+            "[upstream.api]\n\
+             backends = [\n  \"127.0.0.1:39011\", # first\n  # spare: \"127.0.0.1:39019\",\n  \
+             \"127.0.0.1:39012\", # second\n  \"127.0.0.1:39013\", # last\n]\n\
+             [upstream.flat]\nbackends = [\"a:1\", \"b:1\", \"c:1\"]\n",
+        );
+        file.remove_backend("api", "127.0.0.1:39011").unwrap();
+        file.remove_backend("api", "127.0.0.1:39013").unwrap();
+        file.remove_backend("flat", "b:1").unwrap();
+        assert_eq!(
+            file.document.to_string(),
+            "[upstream.api]\n\
+             backends = [\n  # spare: \"127.0.0.1:39019\",\n  \"127.0.0.1:39012\", # second\n]\n\
+             [upstream.flat]\nbackends = [\"a:1\", \"c:1\"]\n"
+        );
+        file.remove_backend("api", "127.0.0.1:39012").unwrap();
+        assert_eq!(
+            file.document.to_string(),
+            "[upstream.api]\n\
+             backends = [\n  # spare: \"127.0.0.1:39019\",\n]\n\
+             [upstream.flat]\nbackends = [\"a:1\", \"c:1\"]\n"
+        );
+    }
+
+    #[test]
+    fn inline_table_pools_are_edited_in_place() {
+        let mut file = ConfigFile::from_text(
+            "upstream.inl = { backends = [\"127.0.0.1:1\"] }\n\
+             upstream.dot.backends = [\"127.0.0.1:2\"]\n",
+        );
+        assert!(file.defines_pool("inl") && file.defines_pool("dot"));
+        file.add_backend("inl", "127.0.0.1:3", 2).unwrap();
+        file.add_backend("dot", "127.0.0.1:4", 1).unwrap();
+        file.remove_backend("inl", "127.0.0.1:1").unwrap();
+        assert_eq!(
+            file.document.to_string(),
+            "upstream.inl = { backends = [{ address = \"127.0.0.1:3\", weight = 2 }] }\n\
+             upstream.dot.backends = [\"127.0.0.1:2\", \"127.0.0.1:4\"]\n"
+        );
+        assert!(file.add_pool("inl", &pool_spec("127.0.0.1:5")).is_err());
     }
 
     #[test]

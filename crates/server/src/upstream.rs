@@ -28,6 +28,23 @@ pub(crate) async fn connect_with_retries<T, F, Fut>(
     pool: &Pool,
     context: &SelectContext<'_>,
     retry_permit: &mut Option<RetryPermit>,
+    connect: F,
+) -> Result<(Selection, RequestGuard, T), DialError>
+where
+    F: FnMut(Arc<Upstream>) -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    connect_avoiding(pool, context, retry_permit, &mut Vec::new(), connect).await
+}
+
+/// [`connect_with_retries`] that passes over the backends in `tried`, as
+/// long as another one is available, and adds the backends it fails to
+/// connect to. A retry thus goes to another backend whatever the policy.
+pub(crate) async fn connect_avoiding<T, F, Fut>(
+    pool: &Pool,
+    context: &SelectContext<'_>,
+    retry_permit: &mut Option<RetryPermit>,
+    tried: &mut Vec<Arc<Upstream>>,
     mut connect: F,
 ) -> Result<(Selection, RequestGuard, T), DialError>
 where
@@ -39,9 +56,8 @@ where
     let mut attempts = 0;
 
     loop {
-        let Ok(acquired) =
-            tokio::time::timeout(settings.queue_timeout, pool.acquire(context)).await
-        else {
+        let acquire = pool.acquire_avoiding(context, tried);
+        let Ok(acquired) = tokio::time::timeout(settings.queue_timeout, acquire).await else {
             eprintln!(
                 "{} => no backend below max_connections within {:?}",
                 pool.name(),
@@ -59,6 +75,7 @@ where
                         pool.name(),
                         selection.upstream.address()
                     );
+                    tried.push(selection.upstream);
                     DialError::Connect(err)
                 }
             },
@@ -67,7 +84,10 @@ where
 
         attempts += 1;
         let retry = match settings.try_duration {
-            Some(limit) => started.elapsed() + settings.try_interval < limit,
+            Some(limit) => started
+                .elapsed()
+                .checked_add(settings.try_interval)
+                .is_some_and(|next| next < limit),
             None => attempts <= settings.retries,
         };
         if !retry || !pool.allow_retry(retry_permit) {

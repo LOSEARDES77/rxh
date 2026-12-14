@@ -165,11 +165,17 @@ async fn tcp_connections_count_as_successes_and_refused_ones_open_the_breaker() 
     served.await.unwrap();
     assert_eq!(upstreams[0].circuit(), Some(CircuitState::Closed));
 
-    // The next connection is retried on the dead backend until half of its
-    // six connections failed; from then on it is left alone.
-    for _ in 0..4 {
+    // Each next connection fails on the dead backend once and is retried on
+    // the other one, until half of its six connections failed; from then on
+    // it is left alone.
+    for state in [
+        CircuitState::Closed,
+        CircuitState::Closed,
+        CircuitState::Open,
+        CircuitState::Open,
+    ] {
         assert_eq!(tcp_reply(proxies[0]).await, "alive:x");
-        assert_eq!(upstreams[0].circuit(), Some(CircuitState::Open));
+        assert_eq!(upstreams[0].circuit(), Some(state));
     }
     assert_eq!(upstreams[0].total_failures(), 3);
     assert_eq!(upstreams[1].circuit(), Some(CircuitState::Closed));

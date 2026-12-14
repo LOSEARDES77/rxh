@@ -2,7 +2,8 @@
 //!
 //! Durations in the configuration file use the same syntax as Caddy and Go:
 //! a sequence of decimal numbers, each one followed by a unit (`ns`, `us`,
-//! `ms`, `s`, `m`, `h`, `d`). A bare integer is read as seconds.
+//! `ms`, `s`, `m`, `h`, `d`). A bare integer is read as seconds. Longer
+//! durations than [`MAX`], 100 years, are read as [`MAX`].
 
 use std::borrow::Cow;
 use std::fmt;
@@ -11,6 +12,10 @@ use std::time::Duration;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de;
 use serde::{Deserialize, Deserializer, Serializer};
+
+/// Longest duration: 100 years. Longer ones are cut to it when parsed, so
+/// adding any parsed duration to the current time cannot overflow.
+pub const MAX: Duration = Duration::from_secs(100 * 365 * 86_400);
 
 /// Error returned when a duration string cannot be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +33,8 @@ impl fmt::Display for ParseDurationError {
 
 impl std::error::Error for ParseDurationError {}
 
-/// Parses a duration like `1m30s`. A plain number means seconds.
+/// Parses a duration like `1m30s`. A plain number means seconds. Durations
+/// over [`MAX`] are cut to it.
 pub fn parse(input: &str) -> Result<Duration, ParseDurationError> {
     let error = || ParseDurationError(input.to_owned());
     let text = input.trim();
@@ -38,7 +44,7 @@ pub fn parse(input: &str) -> Result<Duration, ParseDurationError> {
     }
 
     if let Ok(seconds) = text.parse::<u64>() {
-        return Ok(Duration::from_secs(seconds));
+        return Ok(Duration::from_secs(seconds).min(MAX));
     }
 
     let mut total = Duration::ZERO;
@@ -69,10 +75,10 @@ pub fn parse(input: &str) -> Result<Duration, ParseDurationError> {
         };
         rest = &rest[unit_len..];
 
-        total += Duration::from_nanos((value * nanos_per_unit) as u64);
+        total = total.saturating_add(Duration::from_nanos((value * nanos_per_unit) as u64));
     }
 
-    Ok(total)
+    Ok(total.min(MAX))
 }
 
 /// Formats a duration with the largest exact unit, for example `250ms` or `30s`.
@@ -102,7 +108,8 @@ pub fn serialize<S: Serializer>(duration: &Duration, serializer: S) -> Result<S:
     serializer.serialize_str(&format(*duration))
 }
 
-/// Deserializes a [`Duration`] from a string such as `5s` or from seconds.
+/// Deserializes a [`Duration`] from a string such as `5s` or from seconds,
+/// cut to [`MAX`].
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -112,7 +119,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duratio
     }
 
     match Raw::deserialize(deserializer)? {
-        Raw::Seconds(seconds) => Ok(Duration::from_secs(seconds)),
+        Raw::Seconds(seconds) => Ok(Duration::from_secs(seconds).min(MAX)),
         Raw::Text(text) => parse(&text).map_err(de::Error::custom),
     }
 }
@@ -182,6 +189,28 @@ mod tests {
         assert!(parse("").is_err());
         assert!(parse("5x").is_err());
         assert!(parse("ms").is_err());
+    }
+
+    #[test]
+    fn long_durations_are_cut_to_100_years() {
+        assert_eq!(MAX, Duration::from_secs(3_153_600_000));
+        for text in [
+            "18446744073709551615",
+            "36501d",
+            "1000000000000h",
+            "99999999999999d",
+        ] {
+            assert_eq!(parse(text), Ok(MAX), "{text}");
+        }
+        assert_eq!(parse("36500d"), Ok(MAX));
+        assert_eq!(parse("36499d"), Ok(Duration::from_secs(36_499 * 86_400)));
+
+        #[derive(Deserialize)]
+        struct Field(#[serde(deserialize_with = "deserialize")] Duration);
+        let Field(seconds) = serde_json::from_str("18446744073709551615").unwrap();
+        assert_eq!(seconds, MAX);
+        let Field(text) = serde_json::from_str("\"18446744073709551615s\"").unwrap();
+        assert_eq!(text, MAX);
     }
 
     #[test]

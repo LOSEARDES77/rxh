@@ -3,7 +3,7 @@
 
 #![no_main]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -66,9 +66,13 @@ fn round_trip(v2: bool, source: SocketAddr, destination: SocketAddr, trailer: &[
     let len = bytes.len();
     bytes.extend_from_slice(trailer);
 
+    // Mixed families are sent as IPv6, the IPv4 side mapped.
     let (source_ip, destination_ip) = (source.ip().to_canonical(), destination.ip().to_canonical());
-    let expected = (source_ip.is_ipv4() == destination_ip.is_ipv4())
-        .then(|| SocketAddr::new(source_ip, source.port()));
+    let source_ip = match source_ip {
+        IpAddr::V4(ip) if destination_ip.is_ipv6() => IpAddr::V6(ip.to_ipv6_mapped()),
+        ip => ip,
+    };
+    let expected = Some(SocketAddr::new(source_ip, source.port()));
     assert_eq!(
         fuzzing::proxy_protocol_parse(&bytes),
         Ok(Some((expected, len))),
