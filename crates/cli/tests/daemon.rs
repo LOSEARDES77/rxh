@@ -558,6 +558,57 @@ async fn includes_are_edited_in_the_file_that_defines_them() {
     assert!(!included.contains("[[server]]"), "{included}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_the_daemon_cannot_run_leaves_the_files_as_they_were() {
+    let web_backend = backend("web").await;
+    let (admin, web) = (free_address(), free_address());
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let busy = busy.local_addr().map(|address| (busy, address));
+    let (_squatter, busy) = busy.expect("address");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let main = format!(
+        "# Kept as typed.\n[admin]\nlisten   = \"{admin}\"\n\n\
+         [[server]]\nname = \"web\"\nlisten = \"{web}\"\nforward = \"{web_backend}\"\n"
+    );
+    std::fs::write(dir.join("rxh.toml"), &main).expect("write");
+    let _daemon = start_daemon(dir);
+    wait_for_body(web, "web").await;
+
+    let (busy, to) = (busy.to_string(), web_backend.to_string());
+    let add = ["service", "add", "--listen", &busy, "--to", &to];
+    for file in [&[][..], &["--file", "extra.toml"]] {
+        let stderr = assert_failure(&rxh(dir, admin, &[&add[..], file].concat()));
+        assert!(stderr.contains("cannot listen on"), "{stderr}");
+        assert!(stderr.contains("not saved"), "{stderr}");
+        let now = std::fs::read_to_string(dir.join("rxh.toml")).expect("read");
+        assert_eq!(now, main);
+        assert!(!dir.join("extra.toml").exists());
+        assert_eq!(try_get(web).await.as_deref(), Some("web"));
+    }
+
+    // One that works is saved and running when the command ends.
+    let free = free_address();
+    let free_text = free.to_string();
+    let add = ["service", "add", "--listen", &free_text, "--to", &to];
+    let stdout = assert_success(&rxh(dir, admin, &add));
+    assert!(stdout.contains("Daemon reloaded"), "{stdout}");
+    assert_eq!(try_get(free).await.as_deref(), Some("web"));
+}
+
+#[test]
+fn a_reload_without_an_answer_is_not_called_rejected() {
+    // Accepts connections, in its backlog, and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let admin = silent.local_addr().expect("address");
+    let directory = tempfile::tempdir().expect("temp dir");
+
+    let stderr = assert_failure(&rxh(directory.path(), admin, &["reload"]));
+
+    assert!(stderr.contains("the result is unknown"), "{stderr}");
+    assert!(!stderr.contains("unchanged"), "{stderr}");
+}
+
 fn stdout_and_stderr(output: &Output) -> (String, String) {
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1830,6 +1881,101 @@ async fn swarm_services_are_routed_to_their_running_tasks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_container_that_wants_a_busy_port_does_not_block_the_others() {
+    let docker = rxh_test_util::DockerApi::start().await;
+    let (a, b, db) = (backend("a").await, backend("b").await, backend("db").await);
+    let (admin, web) = (free_address(), free_address());
+    let squatter = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let busy = squatter.local_addr().expect("address");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    std::fs::write(
+        dir.join("rxh.toml"),
+        format!(
+            "[admin]\nlisten = \"{admin}\"\n\
+             [docker]\nendpoint = \"{}\"\nlisten = \"{web}\"\n",
+            docker.endpoint()
+        ),
+    )
+    .expect("write config");
+    let busy_text = busy.to_string();
+    let db = docker_container("db", db, &[("rxh.tcp.listen", &busy_text)]);
+    let app = |backend| docker_container("app", backend, &[("rxh.http.host", "app.test")]);
+    docker.publish(&docker_list(&[&db, &app(a)]), "start", "app");
+    let _daemon = start_daemon(dir);
+    wait_for_backends(web, "app.test", &["a"], 1).await;
+
+    // The container moves, another one comes, and the file is reloaded.
+    let new = docker_container("new", a, &[("rxh.http.host", "new.test")]);
+    docker.publish(&docker_list(&[&db, &app(b), &new]), "start", "new");
+    wait_for_backends(web, "app.test", &["b"], 5).await;
+    wait_for_backends(web, "new.test", &["a"], 1).await;
+    assert_success(&rxh(dir, admin, &["reload"]));
+    wait_for_backends(web, "new.test", &["a"], 1).await;
+
+    // Its route comes up once the port is free, without any event.
+    drop(squatter);
+    let served = async {
+        while try_get(busy).await.as_deref() != Some("db") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .expect("the route is up within 10 s");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_routes_are_up_when_the_daemon_is_ready_and_during_an_upgrade() {
+    let docker = rxh_test_util::DockerApi::start().await;
+    docker.slow_down(Duration::from_secs(1));
+    let app = backend("app").await;
+    let (admin, web) = (free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    std::fs::write(
+        dir.join("rxh.toml"),
+        format!(
+            "[admin]\nlisten = \"{admin}\"\n\
+             [docker]\nendpoint = \"{}\"\nlisten = \"{web}\"\n",
+            docker.endpoint()
+        ),
+    )
+    .expect("write config");
+    let app = docker_container("app", app, &[("rxh.http.host", "app.test")]);
+    docker.publish(&docker_list(&[&app]), "start", "app");
+
+    let daemon = start_daemon(dir);
+    let healthy = async {
+        while !rxh(dir, admin, &["health"]).status.success() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), healthy)
+        .await
+        .expect("healthy within 8 s");
+    // Healthy means that the routes are there.
+    assert_eq!(get_host(web, "app.test").await.as_deref(), Some("app"));
+
+    let first = daemon.0.id();
+    let directory = dir.to_owned();
+    let upgrade = tokio::task::spawn_blocking(move || rxh(&directory, admin, &["upgrade"]));
+    while !upgrade.is_finished() {
+        let body = get_host(web, "app.test").await;
+        assert_eq!(body.as_deref(), Some("app"), "during the upgrade");
+    }
+    assert_success(&upgrade.await.expect("joins"));
+    let second = daemon_pid(dir, &admin.to_string());
+    let _guard = Background(Some(second));
+    assert_ne!(first, second);
+    wait_for_exit(first).await;
+    assert_eq!(get_host(web, "app.test").await.as_deref(), Some("app"));
+    assert_success(&rxh(dir, admin, &["stop"]));
+    wait_for_exit(second).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn docker_provider_waits_for_docker_and_stops_with_its_section() {
     let (a, file) = (backend("a").await, backend("file").await);
     let (admin, web, docker_address) = (free_address(), free_address(), free_address());
@@ -2339,6 +2485,16 @@ async fn upgrade_hands_the_listening_sockets_to_a_new_process() {
     let admin = free_address();
     let web = free_address();
     let datagrams = free_address();
+    let udp_backend = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let udp_upstream = udp_backend.local_addr().expect("address");
+    tokio::task::spawn(async move {
+        let mut buffer = [0; 64];
+        while let Ok((read, peer)) = udp_backend.recv_from(&mut buffer).await {
+            let _ = udp_backend.send_to(&buffer[..read], peer).await;
+        }
+    });
     // A backend that answers when the test says so.
     let slow = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let slow_upstream = slow.local_addr().expect("address");
@@ -2349,7 +2505,7 @@ async fn upgrade_hands_the_listening_sockets_to_a_new_process() {
         "[admin]\nlisten = \"{admin}\"\n\
          [[server]]\nlisten = \"{web}\"\nforward = \"{upstream}\"\n\
          [[server]]\nlisten = \"{slow_web}\"\nforward = \"{slow_upstream}\"\n\
-         [[server]]\nprotocol = \"udp\"\nlisten = \"{datagrams}\"\nforward = \"127.0.0.1:9\"\n"
+         [[server]]\nprotocol = \"udp\"\nlisten = \"{datagrams}\"\nforward = \"{udp_upstream}\"\n"
     );
     std::fs::write(dir.join("rxh.toml"), &config).expect("write");
     let daemon = start_daemon(dir);
@@ -2401,6 +2557,18 @@ async fn upgrade_hands_the_listening_sockets_to_a_new_process() {
     let second = daemon_pid(dir, &admin.to_string());
     let _guard = Background(Some(second));
     assert!(is_alive(first), "the old process waits for its request");
+    // The UDP socket went along: one client is answered by the new process,
+    // while the old one still drains.
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    client.send_to(b"ping", datagrams).await.expect("send");
+    let mut buffer = [0; 64];
+    let read = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buffer))
+        .await
+        .expect("a UDP answer within 2 s")
+        .expect("read");
+    assert_eq!(&buffer[..read], b"ping");
     held.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow")
         .await
         .expect("write");

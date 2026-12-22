@@ -158,6 +158,35 @@ async fn reload_to_a_udp_server_on_the_port_works() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http3_takes_over_the_port_of_a_udp_server() {
+    let backend = util::backend("quic").await;
+    let echo = util::udp_echo("e:").await;
+    for runtime in ["shared", "per_core"] {
+        let head = format!("runtime = \"{runtime}\"\n");
+        let proxy = Proxy::start(|site| {
+            format!(
+                "{head}[[server]]\nlisten = \"{}\"\nprotocol = \"udp\"\nforward = \"{echo}\"\n",
+                site.listen
+            )
+        })
+        .await;
+
+        proxy
+            .reload(|site| format!("{head}{}", forwarding(site, backend, "http3 = true")))
+            .await;
+
+        // No datagram goes to the old server anymore: every client finds it.
+        for _ in 0..5 {
+            let client = tokio::time::timeout(Duration::from_secs(2), proxy.try_connect()).await;
+            let mut client = client
+                .expect("a handshake within 2 s")
+                .expect("HTTP/3 is served");
+            assert_eq!(client.send(get_request()).await.unwrap().body, "quic");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn client_without_stream_credit_is_closed() {
     let backend = util::backend("unused").await;
     let timed =
@@ -186,6 +215,7 @@ async fn failed_reload_keeps_http3() {
     let backend = util::backend("kept").await;
     let echo = util::udp_echo("e:").await;
     let proxy = Proxy::start(|site| forwarding(site, backend, "")).await;
+    let mut open = proxy.connect("localhost").await;
 
     // The UDP port goes to a `udp` server, but the configuration cannot
     // start: the certificate file of the other server does not exist.
@@ -208,6 +238,9 @@ async fn failed_reload_keeps_http3() {
         .expect("a handshake within 2 s")
         .expect("HTTP/3 still served");
     let response = client.send(get_request()).await.unwrap();
+    assert_eq!(response.body, "kept");
+    let response = open.send(get_request()).await;
+    let response = response.expect("the open connection was not cut");
     assert_eq!(response.body, "kept");
 }
 

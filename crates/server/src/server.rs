@@ -33,6 +33,7 @@ use crate::http::service::{Activity, Route, Service, Site};
 use crate::http3;
 use crate::l4match::{self, Detected, L4Matcher, Rewind};
 use crate::log::{ListenerLog, Logger};
+use crate::master::Listeners;
 use crate::ocsp;
 use crate::proxy_protocol;
 use crate::registry::Registry;
@@ -281,15 +282,17 @@ impl Server {
         requested: SocketAddr,
         members: &[usize],
     ) -> Result<Self, Error> {
-        Self::init_with_tcp(config, registry, requested, members, None)
+        Self::init_with_previous(config, registry, requested, members, None)
     }
 
-    pub(crate) fn init_with_tcp(
+    /// [`Server::init`], taking over the socket on `requested` that
+    /// `previous`, the running generation, has open.
+    pub(crate) fn init_with_previous(
         config: &Config,
         registry: &Registry,
         requested: SocketAddr,
         members: &[usize],
-        previous: Option<&Weak<TcpListener>>,
+        previous: Option<&Listeners>,
     ) -> Result<Self, Error> {
         let server_index = members[0];
         let server = &config.servers[server_index];
@@ -300,18 +303,13 @@ impl Server {
 
         let (socket, lease, address) = match server.protocol {
             Protocol::Udp => {
-                let socket = match systemd::udp_socket(requested)? {
-                    Some(socket) => socket,
-                    None => std::net::UdpSocket::bind(requested)
-                        .map_err(|err| listen_error(requested, err))?,
-                };
-                socket.set_nonblocking(true)?;
-                let socket = UdpSocket::from_std(socket)?;
+                let socket = bind_udp_or_reuse(requested, previous)?;
                 let address = socket.local_addr()?;
                 let lease = upgrade::lease(&socket)?;
                 (SocketKind::Udp(Arc::new(socket)), lease, address)
             }
             Protocol::Http | Protocol::Tcp => {
+                let previous = previous.and_then(|listeners| listeners.tcp.get(&requested));
                 let listener = bind_tcp_or_reuse(requested, previous)?;
                 let address = listener.local_addr()?;
                 let lease = upgrade::lease(&listener)?;
@@ -579,6 +577,13 @@ impl Server {
         }
     }
 
+    pub(crate) fn udp_socket(&self) -> Option<Weak<UdpSocket>> {
+        match &self.socket {
+            Socket::Tcp(_) => None,
+            Socket::Udp(socket, _) => Some(Arc::downgrade(socket)),
+        }
+    }
+
     /// Starts the graceful shutdown when `future` completes.
     #[must_use]
     pub fn shutdown_on(mut self, future: impl Future + Send + 'static) -> Self {
@@ -727,14 +732,17 @@ impl Server {
             }
         };
 
-        let shutdown = async {
+        let shutdown_log_name = Arc::clone(&log_name);
+        let shutdown = async move {
             shutdown.await;
-            println!("{log_name} => Received shutdown signal");
+            println!("{shutdown_log_name} => Received shutdown signal");
+            // Before the socket: the duplicate it stands for keeps the port
+            // open.
+            drop(lease);
         };
         if let Err(err) = udp::serve(socket, settings, shutdown).await {
             eprintln!("{log_name} => UDP socket failed: {err}");
         }
-        drop(lease);
 
         state.send_replace(State::ShuttingDown(ShutdownState::Done));
         println!("{log_name} => Shutdown complete");
@@ -763,12 +771,63 @@ fn bind_tcp_or_reuse(
     }
 }
 
+/// The UDP counterpart of [`bind_tcp_or_reuse`]: both sockets read the same
+/// queue, so no datagram is lost while the generations change.
+fn bind_udp_or_reuse(address: SocketAddr, previous: Option<&Listeners>) -> io::Result<UdpSocket> {
+    let live = previous
+        .and_then(|listeners| listeners.udp.get(&address))
+        .and_then(Weak::upgrade);
+    let socket: std::net::UdpSocket = if let Some(live) = live {
+        socket2::SockRef::from(live.as_ref()).try_clone()?.into()
+    } else if let Some(socket) = systemd::udp_socket(address)? {
+        socket
+    } else if previous.is_some_and(|listeners| listeners.shared_udp_ports.contains(&address.port()))
+    {
+        bind_udp_shared(address).map_err(|err| listen_error(address, err))?
+    } else {
+        std::net::UdpSocket::bind(address).map_err(|err| listen_error(address, err))?
+    };
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket)
+}
+
+/// Binds next to a socket of the running generation that has
+/// `SO_REUSEPORT`. The option is on for the bind only, so that no other
+/// process can take part of the datagrams later.
+fn bind_udp_shared(address: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::DGRAM,
+        None,
+    )?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.bind(&address.into())?;
+    #[cfg(unix)]
+    socket.set_reuse_port(false)?;
+    Ok(socket.into())
+}
+
 fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     if let Some(listener) = systemd::tcp_listener(address)? {
         listener.set_nonblocking(true)?;
         return TcpListener::from_std(listener);
     }
 
+    bound_tcp_socket(address)?.listen(1024)
+}
+
+/// Whether a new listener could be bound to `address` now. Nothing listens on
+/// it meanwhile, so no connection is lost to the check.
+pub(crate) fn can_listen(address: SocketAddr) -> io::Result<()> {
+    if systemd::has_tcp_listener(address) {
+        return Ok(());
+    }
+    bound_tcp_socket(address).map(drop)
+}
+
+/// A socket bound to `address` that does not listen yet.
+fn bound_tcp_socket(address: SocketAddr) -> io::Result<TcpSocket> {
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -785,7 +844,7 @@ fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     socket
         .bind(address)
         .map_err(|err| listen_error(address, err))?;
-    socket.listen(1024)
+    Ok(socket)
 }
 
 /// `err` of binding `address`, naming the address, with the usual cause of

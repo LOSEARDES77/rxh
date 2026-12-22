@@ -1,7 +1,7 @@
 //! The daemon's QUIC endpoints, one UDP socket per address, which outlive
 //! generations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
@@ -130,10 +130,22 @@ impl Endpoints {
         Ok(())
     }
 
+    /// Ports with an endpoint, retired ones included. Their sockets have
+    /// `SO_REUSEPORT`.
+    pub(crate) fn ports(&self) -> BTreeSet<u16> {
+        self.endpoints
+            .lock()
+            .expect("nothing panics while holding the endpoints")
+            .keys()
+            .map(SocketAddr::port)
+            .collect()
+    }
+
     /// Closes at once the endpoints, retired ones included, on addresses
-    /// `config` gives to a `udp` server, and waits until their sockets are
-    /// closed, so that server can bind them. A server on `0.0.0.0` takes
-    /// its port on every address.
+    /// `config` gives to a `udp` server, which is already bound next to
+    /// them, and waits until their sockets are closed, so that server gets
+    /// every datagram. A server on `0.0.0.0` takes its port on every
+    /// address.
     pub(crate) async fn release(&self, config: &Config) {
         let mut released = Vec::new();
         self.endpoints
@@ -150,8 +162,8 @@ impl Endpoints {
             });
 
         // ponytail: polls every 10 ms, the socket has no close event. On
-        // timeout the `udp` server fails to bind and the reload stops the
-        // running generation first.
+        // timeout the endpoint still takes part of the datagrams until its
+        // socket closes.
         let closed = async {
             while released.iter().any(|(_, socket)| socket.strong_count() > 0) {
                 tokio::time::sleep(Duration::from_millis(10)).await;

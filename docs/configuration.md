@@ -437,7 +437,8 @@ running.
 
 [`dist/rxh.service`](../dist/rxh.service) runs `rxh run` as a
 `Type=notify-reload` service. When `NOTIFY_SOCKET` is set, rxh sends
-`READY=1` once every listener and the admin API are up, `RELOADING=1` and
+`READY=1` once every listener, the routes of `[docker]` and the service
+catalogs, and the admin API are up, `RELOADING=1` and
 then `READY=1` around every reload (`SIGHUP`, `rxh reload`, `watch`), with
 `STATUS=Reload failed: ...` when the new configuration is rejected (the
 previous one keeps running), and `STOPPING=1` on shutdown. No watchdog.
@@ -1872,7 +1873,7 @@ the token like every other route, and answer `{"error": "..."}` on failure.
 | Method | Path | Body | Success | Failure |
 |---|---|---|---|---|
 | `GET` | `/schema` | | `200`: the JSON schema `rxh schema` prints | |
-| `POST` | `/config/edit` | `{"op": ...}`, a change of `rxh pool`, `rxh service` or `rxh upstream` (below) | `200` `{"message"}`: what was written where | `400` unknown operation or field, pool or service not found, not valid; `409` no configuration file. Writes the files and does not reload: the CLI reloads, or changes the running pool itself. For administrators |
+| `POST` | `/config/edit[?reload=true]` | `{"op": ...}`, a change of `rxh pool`, `rxh service` or `rxh upstream` (below) | `200` `{"message", "reloaded"}`: what was written where | `400` unknown operation or field, pool or service not found, not valid; `409` no configuration file. Writes the files; with `reload=true` it reloads too, and puts the files back if the reload is refused (`400`). Without it the CLI changes the running pool itself. For administrators |
 | `GET` | `/stats/history[?since=...]` | | `200`, see [Statistics history](#statistics-history) | `400` `since` is not a number |
 | `GET` | `/config/files` | | `200`: `editable`, `files`, `entities` | `500` a file cannot be read or parsed (the answer gives the file, line and column, not its text) |
 | `PUT` | `/config/files/{index}` | `{"text", "revision"}` | `200` `{"saved": true}` | `400` not valid TOML, not a valid configuration, reload refused; `404` no such file; `409` |
@@ -2525,7 +2526,7 @@ Labels of a container:
 | `rxh.http.tls` | `auto`: the hosts are served over HTTPS on `[docker] tls_listen` with certificates from [`[acme]`](#acme-automatic-https), like `tls = "auto"`, and plain HTTP requests for them on `[acme] http_port` are redirected to HTTPS. HTTP routes only. |
 | `rxh.tcp.listen` | Address of a `tcp` server for the container: `:5432` (every address) or `127.0.0.1:5432`. |
 | `rxh.tcp.port` | Container port of the TCP route, with the same default as `rxh.http.port`. |
-| `rxh.pool` | Name of the pool. Containers with the same pool are load balanced. Defaults to `PROJECT-SERVICE` for Docker Compose containers, so the replicas of a service share a pool, else to the container name. Letters, digits, `-`, `_` and `.`. |
+| `rxh.pool` | Name of the pool. Containers with the same pool are load balanced. Defaults to `PROJECT.SERVICE` for Docker Compose containers, so the replicas of a service share a pool, else to the container name. Letters, digits, `-`, `_` and `.`. |
 | `rxh.policy` | Load balancing policy of the pool, see [Policies](#policies). Default `weighted_round_robin`. |
 | `rxh.health.uri` | Path of the [active health check](#upstreamnamehealth-active-health-checks) of the pool, an HTTP `GET` that must answer `2xx`. |
 | `rxh.health.interval` | Time between two health checks, `30s` by default. Set alone, the check is a TCP connect. |
@@ -2580,8 +2581,16 @@ connections.
   ignored and reported once on standard error. The other containers are
   not affected.
 - While Docker cannot be reached the last known containers stay routed and
-  the connection is retried every 2 seconds. The daemon starts without
-  Docker.
+  the connection is retried every 2 seconds.
+- A route whose address cannot be bound (another process has the port) is
+  left out and reported like a bad label, and the other containers are
+  routed. It is tried again every 5 seconds.
+- A daemon that starts lists the containers and routes to them before it
+  reports ready (`rxh start`, systemd, `rxh health`, the admin API, the end
+  of `rxh upgrade`). The servers of the file answer meanwhile. It waits 10
+  seconds at most, and starts without the routes when Docker cannot be
+  reached. During `rxh upgrade` it keeps trying for those 10 seconds, while
+  the old process serves.
 - Beyond the labels the routes cannot be tuned (no header rules, rate
   limits or authentication, no path rules); put a server of the file in
   front for those. HTTPS needs `[acme]` reachable for the hosts, as any
@@ -2673,7 +2682,8 @@ While a catalog cannot be reached, or answers something that cannot be
 read, the instances last listed stay routed and the catalog is retried
 every `refresh`. The tables can be used together and with `[docker]`, but a
 pool belongs to one of them: an instance of a pool already routed by
-another provider is ignored and reported.
+another provider is ignored and reported. Busy addresses and the start of
+the daemon are handled as for the containers of `[docker]`.
 
 | Key | Default | Description |
 |---|---|---|
@@ -2704,7 +2714,8 @@ The services of Nomad's native service discovery tagged `rxh.enable=true`
 are routed, in every namespace the token can read, with the `rxh.KEY=VALUE`
 tags of each registration as options. The service API of Nomad does not
 report the health of a registration, so an instance is routed for as long
-as it is registered.
+as it is registered. The pool defaults to the service name in the `default`
+namespace and to `NAMESPACE.SERVICE` in the others.
 
 ```hcl
 service {
@@ -2747,7 +2758,7 @@ not have them), the Services and the EndpointSlices of every namespace
 every `refresh`, and serves each host on `listen`. A host is routed to the
 ready endpoints of the Service port it points at, directly at the pod
 addresses, not through the cluster IP. Each Service port is one pool named
-`NAMESPACE-SERVICE-PORT` (server `kubernetes-NAMESPACE-SERVICE-PORT`),
+`NAMESPACE.SERVICE.PORT` (server `kubernetes-NAMESPACE.SERVICE.PORT`),
 shared by every Ingress and HTTPRoute that points at it; pods that come and
 go only change its members. It behaves like the
 [service catalogs](#consul-etcd-nomad-routes-from-a-service-catalog)
@@ -3792,10 +3803,8 @@ cases:
 
 - they are still running when `grace_period` runs out;
 - the new configuration gives the UDP port to a `udp` server: the QUIC
-  endpoint and its connections are closed at once, before the new
-  configuration starts. If it then fails to start, the running
-  configuration serves HTTP/3 again on a new socket, but those requests
-  were cut.
+  endpoint and its connections are closed at once when the new
+  configuration takes over. A reload that fails does not touch them.
 
 On `rxh stop`, connections drain the same way as on a reload: a GOAWAY, and
 the requests in flight finish within `grace_period`. A connection without
@@ -4700,8 +4709,26 @@ a body (a `Content-Length` above 0 or a chunked body) gets
 ## Reloads
 
 `rxh reload`, `SIGHUP` or `POST /reload` re-read the file. The new
-configuration starts next to the old one and reuses the sockets for unchanged
-TCP addresses, preserving their queued connections. The old configuration then
-stops accepting and drains. If the new file is invalid, the reload
-fails and nothing changes. Backends added with `--no-save` are lost on reload;
+configuration starts next to the old one: it reuses the TCP and UDP sockets of
+the addresses that stay, with the connections and datagrams queued on them,
+and binds the new ones. The old configuration then stops accepting and
+drains. Open connections never delay the new configuration.
+
+If the new file is invalid or one of its addresses cannot be bound (a port
+another process uses), the reload fails at once and nothing changes: the
+running configuration keeps serving, with the backends added or removed live.
+
+The sessions of `udp` servers do not outlive a reload, even when nothing
+changed for their server. The next datagram of a client opens a new session
+with the new configuration: it may go to another backend, which sees another
+source port, and an answer that was on its way for the old session is lost.
+`rxh upgrade` does the same.
+
+Backends added with `--no-save` are lost on reload;
 the default `rxh upstream add` saves them to the file first.
+
+`rxh pool` and `rxh service` save the file and reload. If the daemon refuses
+the change (the port of a new service is busy), the files get their old text
+back and the command fails. When the daemon does not answer in 10 seconds the
+command fails with "the result is unknown": the daemon may still finish the
+reload, `rxh status` shows what runs.

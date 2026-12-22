@@ -6,7 +6,8 @@
 //!   those the instances whose health checks pass, with the options of
 //!   their own `rxh.KEY=VALUE` tags. The default pool is the service name.
 //! - Nomad: the services tagged `rxh.enable=true` in every namespace, with
-//!   the options of the tags of each registration.
+//!   the options of the tags of each registration. The default pool is the
+//!   service name, `NAMESPACE.SERVICE` outside the `default` namespace.
 //! - etcd: the keys `PREFIX/SERVICE/INSTANCE/OPTION`, where `OPTION` is
 //!   `address` (`ip:port`) or an option without its `rxh.` prefix
 //!   (`http.host`, `pool`...). The default pool is `SERVICE`; an instance is
@@ -42,7 +43,7 @@ pub(crate) async fn watch(kind: CatalogKind, settings: Catalog, updates: Updates
         match list(kind, &settings).await {
             Ok(containers) => {
                 last_error.clear();
-                if updates.send((source, containers)).await.is_err() {
+                if updates.send((source, Some(containers))).await.is_err() {
                     return;
                 }
             }
@@ -54,6 +55,9 @@ pub(crate) async fn watch(kind: CatalogKind, settings: Catalog, updates: Updates
                         settings.refresh
                     );
                     last_error = reason;
+                    if updates.send((source, None)).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -288,6 +292,8 @@ struct NomadStub {
 #[serde(rename_all = "PascalCase")]
 struct NomadRegistration {
     service_name: String,
+    #[serde(default)]
+    namespace: String,
     #[serde(rename = "AllocID", default)]
     alloc_id: String,
     tags: Option<Vec<String>>,
@@ -320,10 +326,15 @@ fn parse_nomad_instances(body: &[u8]) -> Result<Vec<Container>, String> {
         .into_iter()
         .map(|registration| {
             let allocation: String = registration.alloc_id.chars().take(8).collect();
+            // Neither name can have a dot, so no two services get one pool.
+            let service = match registration.namespace.as_str() {
+                "" | "default" => registration.service_name,
+                namespace => format!("{namespace}.{}", registration.service_name),
+            };
             instance(
                 CatalogKind::Nomad,
-                format!("{}.{allocation}", registration.service_name),
-                registration.service_name,
+                format!("{service}.{allocation}"),
+                service,
                 tag_labels(registration.tags.as_deref().unwrap_or_default()),
                 &registration.address,
                 registration.port,
@@ -518,6 +529,23 @@ mod tests {
         assert_eq!(servers, ["nomad-api []"]);
         let (_, plan) = docker::plan(&config, &instances);
         assert_eq!(plan.routes.len(), 1);
+
+        // The same service in another namespace is somebody else's.
+        let body = br#"[
+          {"ServiceName":"api","Namespace":"default","AllocID":"0123456789abcdef",
+           "Tags":["rxh.enable=true","rxh.http.host=api.test"],"Address":"10.0.2.1","Port":1},
+          {"ServiceName":"api","Namespace":"prod","AllocID":"fedcba98",
+           "Tags":["rxh.enable=true","rxh.http.host=api.prod.test"],"Address":"10.0.2.2","Port":2}
+        ]"#;
+        let (servers, ignored) = members(&config, &parse_nomad_instances(body).unwrap());
+        assert_eq!(ignored, [""; 0]);
+        assert_eq!(
+            servers,
+            [
+                "nomad-api [\"api.test\"]",
+                "nomad-prod.api [\"api.prod.test\"]"
+            ]
+        );
     }
 
     #[test]

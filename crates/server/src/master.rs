@@ -18,7 +18,7 @@
 //!         conn    conn    conn    conn   one task per connection
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{self, Future};
 use std::io;
 use std::net::SocketAddr;
@@ -26,7 +26,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use rxh_core::config::{Config, Protocol};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{broadcast, watch};
 
 use crate::access::Host;
@@ -63,8 +63,16 @@ pub struct ServerInfo {
     pub(crate) hosts: Vec<Host>,
 }
 
-/// Live TCP sockets whose accept queues can be carried into another generation.
-pub(crate) type TcpListeners = BTreeMap<SocketAddr, Weak<TcpListener>>;
+/// Live sockets of one runtime that can be carried into another generation,
+/// with the connections and datagrams queued on them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Listeners {
+    pub(crate) tcp: BTreeMap<SocketAddr, Weak<TcpListener>>,
+    pub(crate) udp: BTreeMap<SocketAddr, Weak<UdpSocket>>,
+    /// Ports on which the running generation has UDP sockets that will be
+    /// closed after the swap and accept another one next to them meanwhile.
+    pub(crate) shared_udp_ports: BTreeSet<u16>,
+}
 
 /// Owner of all [`Server`]s of one configuration.
 pub struct Master {
@@ -120,27 +128,27 @@ fn skips_redirect(config: &Config, members: &[usize], err: &io::Error) -> bool {
 impl Master {
     /// Binds every listener of `config`, using the pools of `registry`.
     pub fn init(config: &Config, registry: Arc<Registry>) -> Result<Self, Error> {
-        Self::init_with_tcp(config, registry, &[])
+        Self::init_with_previous(config, registry, &[])
     }
 
-    pub(crate) fn init_with_tcp(
+    /// [`Master::init`], taking over the sockets of `previous`: those of
+    /// each runtime of the running generation.
+    pub(crate) fn init_with_previous(
         config: &Config,
         registry: Arc<Registry>,
-        previous: &[TcpListeners],
+        previous: &[Listeners],
     ) -> Result<Self, Error> {
         let mut servers = Vec::new();
         let mut infos = Vec::new();
         let mut resolvers = Vec::new();
 
         for (address, members) in listeners(config) {
-            let server = match Server::init_with_tcp(
+            let server = match Server::init_with_previous(
                 config,
                 &registry,
                 address,
                 &members,
-                previous
-                    .first()
-                    .and_then(|listeners| listeners.get(&address)),
+                previous.first(),
             ) {
                 Ok(server) => server,
                 Err(Error::Io(err)) if skips_redirect(config, &members, &err) => {
@@ -178,7 +186,7 @@ impl Master {
         let replicas: Vec<_> = servers.iter().filter_map(Server::replica).collect();
         for listeners in previous.iter().skip(1) {
             for replica in &replicas {
-                if let Some(listener) = listeners.get(&replica.address) {
+                if let Some(listener) = listeners.tcp.get(&replica.address) {
                     servers.push(Server::from_replica_with_tcp(replica, Some(listener))?);
                 }
             }
@@ -195,20 +203,26 @@ impl Master {
         })
     }
 
-    pub(crate) fn tcp_listeners(&self) -> Vec<TcpListeners> {
-        let mut listeners = vec![TcpListeners::new()];
+    pub(crate) fn live_listeners(&self) -> Vec<Listeners> {
+        let mut listeners = vec![Listeners::default()];
         for server in &self.servers {
+            if let Some(socket) = server.udp_socket() {
+                listeners[0].udp.insert(server.socket_address(), socket);
+            }
             let Some(listener) = server.tcp_listener() else {
                 continue;
             };
             let address = server.socket_address();
             if let Some(group) = listeners
                 .iter_mut()
-                .find(|group| !group.contains_key(&address))
+                .find(|group| !group.tcp.contains_key(&address))
             {
-                group.insert(address, listener);
+                group.tcp.insert(address, listener);
             } else {
-                listeners.push(TcpListeners::from([(address, listener)]));
+                listeners.push(Listeners {
+                    tcp: BTreeMap::from([(address, listener)]),
+                    ..Listeners::default()
+                });
             }
         }
         listeners
@@ -233,14 +247,14 @@ impl Master {
     pub(crate) fn from_replicas_with_tcp(
         replicas: &[Replica],
         registry: Arc<Registry>,
-        previous: Option<&TcpListeners>,
+        previous: Option<&Listeners>,
     ) -> Result<Self, Error> {
         let mut servers = Vec::new();
         let mut infos = Vec::new();
         for replica in replicas {
             let server = Server::from_replica_with_tcp(
                 replica,
-                previous.and_then(|listeners| listeners.get(&replica.address)),
+                previous.and_then(|listeners| listeners.tcp.get(&replica.address)),
             )?;
             infos.push(ServerInfo {
                 address: server.socket_address(),
@@ -398,10 +412,11 @@ mod tests {
             clients.push(client);
         }
 
-        let previous = [initial.tcp_listeners(), replica.tcp_listeners()].concat();
+        let previous = [initial.live_listeners(), replica.live_listeners()].concat();
         let replacement = config(&address.to_string(), "/new");
         let registry = Arc::new(Registry::build(&replacement).expect("new registry"));
-        let master = Master::init_with_tcp(&replacement, registry, &previous).expect("handoff");
+        let master =
+            Master::init_with_previous(&replacement, registry, &previous).expect("handoff");
         drop(initial);
         drop(replica);
 

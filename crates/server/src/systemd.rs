@@ -12,11 +12,14 @@
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    Address, address, notify, reloading, tcp_listener, udp_socket, unix_listener, warn_unused,
+    Address, address, has_tcp_listener, notify, reloading, tcp_listener, udp_socket, unix_listener,
+    warn_unused,
 };
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) use other::{notify, reloading, tcp_listener, udp_socket, warn_unused};
+pub(crate) use other::{
+    has_tcp_listener, notify, reloading, tcp_listener, udp_socket, warn_unused,
+};
 
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) use other::unix_listener;
@@ -155,6 +158,12 @@ mod linux {
         socket.fd.try_clone().map(Some)
     }
 
+    /// Whether [`tcp_listener`] has a socket for `address`, without taking it.
+    pub(crate) fn has_tcp_listener(address: SocketAddr) -> bool {
+        let wanted = Address::Stream(address);
+        crate::upgrade::has(&wanted) || inherited().iter().any(|socket| socket.address == wanted)
+    }
+
     /// Inherited TCP listener bound to `address`.
     pub(crate) fn tcp_listener(address: SocketAddr) -> io::Result<Option<TcpListener>> {
         Ok(take(&Address::Stream(address))?.map(TcpListener::from))
@@ -277,6 +286,10 @@ mod linux {
 mod other {
     use std::io;
     use std::net::{SocketAddr, TcpListener, UdpSocket};
+
+    pub(crate) fn has_tcp_listener(_: SocketAddr) -> bool {
+        false
+    }
 
     pub(crate) fn tcp_listener(_: SocketAddr) -> io::Result<Option<TcpListener>> {
         Ok(None)

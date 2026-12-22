@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,6 +23,8 @@ struct State {
     /// `GET /services` and `GET /tasks`.
     swarm: Mutex<(String, String)>,
     events: broadcast::Sender<String>,
+    /// Wait before each list is answered.
+    delay: Mutex<Duration>,
 }
 
 impl DockerApi {
@@ -46,6 +49,7 @@ impl DockerApi {
             containers: Mutex::new(String::from("[]")),
             swarm: Mutex::new((String::from("[]"), String::from("[]"))),
             events: broadcast::channel(64).0,
+            delay: Mutex::default(),
         });
         let shared = Arc::clone(&state);
         tokio::task::spawn(async move {
@@ -60,6 +64,15 @@ impl DockerApi {
     #[must_use]
     pub fn endpoint(&self) -> String {
         format!("tcp://{}", self.address)
+    }
+
+    /// Makes every later list wait for `delay` before its answer.
+    pub fn slow_down(&self, delay: Duration) {
+        *self
+            .state
+            .delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = delay;
     }
 
     /// Makes `containers`, a JSON array as `GET /containers/json` returns
@@ -120,6 +133,8 @@ async fn serve(mut stream: TcpStream, state: Arc<State>) {
         return;
     }
 
+    let delay = *state.delay.lock().unwrap_or_else(PoisonError::into_inner);
+    tokio::time::sleep(delay).await;
     let (status, body) = if path.starts_with("/containers/json") {
         let containers = state
             .containers

@@ -3,7 +3,7 @@
 //! become [`Container`]s planned like the instances of the service catalogs.
 //!
 //! Each Service port a host points at is a pool named
-//! `NAMESPACE-SERVICE-PORT`, served on `[kubernetes] listen` for every host
+//! `NAMESPACE.SERVICE.PORT`, served on `[kubernetes] listen` for every host
 //! that points at it, with the ready addresses of the EndpointSlices of the
 //! Service as members.
 //!
@@ -441,7 +441,9 @@ fn containers(
             (String::from("rxh.http.host"), hosts.join(",")),
             (
                 String::from("rxh.pool"),
-                format!("{namespace}-{service}-{port}"),
+                // None of the names can have a dot: the pools of two Services
+                // never get the same one.
+                format!("{namespace}.{service}.{port}"),
             ),
         ]);
         for slice in &slices {
@@ -566,6 +568,46 @@ mod tests {
     }
 
     #[test]
+    fn services_whose_names_add_up_to_the_same_do_not_share_a_pool() {
+        // Namespace `team` with `a-web`, namespace `team-a` with `web`.
+        let owned = [("team", "a-web", "10.1.0.1"), ("team-a", "web", "10.1.0.2")];
+        let mut lists: [Vec<Value>; 3] = Default::default();
+        for (namespace, name, address) in owned {
+            let host = format!("{name}.{namespace}.test");
+            let rules = json!([rule(&host, "/", name, json!({ "number": 80 }))]);
+            let endpoints = json!([pod("pod", address, json!(true))]);
+            let objects = [
+                ingress(name, None, rules),
+                service(name, json!([{ "port": 80 }])),
+                slice(name, json!([{ "port": 8080 }]), endpoints),
+            ];
+            for (list, mut object) in lists.iter_mut().zip(objects) {
+                object["metadata"]["namespace"] = json!(namespace);
+                list.push(object);
+            }
+        }
+        let [ingresses, services, slices] = lists.map(|list| items(&list));
+
+        let listed = containers(&ingresses, None, &services, &slices, None).unwrap();
+
+        let config = Config::from_toml("[kubernetes]\n").unwrap();
+        let (effective, plan) = docker::plan(&config, &listed);
+        assert_eq!(plan.ignored, [""; 0]);
+        let servers: Vec<String> = effective
+            .servers
+            .iter()
+            .map(|server| format!("{} {:?}", server.name.as_deref().unwrap_or(""), server.host))
+            .collect();
+        assert_eq!(
+            servers,
+            [
+                "kubernetes-team-a.web.80 [\"web.team-a.test\"]",
+                "kubernetes-team.a-web.80 [\"a-web.team.test\"]",
+            ]
+        );
+    }
+
+    #[test]
     fn ingress_hosts_are_routed_to_the_ready_endpoints() {
         let (services, slices) = web();
         let ingresses = items(&[
@@ -618,11 +660,11 @@ mod tests {
         assert_eq!(
             servers,
             [
-                "kubernetes-default-web-80 [\"shop.test\", \"www.shop.test\"]",
-                "kubernetes-default-web-metrics [\"metrics.test\"]",
+                "kubernetes-default.web.80 [\"shop.test\", \"www.shop.test\"]",
+                "kubernetes-default.web.metrics [\"metrics.test\"]",
             ]
         );
-        assert!(effective.upstreams.contains_key("default-web-80"));
+        assert!(effective.upstreams.contains_key("default.web.80"));
 
         // Without `[kubernetes]` nothing is routed.
         let (effective, _) = docker::plan(&Config::default(), &listed);
@@ -786,7 +828,7 @@ mod tests {
         let routed: Vec<&Container> = listed.iter().filter(|c| c.rejected.is_none()).collect();
         assert_eq!(routed.len(), 2);
         assert_eq!(routed[0].labels["rxh.http.host"], "a.test,b.test,c.test");
-        assert_eq!(routed[0].labels["rxh.pool"], "default-web-80");
+        assert_eq!(routed[0].labels["rxh.pool"], "default.web.80");
     }
 
     #[test]

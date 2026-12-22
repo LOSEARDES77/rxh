@@ -54,8 +54,9 @@ type Sessions = Arc<Mutex<HashMap<SocketAddr, Session>>>;
 /// The listening socket is closed when this returns: the sessions, which
 /// share it to answer their clients, are ended and awaited first. Dropping
 /// their tasks without waiting would leave the port bound for a moment, and a
-/// reload that binds it again right away would fail with "Address already in
-/// use".
+/// second reload that binds it again right away would fail with "Address
+/// already in use". Sessions do not outlive the generation: after a reload
+/// the next datagram of a client opens one with the new configuration.
 pub(crate) async fn serve(
     socket: Arc<UdpSocket>,
     settings: UdpSettings,

@@ -55,6 +55,43 @@ async fn schema_is_the_cli_schema() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_edit_with_a_reload_is_undone_when_the_reload_fails() {
+    let (admin, web) = (free_address(), free_address());
+    let squatter = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let busy = squatter.local_addr().expect("address");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config_path = directory.path().join("rxh.toml");
+    let text = format!("[admin]\nlisten = \"{admin}\" # here\n");
+    fs::write(&config_path, &text).expect("write config");
+    let _daemon = start(&config_path, admin).await;
+    let edit = |listen: SocketAddr| {
+        json!({ "op": "add_service", "spec": {
+            "listen": [listen], "protocol": "http", "to": ["127.0.0.1:1"], "host": [],
+        } })
+        .to_string()
+    };
+    let route = "/config/edit?reload=true";
+
+    let (status, json) = send(admin, Method::POST, route, &edit(busy)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let error = json["error"].as_str().expect("error message");
+    assert!(error.contains(&busy.to_string()), "{error}");
+    assert_eq!(fs::read_to_string(&config_path).expect("read"), text);
+
+    let (status, json) = send(admin, Method::POST, route, &edit(web)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["reloaded"], true);
+    assert!(TcpStream::connect(web).await.is_ok(), "the service runs");
+
+    // Without the query the files change and the daemon does not.
+    let other = free_address();
+    let (status, json) = send(admin, Method::POST, "/config/edit", &edit(other)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["reloaded"], false);
+    assert!(TcpStream::connect(other).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn files_lists_main_and_included_tables() {
     let admin = free_address();
     let directory = tempfile::tempdir().expect("temp dir");

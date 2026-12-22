@@ -159,10 +159,10 @@ written against an older snapshot: their line numbers and percentages are stale,
    daemon keeps draining (71-75), a non-unreachable error on `stop` (87), and `service add --serve` with
    a missing directory (584-585).
 3. **Reload failure and rollback: done.** `server/tests/admin.rs`: invalid TOML, an invalid
-   configuration and a deleted file each give 400 while the old listener keeps answering; a UDP
-   listener on a busy port makes the reload stop the old generation, fail, and restore it (the old
-   backend answers again and `/status` lists only the old server); a UDP reload succeeds through the
-   stop-then-start path; a busy `[admin] listen` fails startup with the hint.
+   configuration and a deleted file each give 400 while the old listener keeps answering; a busy `[admin] listen` fails startup with the hint.
+   `server/tests/reload.rs`, with both runtimes and an open TCP connection: a reload with a UDP server
+   does not wait for it; a busy TCP or UDP port fails the reload and changes nothing, live members
+   included; UDP servers are added, removed, kept and moved between overlapping addresses.
    Left (`daemon.rs`): the generation task ending on its own (217-220), the old generation failing to
    stop (129-132, 289, 308), and the `[admin]` change warning (267).
 4. **Admin API endpoints: done.** `server/tests/admin.rs` covers every route: `/` and `/status`,

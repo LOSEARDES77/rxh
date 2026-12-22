@@ -648,6 +648,11 @@ impl Edit {
     /// Applies the change to the configuration that starts at `main` and
     /// saves it, validated as a whole. Answers what was done, for the user.
     pub fn apply(&self, main: &Path) -> Result<String, SaveError> {
+        self.save(main).map(|(message, _)| message)
+    }
+
+    /// [`Edit::apply`] that also returns the files written, for [`restore`].
+    pub(crate) fn save(&self, main: &Path) -> Result<(String, Vec<ConfigFile>), SaveError> {
         let invalid = SaveError::Invalid;
         match self {
             Self::AddBackend {
@@ -658,46 +663,45 @@ impl Edit {
                 let mut file = file_defining_pool(main, pool).map_err(invalid)?;
                 file.add_backend(pool, address, *weight).map_err(invalid)?;
                 try_save_all(&[&file], main)?;
-                Ok(format!(
+                let message = format!(
                     "Saved {address} to pool {pool} in {}",
                     file.path().display()
-                ))
+                );
+                Ok((message, vec![file]))
             }
             Self::RemoveBackend { pool, address } => {
                 let mut file = file_defining_pool(main, pool).map_err(invalid)?;
                 file.remove_backend(pool, address).map_err(invalid)?;
                 try_save_all(&[&file], main)?;
-                Ok(format!(
+                let message = format!(
                     "Removed {address} from pool {pool} in {}",
                     file.path().display()
-                ))
+                );
+                Ok((message, vec![file]))
             }
             Self::AddPool { name, spec, file } => {
                 let mut write = WriteTarget::open(main, file.as_deref()).map_err(invalid)?;
                 write.target.add_pool(name, spec).map_err(invalid)?;
                 write.save()?;
-                Ok(format!(
+                let message = format!(
                     "Created pool {name} in {}. Use it with `forward = \"@{name}\"`",
                     write.target.path().display()
-                ))
+                );
+                Ok((message, write.into_files()))
             }
             Self::RemovePool { name } => {
                 let mut file = file_defining_pool(main, name).map_err(invalid)?;
                 file.remove_pool(name).map_err(invalid)?;
                 try_save_all(&[&file], main)?;
-                Ok(format!(
-                    "Deleted pool {name} from {}",
-                    file.path().display()
-                ))
+                let message = format!("Deleted pool {name} from {}", file.path().display());
+                Ok((message, vec![file]))
             }
             Self::AddService { spec, file } => {
                 let mut write = WriteTarget::open(main, file.as_deref()).map_err(invalid)?;
                 write.target.add_service(spec).map_err(invalid)?;
                 write.save()?;
-                Ok(format!(
-                    "Added service to {}",
-                    write.target.path().display()
-                ))
+                let message = format!("Added service to {}", write.target.path().display());
+                Ok((message, write.into_files()))
             }
             Self::RemoveService { service } => {
                 for path in config_files(main).map_err(invalid)? {
@@ -706,10 +710,11 @@ impl Edit {
                         continue;
                     };
                     try_save_all(&[&file], main)?;
-                    return Ok(format!(
+                    let message = format!(
                         "Removed {removed} service(s) from {}",
                         file.path().display()
-                    ));
+                    );
+                    return Ok((message, vec![file]));
                 }
                 Err(invalid(format!(
                     "no service named or listening on {service}"
@@ -802,6 +807,10 @@ impl WriteTarget {
         let mut files = vec![&self.target];
         files.extend(self.main_file.as_ref());
         try_save_all(&files, &self.main).map(|_| ())
+    }
+
+    fn into_files(self) -> Vec<ConfigFile> {
+        std::iter::once(self.target).chain(self.main_file).collect()
     }
 }
 

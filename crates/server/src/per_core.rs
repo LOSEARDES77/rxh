@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 
 use crate::acme;
 use crate::error::Error;
-use crate::master::{Master, ServerInfo, TcpListeners};
+use crate::master::{Listeners, Master, ServerInfo};
 use crate::registry::Registry;
 use crate::server::Replica;
 use crate::tunnels;
@@ -56,7 +56,7 @@ pub(crate) fn count(runtime: Runtime) -> usize {
 
 /// A configuration running on per core runtimes.
 pub(crate) struct Started {
-    pub(crate) tcp_listeners: Vec<TcpListeners>,
+    pub(crate) tcp_listeners: Vec<Listeners>,
 
     /// Listeners of the first runtime, which stand for their replicas in
     /// status reports.
@@ -78,7 +78,7 @@ struct First {
 
 struct Ready {
     first: Option<First>,
-    listeners: Vec<TcpListeners>,
+    listeners: Vec<Listeners>,
 }
 
 struct Worker {
@@ -89,7 +89,7 @@ struct Worker {
     /// Listeners to replicate, `None` in the first runtime.
     replicas: Option<Vec<Replica>>,
     stop: watch::Receiver<bool>,
-    previous: Vec<TcpListeners>,
+    previous: Vec<Listeners>,
     ready: oneshot::Sender<Result<Ready, Error>>,
     done: mpsc::UnboundedSender<Result<(), Error>>,
 }
@@ -112,7 +112,7 @@ impl Worker {
 
         runtime.block_on(async move {
             let master = match &self.replicas {
-                None => Master::init_with_tcp(&self.config, self.registry, &self.previous),
+                None => Master::init_with_previous(&self.config, self.registry, &self.previous),
                 Some(replicas) => {
                     Master::from_replicas_with_tcp(replicas, self.registry, self.previous.first())
                 }
@@ -131,7 +131,7 @@ impl Worker {
             });
             let _ = self.ready.send(Ok(Ready {
                 first,
-                listeners: master.tcp_listeners(),
+                listeners: master.live_listeners(),
             }));
 
             let mut stop = self.stop;
@@ -157,7 +157,7 @@ pub(crate) async fn start(
     registry: &Arc<Registry>,
     base: &Path,
     stopped: oneshot::Receiver<()>,
-    previous: &[TcpListeners],
+    previous: &[Listeners],
 ) -> Result<Started, Error> {
     let count = count(config.runtime);
     let config = Arc::new(config);

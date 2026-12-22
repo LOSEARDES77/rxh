@@ -24,7 +24,7 @@
 //! the new one included.
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Lease, lease, ready, spawn, take};
+pub(crate) use linux::{Lease, has, lease, ready, spawn, take};
 #[cfg(target_os = "linux")]
 pub use linux::{handed_over, is_upgrade};
 
@@ -137,6 +137,14 @@ mod linux {
             .iter()
             .position(|(address, _)| is_bound_to(address, wanted))?;
         Some(sockets.swap_remove(position).1)
+    }
+
+    /// Whether [`take`] would find a socket.
+    pub(crate) fn has(wanted: &Address) -> bool {
+        locked(&RECEIVED)
+            .sockets
+            .iter()
+            .any(|(address, _)| is_bound_to(address, wanted))
     }
 
     /// Whether a socket at `address` listens on `wanted`. The admin unix

@@ -225,9 +225,7 @@ async fn reload(cli: &Cli, client: &AdminClient) -> Result<(), String> {
             println!("Sent SIGHUP to {pid}");
             Ok(())
         }
-        Err(err) => Err(format!(
-            "reload rejected, the running configuration is unchanged: {err}"
-        )),
+        Err(err) => Err(err.of_change("reload rejected, the running configuration is unchanged")),
     }
 }
 
@@ -552,13 +550,37 @@ pub(crate) fn runs_on(cli: &Cli, daemon: &Path) -> bool {
 /// so it writes files the user of the CLI may not, else on the files.
 /// Prints what was done.
 async fn save(cli: &Cli, client: &AdminClient, change: &Edit) -> Result<(), String> {
+    save_to(cli, client, change, "/config/edit").await?;
+    Ok(())
+}
+
+/// [`save`], and reloads the daemon if it runs. A daemon that refuses the
+/// new configuration puts its files back.
+async fn save_and_reload(cli: &Cli, client: &AdminClient, change: &Edit) -> Result<(), String> {
+    if save_to(cli, client, change, "/config/edit?reload=true").await? {
+        println!("Daemon reloaded");
+        return Ok(());
+    }
+    apply(client).await
+}
+
+/// Saves `change` through `route` of the daemon or on the files, see
+/// [`save`]. Whether the daemon reloaded too: an older one does not.
+async fn save_to(
+    cli: &Cli,
+    client: &AdminClient,
+    change: &Edit,
+    route: &str,
+) -> Result<bool, String> {
+    let mut reloaded = false;
     let message = match daemon_config(client).await? {
         Some(daemon) if runs_on(cli, &daemon) => {
             let body = serde_json::to_value(change).map_err(|err| err.to_string())?;
             let answer = client
-                .post("/config/edit", Some(body))
+                .post(route, Some(body))
                 .await
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| err.of_change("not saved"))?;
+            reloaded = answer["reloaded"] == true;
             answer["message"].as_str().unwrap_or("Saved").to_owned()
         }
         Some(_) | None => {
@@ -569,7 +591,7 @@ async fn save(cli: &Cli, client: &AdminClient, change: &Edit) -> Result<(), Stri
         }
     };
     println!("{message}");
-    Ok(())
+    Ok(reloaded)
 }
 
 /// Prints the effective configuration.
@@ -625,7 +647,7 @@ async fn apply(client: &AdminClient) -> Result<(), String> {
             println!("Daemon not running, the change applies on the next start");
             Ok(())
         }
-        Err(err) => Err(format!("saved, but the daemon rejected the reload: {err}")),
+        Err(err) => Err(err.of_change("saved, but the daemon rejected the reload")),
     }
 }
 
@@ -789,12 +811,10 @@ async fn pool(cli: &Cli, client: &AdminClient, command: PoolCommand) -> Result<(
                 health_interval,
                 fail_duration,
             };
-            save(cli, client, &Edit::AddPool { name, spec, file }).await?;
-            apply(client).await
+            save_and_reload(cli, client, &Edit::AddPool { name, spec, file }).await
         }
         PoolCommand::Remove { name } => {
-            save(cli, client, &Edit::RemovePool { name }).await?;
-            apply(client).await
+            save_and_reload(cli, client, &Edit::RemovePool { name }).await
         }
     }
 }
@@ -851,12 +871,10 @@ async fn service(cli: &Cli, client: &AdminClient, command: ServiceCommand) -> Re
                 uri,
                 host,
             };
-            save(cli, client, &Edit::AddService { spec, file }).await?;
-            apply(client).await
+            save_and_reload(cli, client, &Edit::AddService { spec, file }).await
         }
         ServiceCommand::Remove { service } => {
-            save(cli, client, &Edit::RemoveService { service }).await?;
-            apply(client).await
+            save_and_reload(cli, client, &Edit::RemoveService { service }).await
         }
     }
 }

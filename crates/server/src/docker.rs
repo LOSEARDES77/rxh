@@ -48,8 +48,8 @@ use hyper::client::conn::http1::{self, SendRequest};
 use hyper::{Request, Response, header};
 use hyper_util::rt::TokioIo;
 use rxh_core::config::{
-    ActiveHealth, Backend, CatalogKind, Config, ContainerProvider, Docker, Policy, Server,
-    UpstreamGroup, is_group_name,
+    ActiveHealth, Backend, CatalogKind, Config, ContainerProvider, Docker, Policy, Protocol,
+    Server, UpstreamGroup, is_group_name,
 };
 use rxh_core::duration;
 use rxh_core::matcher::HostPattern;
@@ -75,8 +75,9 @@ const SERVICES: &str = "/services?filters=%7B%22label%22%3A%5B%22rxh.enable%3Dtr
 /// Swarm tasks meant to run.
 const TASKS: &str = "/tasks?filters=%7B%22desired-state%22%3A%5B%22running%22%5D%7D";
 
-/// Every container of one provider, sent each time they may have changed.
-pub(crate) type Updates = mpsc::Sender<(Provider, Vec<Container>)>;
+/// Every container of one provider, sent each time they may have changed, or
+/// `None` when they cannot be listed, for each new reason.
+pub(crate) type Updates = mpsc::Sender<(Provider, Option<Vec<Container>>)>;
 
 /// Wait before connecting again to a Docker daemon that failed.
 const RETRY: Duration = Duration::from_secs(2);
@@ -432,9 +433,16 @@ struct Health {
     interval: Option<Duration>,
 }
 
+/// Service a pool is named after by default, or a container on its own:
+/// its Compose project, if it has one, and its name. Two of them never share
+/// a pool, whatever the names add up to.
+type Owner = (Option<String>, String);
+
 /// What the labels of one container ask for.
 struct Target {
     pool: String,
+    /// Service the pool is named after, `None` with `rxh.pool`.
+    owner: Option<Owner>,
     policy: Option<Policy>,
     hosts: Vec<String>,
     groups: Vec<String>,
@@ -592,9 +600,17 @@ impl Container {
             ),
         };
 
-        let pool = match pool {
-            Some(pool) => pool.to_owned(),
-            None => self.default_pool(),
+        let (pool, owner) = match pool {
+            Some(pool) => (pool.to_owned(), None),
+            None => {
+                let owner = self.owner();
+                let pool = match &owner {
+                    // Project names have no dot.
+                    (Some(project), service) => format!("{project}.{service}"),
+                    (None, name) => name.clone(),
+                };
+                (pool, Some(owner))
+            }
         };
         let valid_name = !pool.is_empty()
             && pool
@@ -608,6 +624,7 @@ impl Container {
 
         Ok(Target {
             pool,
+            owner,
             policy,
             hosts,
             groups,
@@ -624,20 +641,19 @@ impl Container {
         })
     }
 
-    /// The Swarm service of a task, `PROJECT-SERVICE` for Compose
-    /// containers, so the replicas of a service share a pool, else the
-    /// container name.
-    fn default_pool(&self) -> String {
+    /// The Swarm or catalog service, or the Compose project and service, so
+    /// the replicas of a service share a pool, else the container name.
+    fn owner(&self) -> Owner {
         if let Some(service) = &self.service {
-            return service.clone();
+            return (None, service.clone());
         }
         let label = |name: &str| self.labels.get(name);
         match (
             label("com.docker.compose.project"),
             label("com.docker.compose.service"),
         ) {
-            (Some(project), Some(service)) => format!("{project}-{service}"),
-            _ => self.name.clone(),
+            (Some(project), Some(service)) => (Some(project.clone()), service.clone()),
+            _ => (None, self.name.clone()),
         }
     }
 }
@@ -647,6 +663,8 @@ impl Container {
 pub(crate) struct Route {
     source: Provider,
     pool: String,
+    /// Set once a container without `rxh.pool` is in the pool.
+    owner: Option<Owner>,
     policy: Option<Policy>,
     /// Hosts of the HTTP server; unused with `tcp_listen`.
     hosts: Vec<String>,
@@ -720,6 +738,9 @@ pub(crate) struct Plan {
     members: BTreeMap<String, Vec<Backend>>,
     /// Containers and pools left out, with the reason.
     pub(crate) ignored: Vec<String>,
+    /// Whether a pool was left out because its address cannot be bound, which
+    /// can change without the containers changing.
+    pub(crate) blocked: bool,
 }
 
 impl Plan {
@@ -750,6 +771,25 @@ pub(crate) fn log_ignored(ignored: &[String], known: &[String]) {
 /// cannot be routed, or that would make the configuration invalid, is left
 /// out. Containers of a provider whose section is not set are not routed.
 pub(crate) fn plan(config: &Config, containers: &[Container]) -> (Config, Plan) {
+    plan_checked(config, containers, |_| Ok(()))
+}
+
+/// [`plan`] that also leaves out the pools whose address `can_listen` fails
+/// for, so that they do not keep the others from being routed. The addresses
+/// of the servers of `config` are not checked.
+pub(crate) fn plan_checked(
+    config: &Config,
+    containers: &[Container],
+    can_listen: impl Fn(SocketAddr) -> io::Result<()>,
+) -> (Config, Plan) {
+    // Checked once each: many pools share the address of their provider.
+    let mut checked: BTreeMap<SocketAddr, Result<(), String>> = config
+        .servers
+        .iter()
+        .filter(|server| server.protocol != Protocol::Udp)
+        .flat_map(|server| &server.listen)
+        .map(|address| (*address, Ok(())))
+        .collect();
     let mut effective = config.clone();
     let mut plan = Plan::default();
 
@@ -785,6 +825,7 @@ pub(crate) fn plan(config: &Config, containers: &[Container]) -> (Config, Plan) 
             plan.routes.push(Route {
                 source,
                 pool: target.pool,
+                owner: target.owner,
                 policy: target.policy,
                 hosts: target.hosts,
                 groups: target.groups,
@@ -802,6 +843,15 @@ pub(crate) fn plan(config: &Config, containers: &[Container]) -> (Config, Plan) 
             )));
             continue;
         }
+        // `rxh.pool` names a pool to join; default names that look the same
+        // belong to somebody else.
+        if route.owner.is_some() && target.owner.is_some() && route.owner != target.owner {
+            plan.ignored.push(ignore(&format!(
+                "pool {} is already the one of another service, set rxh.pool",
+                route.pool
+            )));
+            continue;
+        }
         if route.policy != target.policy
             || route.tcp_listen != target.tcp_listen
             || route.tls != target.tls
@@ -814,6 +864,9 @@ pub(crate) fn plan(config: &Config, containers: &[Container]) -> (Config, Plan) 
                 route.pool
             )));
             continue;
+        }
+        if route.owner.is_none() {
+            route.owner = target.owner;
         }
         for host in target.hosts {
             if !route.hosts.contains(&host) {
@@ -835,6 +888,7 @@ pub(crate) fn plan(config: &Config, containers: &[Container]) -> (Config, Plan) 
         routes,
         members,
         ignored,
+        blocked,
     } = &mut plan;
     routes.retain(|route| {
         let mut candidate = effective.clone();
@@ -844,6 +898,17 @@ pub(crate) fn plan(config: &Config, containers: &[Container]) -> (Config, Plan) 
                 .with_https_redirects()
                 .validate()
                 .map_err(|err| err.to_string())
+        });
+        let outcome = outcome.and_then(|()| {
+            let added = candidate.servers.last().expect("add_to added a server");
+            for &address in &added.listen {
+                checked
+                    .entry(address)
+                    .or_insert_with(|| can_listen(address).map_err(|err| err.to_string()))
+                    .clone()
+                    .inspect_err(|_| *blocked = true)?;
+            }
+            Ok(())
         });
         match outcome {
             Ok(()) => {
@@ -881,7 +946,7 @@ struct Actor {
 /// Sends the routable containers of the engine `settings` point at to
 /// `updates`: once after connecting, then after every container that starts
 /// or dies, or every `refresh` for Swarm. While the engine cannot be reached
-/// nothing is sent, so the last containers stay routed, and the connection is
+/// no container is sent, so the last ones stay routed, and the connection is
 /// retried forever.
 pub(crate) async fn watch(settings: Docker, updates: Updates) {
     let endpoint = settings.endpoint();
@@ -897,6 +962,9 @@ pub(crate) async fn watch(settings: Docker, updates: Updates) {
                 if reason != last_error {
                     eprintln!("Docker => {endpoint}: {reason}, retrying every {RETRY:?}");
                     last_error = reason;
+                    if updates.send((Provider::Docker, None)).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -910,7 +978,11 @@ async fn poll_swarm(endpoint: &str, refresh: Duration, updates: &Updates) -> Res
         let services = list(endpoint, SERVICES, "service list").await?;
         let tasks = list(endpoint, TASKS, "task list").await?;
         let containers = parse_swarm(&services, &tasks)?;
-        if updates.send((Provider::Docker, containers)).await.is_err() {
+        if updates
+            .send((Provider::Docker, Some(containers)))
+            .await
+            .is_err()
+        {
             return Ok(());
         }
         tokio::time::sleep(refresh).await;
@@ -934,7 +1006,11 @@ async fn follow(
         let body = list(endpoint, CONTAINERS, "container list").await?;
         let mut containers = parse_containers(&body, provider)?;
         containers.retain(|container| !dead.contains(&container.id));
-        if updates.send((Provider::Docker, containers)).await.is_err() {
+        if updates
+            .send((Provider::Docker, Some(containers)))
+            .await
+            .is_err()
+        {
             return Ok(());
         }
 
@@ -1043,8 +1119,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use rxh_core::config::Protocol;
-
     use super::*;
 
     fn container(name: &str, address: &str, ports: &[u16], labels: &[(&str, &str)]) -> Container {
@@ -1279,10 +1353,76 @@ mod tests {
             ],
         )
         .1;
-        assert_eq!(members(&plan, "shop-web").len(), 2);
+        assert_eq!(members(&plan, "shop.web").len(), 2);
 
         let alone = container("alone", "10.0.0.3", &[80], &[("rxh.http.host", "x.test")]);
         assert_eq!(super::plan(&config(""), &[alone]).1.routes[0].pool, "alone");
+    }
+
+    #[test]
+    fn default_pools_of_different_owners_do_not_merge() {
+        let compose = |name: &str, address: &str, project: &str, service: &str| {
+            let host = format!("{service}.{project}.test");
+            let labels = [
+                ("rxh.http.host", host.as_str()),
+                ("com.docker.compose.project", project),
+                ("com.docker.compose.service", service),
+            ];
+            container(name, address, &[80], &labels)
+        };
+        // Both are `team-a-web` when joined with a dash.
+        let team = compose("team-a-web-1", "10.0.0.1", "team", "a-web");
+        let team_a = compose("team-a-web-1-x", "10.0.0.2", "team-a", "web");
+        let (_, plan) = super::plan(&config(""), &[team.clone(), team_a]);
+        assert_eq!(plan.ignored, [""; 0]);
+        assert_eq!(members(&plan, "team.a-web"), ["10.0.0.1:80"]);
+        assert_eq!(members(&plan, "team-a.web"), ["10.0.0.2:80"]);
+
+        // A container may have any name, that of a Compose pool too: it does
+        // not get into the pool, even after one that asked for it.
+        let host = ("rxh.http.host", "x.test");
+        let named = container("team.a-web", "10.0.0.3", &[80], &[host]);
+        let joins = container(
+            "joins",
+            "10.0.0.4",
+            &[80],
+            &[host, ("rxh.pool", "team.a-web")],
+        );
+        let (_, plan) = super::plan(&config(""), &[named, team, joins]);
+        assert_eq!(
+            members(&plan, "team.a-web"),
+            ["10.0.0.4:80", "10.0.0.1:80"],
+            "rxh.pool joins the pool it names"
+        );
+        assert_eq!(plan.ignored.len(), 1, "{:?}", plan.ignored);
+        assert!(
+            plan.ignored[0].contains("container team.a-web: pool team.a-web is already"),
+            "{:?}",
+            plan.ignored
+        );
+    }
+
+    #[test]
+    fn a_pool_whose_address_is_taken_is_left_out() {
+        let containers = [
+            container("db", "10.0.0.1", &[5432], &[("rxh.tcp.listen", ":5432")]),
+            container("web", "10.0.0.2", &[80], &[("rxh.http.host", "a.test")]),
+        ];
+        let taken = |address: SocketAddr| {
+            if address.port() == 5432 {
+                return Err(io::Error::from(io::ErrorKind::AddrInUse));
+            }
+            Ok(())
+        };
+
+        let (effective, plan) = plan_checked(&config(""), &containers, taken);
+
+        assert!(plan.blocked);
+        assert_eq!(plan.routes.len(), 1);
+        assert_eq!(effective.servers[0].name.as_deref(), Some("docker-web"));
+        assert_eq!(plan.ignored.len(), 1);
+        assert!(plan.ignored[0].starts_with("Docker => ignored pool db: "));
+        assert!(!super::plan(&config(""), &containers).1.blocked);
     }
 
     #[test]

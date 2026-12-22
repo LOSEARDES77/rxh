@@ -1,5 +1,5 @@
-//! Admin API routes, reloads through it (including the rollback when a new
-//! listener cannot bind) and `/stop`.
+//! Admin API routes, reloads through it and `/stop`. Reloads next to open
+//! connections are in `reload.rs`.
 
 mod util;
 
@@ -365,51 +365,7 @@ async fn reload_applies_valid_files_and_rejects_broken_ones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn failed_reload_after_stopping_the_old_listeners_restores_them() {
-    let old = util::backend("old").await;
-    let new = util::backend("new").await;
-    let echo = util::udp_echo("e:").await;
-    let (admin, web) = (free_address(), free_address());
-    // UDP listeners bind without SO_REUSEPORT: a busy port fails with
-    // `AddrInUse`, which makes the daemon stop the old generation first.
-    let squatter = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let busy = squatter.local_addr().expect("address");
-
-    let directory = tempfile::tempdir().expect("temp dir");
-    let config_path = directory.path().join("rxh.toml");
-    let web_server = |backend: SocketAddr| {
-        format!(
-            "[admin]\nlisten = \"{admin}\"\n[[server]]\nname = \"web\"\nlisten = \"{web}\"\nforward = \"{backend}\"\n"
-        )
-    };
-    fs::write(&config_path, web_server(old)).expect("write");
-    let _daemon = start(&config_path, admin).await;
-    assert_eq!(body_of(web).await, "old");
-
-    fs::write(
-        &config_path,
-        format!(
-            "{}[[server]]\nlisten = \"{busy}\"\nprotocol = \"udp\"\nforward = \"{echo}\"\n",
-            web_server(new)
-        ),
-    )
-    .expect("write");
-    let (status, json) = send(admin, Method::POST, "/reload", "").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(!error_text(&json).is_empty());
-
-    // The previous configuration runs again and the admin API reports it.
-    util::eventually(async || TcpStream::connect(web).await.is_ok() && body_of(web).await == "old")
-        .await;
-    let (_, status) = get(admin, "/status").await;
-    let servers = status["servers"].as_array().expect("servers");
-    assert_eq!(servers.len(), 1, "{status}");
-    assert_eq!(servers[0]["name"], "web");
-    drop(squatter);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn udp_listener_is_rebound_on_reload() {
+async fn udp_listener_is_handed_over_on_reload() {
     let one = util::udp_echo("one:").await;
     let two = util::udp_echo("two:").await;
     let admin = free_address();
@@ -445,9 +401,8 @@ async fn udp_listener_is_rebound_on_reload() {
     }
     util::eventually(async || exchange(listen).await == "one:hi").await;
 
-    // The same UDP port cannot be bound twice, so each reload goes through
-    // the stop-then-start path. The open sessions share the listening socket:
-    // the stop must close it with them, or the start finds the port in use.
+    // Open sessions share the listening socket: they must end with the old
+    // configuration, or it would go on answering part of the clients.
     for (backend, answer) in [(two, "two:hi"), (one, "one:hi")].repeat(4) {
         let clients: Vec<_> = (0..16).map(|_| tokio::spawn(exchange(listen))).collect();
         for client in clients {

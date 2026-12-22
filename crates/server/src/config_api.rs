@@ -434,7 +434,8 @@ impl Content {
 }
 
 /// `POST /config/edit`: applies an [`Edit`] of the CLI to the files and
-/// answers `{"message"}`, what was done. Does not reload: the CLI does, or
+/// answers `{"message", "reloaded"}`, what was done. With `?reload=true` it
+/// reloads too, and puts the files back if that fails; without it the CLI
 /// changes the running pool itself. For administrators.
 pub(crate) async fn edit(
     state: &Arc<AdminState>,
@@ -445,21 +446,43 @@ pub(crate) async fn edit(
         if !caller.is_admin() {
             return Err(forbidden(admin::NEEDS_ADMIN));
         }
+        let reload = request.uri().query() == Some("reload=true");
         let change: Edit = json_body(request).await?;
-        let main: PathBuf = main_path(state)?;
-        let _saving = state.saving.lock().await;
-        blocking(move || {
-            change.apply(&main).map_err(|err| match err {
-                SaveError::Invalid(message) => (StatusCode::BAD_REQUEST, without_source(&message)),
-                SaveError::Io(message) => internal(without_source(&message)),
+        let state: Arc<AdminState> = Arc::clone(state);
+        // A task of its own, as in [`save`].
+        let saved = tokio::task::spawn(async move {
+            let main: PathBuf = main_path(&state)?;
+            let _saving = state.saving.lock().await;
+            let (message, files) = blocking(move || {
+                change.save(&main).map_err(|err| match err {
+                    SaveError::Invalid(message) => {
+                        (StatusCode::BAD_REQUEST, without_source(&message))
+                    }
+                    SaveError::Io(message) => internal(without_source(&message)),
+                })
             })
-        })
-        .await
+            .await?;
+            if reload {
+                reload_or_restore(&state, files)
+                    .await
+                    .map_err(|(status, message)| {
+                        (
+                            status,
+                            format!("the reload failed, the files were put back: {message}"),
+                        )
+                    })?;
+            }
+            Ok((message, reload))
+        });
+        saved
+            .await
+            .unwrap_or_else(|err| Err(internal(err.to_string())))
     };
     match edited.await {
-        Ok(message) => {
+        Ok((message, reloaded)) => {
             println!("Admin => {message}");
-            admin::json_response(StatusCode::OK, &json!({ "message": message }))
+            let answer = json!({ "message": message, "reloaded": reloaded });
+            admin::json_response(StatusCode::OK, &answer)
         }
         Err((status, message)) => admin::error(status, &message),
     }
@@ -769,20 +792,29 @@ async fn save(
         let _saving = state.saving.lock().await;
         let file: ConfigFile =
             blocking(move || write(&main, index, revision.as_deref(), change)).await?;
-        let Err((status, message)) = admin::request(&state, Control::Reload).await else {
-            println!("Admin => Saved {}", file.path().display());
-            return Ok(());
-        };
-        blocking(move || {
-            edit::restore(&[&file])
-                .map_err(|err| internal(format!("the reload failed and {err} was not put back")))
-        })
-        .await?;
-        Err((status, without_source(&message)))
+        let path: PathBuf = file.path().to_owned();
+        reload_or_restore(&state, vec![file]).await?;
+        println!("Admin => Saved {}", path.display());
+        Ok(())
     });
     saved
         .await
         .unwrap_or_else(|err| Err(internal(err.to_string())))
+}
+
+/// Reloads the configuration after `files` were written, and puts them back
+/// if that fails. The caller holds `state.saving`.
+async fn reload_or_restore(state: &AdminState, files: Vec<ConfigFile>) -> Result<(), Failure> {
+    let Err((status, message)) = admin::request(state, Control::Reload).await else {
+        return Ok(());
+    };
+    blocking(move || {
+        let files: Vec<&ConfigFile> = files.iter().collect();
+        edit::restore(&files)
+            .map_err(|err| internal(format!("the reload failed and {err} was not put back")))
+    })
+    .await?;
+    Err((status, without_source(&message)))
 }
 
 /// Writes file `index` with `change` applied. An error leaves it as it was.

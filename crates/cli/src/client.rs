@@ -30,6 +30,10 @@ pub(crate) enum ClientError {
     /// The daemon answered with an error status.
     Api { status: StatusCode, message: String },
 
+    /// The daemon did not answer in [`TIMEOUT`]. It may still do what it was
+    /// asked.
+    Timeout,
+
     /// The answer was not valid JSON or HTTP.
     Protocol(String),
 }
@@ -44,6 +48,7 @@ impl fmt::Display for ClientError {
                  usermod -aG rxh $USER`, then log in again) or use sudo"
             ),
             ClientError::Api { status, message } => write!(f, "{message} ({status})"),
+            ClientError::Timeout => write!(f, "no answer from the daemon in {TIMEOUT:?}"),
             ClientError::Protocol(message) => write!(f, "bad answer from daemon: {message}"),
         }
     }
@@ -119,7 +124,7 @@ impl AdminClient {
     ) -> Result<(StatusCode, Bytes), ClientError> {
         tokio::time::timeout(TIMEOUT, self.send(method, path, body))
             .await
-            .map_err(|_| ClientError::Protocol(String::from("timed out")))?
+            .map_err(|_| ClientError::Timeout)?
     }
 
     async fn send(
@@ -196,6 +201,21 @@ impl AdminClient {
             .map_err(|err| ClientError::Protocol(err.to_string()))?
             .to_bytes();
         Ok((status, bytes))
+    }
+}
+
+impl ClientError {
+    /// The message for a change the daemon was asked for: `rejected` and the
+    /// reason if it refused, else that nobody knows what came of it.
+    pub(crate) fn of_change(&self, rejected: &str) -> String {
+        match self {
+            Self::Timeout | Self::Protocol(_) => {
+                format!("{self}: the result is unknown, see `rxh status` and the log of the daemon")
+            }
+            Self::Api { .. } | Self::Unreachable(_) | Self::Denied(_) => {
+                format!("{rejected}: {self}")
+            }
+        }
     }
 }
 

@@ -2,16 +2,18 @@
 //! API and reloads without dropping connections.
 //!
 //! A reload builds a complete new generation (pools, listeners, health
-//! checks) next to the running one. The new generation duplicates unchanged
-//! TCP listeners, then the old one stops accepting and
-//! drains its connections in the background. If the configuration is invalid
-//! the old generation keeps running untouched.
+//! checks) next to the running one. The new generation duplicates the TCP and
+//! UDP sockets of the addresses that stay and binds the new ones, then the
+//! old one stops accepting and drains its connections in the background. If
+//! the configuration is invalid or an address cannot be bound, the old
+//! generation keeps running untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env::VarError;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use rxh_core::config::{
@@ -19,6 +21,7 @@ use rxh_core::config::{
     Protocol, Runtime, Tls,
 };
 use rxh_core::placeholder::{self, Lookup};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -33,10 +36,11 @@ use crate::error::Error;
 use crate::http3::{self, Endpoints};
 use crate::include;
 use crate::log::Logger;
-use crate::master::{Master, ServerInfo, TcpListeners};
+use crate::master::{Listeners, Master, ServerInfo};
 use crate::oidc;
 use crate::per_core;
 use crate::registry::Registry;
+use crate::server;
 use crate::session::Sessions;
 use crate::systemd;
 use crate::tls::{self, AdminTls};
@@ -131,7 +135,7 @@ enum Source {
 
 /// One running configuration.
 struct Generation {
-    tcp_listeners: Vec<TcpListeners>,
+    listeners: Vec<Listeners>,
     config: Arc<Config>,
     registry: Arc<Registry>,
     servers: Vec<ServerInfo>,
@@ -146,6 +150,9 @@ struct Generation {
     routes: Vec<Route>,
     /// Containers, instances and pools that are not routed, already logged.
     ignored: Vec<String>,
+    /// Whether provider routes are missing that may work later, without a
+    /// change of the containers: an address is taken, for example.
+    blocked: bool,
     /// The `[admin]` table the admin API started with, which the upstream
     /// connections are guarded against: a reload does not change it.
     admin: Admin,
@@ -156,11 +163,65 @@ struct Generation {
     logger: Arc<Logger>,
 }
 
+/// UDP sockets of the running generation that the next one has no use for,
+/// open to be bound next to (`SO_REUSEPORT`) until this is dropped: another
+/// server, or HTTP/3, may take over their port on an address that overlaps.
+/// Without `SO_REUSEPORT` (Windows) such a change needs a restart.
+struct SharedUdp(Vec<Arc<UdpSocket>>);
+
+impl SharedUdp {
+    fn open(running: &[Listeners], next: &Config) -> Self {
+        // A socket that stays must still conflict: two servers on
+        // overlapping addresses would not start again after a restart.
+        let kept: BTreeSet<&SocketAddr> = next
+            .servers
+            .iter()
+            .filter(|server| server.protocol == Protocol::Udp)
+            .flat_map(|server| &server.listen)
+            .collect();
+        let sockets = running
+            .iter()
+            .flat_map(|listeners| &listeners.udp)
+            .filter(|(address, _)| !kept.contains(address))
+            .filter_map(|(_, socket)| socket.upgrade())
+            .collect();
+        let shared = Self(sockets);
+        shared.set(/* reuse_port= */ true);
+        shared
+    }
+
+    fn set(&self, reuse_port: bool) {
+        #[cfg(unix)]
+        for socket in &self.0 {
+            if let Err(err) = socket2::SockRef::from(&**socket).set_reuse_port(reuse_port) {
+                eprintln!("Main => SO_REUSEPORT of a UDP socket not changed: {err}");
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = reuse_port;
+    }
+
+    fn ports(&self) -> impl Iterator<Item = u16> {
+        self.0
+            .iter()
+            .filter_map(|socket| Some(socket.local_addr().ok()?.port()))
+    }
+}
+
+impl Drop for SharedUdp {
+    fn drop(&mut self) {
+        self.set(/* reuse_port= */ false);
+    }
+}
+
 impl Generation {
     /// Starts `config` with routes to the Docker `containers`, and hands the
     /// new HTTP/3 connections of `endpoints` to it. Relative `[acme]` and
     /// `[geoip]` paths are joined to `base`. `admin` is the `[admin]` table in
     /// force, and `cluster` the cluster the state is shared with.
+    ///
+    /// The generation that owns `running`, if any, is left as it was when
+    /// this fails: every address is bound before anything is taken from it.
     #[allow(clippy::too_many_arguments)]
     async fn start(
         config: Config,
@@ -170,12 +231,12 @@ impl Generation {
         endpoints: &Endpoints,
         admin: &Admin,
         cluster: Option<&Arc<Cluster>>,
-        previous_tcp: &[TcpListeners],
+        running: &[Listeners],
     ) -> Result<Self, Error> {
         // What runs has the implicit HTTP to HTTPS redirect servers and the
         // Docker routes; what the admin API shows and edits is the
         // configuration as written.
-        let (mut effective, plan) = docker::plan(&config, &containers);
+        let (mut effective, plan) = plan_free(&config, &containers, running);
         // The admin API that listens is the one of the first configuration,
         // whatever `[admin]` a reload brings: that is the one to keep the
         // upstream connections away from.
@@ -192,37 +253,35 @@ impl Generation {
         if let Some(previous) = previous {
             registry.inherit(previous);
         }
-        // A `udp` server taking over the port of a QUIC endpoint must be
-        // able to bind it.
-        endpoints.release(&effective).await;
+        let mut running = running.to_vec();
+        let shared_udp = SharedUdp::open(&running, &effective);
+        if let Some(first) = running.first_mut() {
+            first.shared_udp_ports = endpoints.ports();
+            first.shared_udp_ports.extend(shared_udp.ports());
+        }
         // The last step that can fail, before the listeners serve: a
         // generation that does not start leaves the QUIC endpoints to the
         // running one.
         let install = |servers: &[ServerInfo]| endpoints.install(&http3_listeners(servers));
         let (stop, stopped) = oneshot::channel::<()>();
-        let (servers, tcp_listeners, acme, task) = match effective.runtime {
+        let (servers, listeners, acme, task) = match effective.runtime {
             Runtime::Shared => {
                 let master =
-                    Master::init_with_tcp(&effective, Arc::clone(&registry), previous_tcp)?
+                    Master::init_with_previous(&effective, Arc::clone(&registry), &running)?
                         .shutdown_on(async move {
                             let _ = stopped.await;
                         });
                 let acme = acme::Manager::new(&effective, &master, base);
                 let servers = master.servers();
-                let tcp_listeners = master.tcp_listeners();
+                let listeners = master.live_listeners();
                 install(&servers)?;
-                (
-                    servers,
-                    tcp_listeners,
-                    acme,
-                    tokio::task::spawn(master.run()),
-                )
+                (servers, listeners, acme, tokio::task::spawn(master.run()))
             }
             Runtime::PerCore => {
                 // Its listeners already serve; on error, dropping `stop`
                 // stops them.
                 let started =
-                    per_core::start(effective, &registry, base, stopped, previous_tcp).await?;
+                    per_core::start(effective.clone(), &registry, base, stopped, &running).await?;
                 install(&started.servers)?;
                 (
                     started.servers,
@@ -232,6 +291,9 @@ impl Generation {
                 )
             }
         };
+        drop(shared_udp);
+        // The `udp` servers are bound: HTTP/3 leaves their ports to them.
+        endpoints.release(&effective).await;
         // Health checks, the admin API and ACME stay on the calling runtime.
         let mut health_checks = registry.start_background_tasks();
         if let Some(acme) = acme {
@@ -243,7 +305,7 @@ impl Generation {
             }));
 
         Ok(Self {
-            tcp_listeners,
+            listeners,
             config: Arc::new(config),
             registry,
             servers,
@@ -253,18 +315,11 @@ impl Generation {
             containers,
             routes: plan.routes,
             ignored: plan.ignored,
+            blocked: plan.blocked,
             admin: admin.clone(),
             cluster: cluster.cloned(),
             logger,
         })
-    }
-
-    /// Hands the QUIC endpoints back to this running generation after a
-    /// generation that failed to start released or replaced some of them.
-    fn restore_http3(&self, endpoints: &Endpoints) {
-        if let Err(err) = endpoints.install(&http3_listeners(&self.servers)) {
-            eprintln!("Main => HTTP/3 of the running configuration not restored: {err}");
-        }
     }
 
     fn current(&self) -> Current {
@@ -307,6 +362,15 @@ enum Event {
     Upgrade(Option<oneshot::Sender<Result<(), String>>>),
     Stop,
 }
+
+/// Longest wait for a stopped generation to close its UDP sockets.
+const UDP_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longest wait of a starting daemon for the containers of its providers.
+const FIRST_LISTING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a provider route left out for a busy address is tried again.
+const BLOCKED_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often `watch = true` reads the configuration files.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -498,6 +562,24 @@ impl Daemon {
             ))))
         });
 
+        // Before the admin API answers `/healthz` and the previous process
+        // of an upgrade is told to stop: the routes of the providers are
+        // part of being ready.
+        let mut signals = Signals::new()?;
+        let (updates, mut containers) = mpsc::channel(1);
+        let mut providers = Providers::new(updates);
+        providers.follow(&generation.config);
+        let mut early = self
+            .await_providers(
+                &mut containers,
+                providers.followed(),
+                &mut signals,
+                &mut generation,
+                &admin_state,
+                &endpoints,
+            )
+            .await;
+
         let admin_listener: Option<(AbortOnDrop, Lease)> = if admin_settings.enabled {
             let listener = admin::Listener::bind(&admin_settings.listen)
                 .await
@@ -589,61 +671,41 @@ impl Daemon {
         let mut successor: u32 = 0;
         let mut upgrade_reply: Option<oneshot::Sender<Result<(), String>>> = None;
 
-        let (docker_updates, mut containers) = mpsc::channel::<(Provider, Vec<Container>)>(1);
-        // Settings being followed and the task that follows them.
-        let mut docker_watch: Option<(Docker, AbortOnDrop)> = None;
-        let mut catalog_watches: BTreeMap<CatalogKind, (Catalog, AbortOnDrop)> = BTreeMap::new();
-
-        let mut signals = Signals::new()?;
         let mut polls = tokio::time::interval(WATCH_INTERVAL);
         polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut retries = tokio::time::interval(BLOCKED_INTERVAL);
+        retries.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             // After every change of configuration: `[docker]` may be new,
             // gone or point somewhere else.
-            let settings = generation.config.docker.as_ref();
-            if settings != docker_watch.as_ref().map(|(settings, _)| settings) {
-                docker_watch = settings.map(|settings| {
-                    println!(
-                        "Docker => Following the {:?} containers of {}",
-                        settings.provider,
-                        settings.endpoint()
-                    );
-                    let task = docker::watch(settings.clone(), docker_updates.clone());
-                    (settings.clone(), AbortOnDrop(tokio::task::spawn(task)))
-                });
-            }
-            for kind in CatalogKind::ALL {
-                let settings = generation.config.catalog(kind);
-                if settings == catalog_watches.get(&kind).map(|(settings, _)| settings) {
-                    continue;
-                }
-                match settings {
-                    Some(settings) => {
-                        println!(
-                            "{} => Following the services of {}",
-                            Provider::Catalog(kind).label(),
-                            settings.endpoint(kind)
-                        );
-                        let task = catalog::watch(kind, settings.clone(), docker_updates.clone());
-                        let task = AbortOnDrop(tokio::task::spawn(task));
-                        catalog_watches.insert(kind, (settings.clone(), task));
-                    }
-                    None => {
-                        catalog_watches.remove(&kind);
-                    }
-                }
-            }
+            providers.follow(&generation.config);
 
             let event = tokio::select! {
+                Some(event) = async { early.take() } => event,
                 event = signals.next() => event,
                 Some((source, update)) = containers.recv() => {
-                    let mut merged = generation.containers.clone();
-                    merged.retain(|container| container.source != source);
-                    merged.extend(update);
-                    merged.sort_by_key(|container| container.source);
-                    self.follow_docker(source, merged, &mut generation, &admin_state, &endpoints)
+                    if let Some(update) = update {
+                        self.follow_docker(
+                            source,
+                            update,
+                            &mut generation,
+                            &admin_state,
+                            &endpoints,
+                        )
                         .await;
+                    }
+                    continue;
+                }
+                _ = retries.tick(), if generation.blocked => {
+                    self.update_routes(
+                        generation.containers.clone(),
+                        "A provider address may be free",
+                        &mut generation,
+                        &admin_state,
+                        &endpoints,
+                    )
+                    .await;
                     continue;
                 }
                 Some(control) = controls.recv() => match control {
@@ -834,40 +896,106 @@ impl Daemon {
             .await
     }
 
-    /// Takes in the containers Docker runs and the catalog instances now.
-    /// Replicas that come and go
-    /// only change the members of the running pools; a change of routes
-    /// swaps the generation, as a reload does.
+    /// Waits until each provider of `pending` has listed its containers once,
+    /// and routes to them. Gives up after [`FIRST_LISTING_TIMEOUT`], and on
+    /// a provider that cannot be reached: the daemon starts without it. In a
+    /// hot binary upgrade it is tried until the end of the wait, as the
+    /// previous process has its routes. Returns the signal that ended the
+    /// wait, if one did.
+    async fn await_providers(
+        &self,
+        containers: &mut mpsc::Receiver<(Provider, Option<Vec<Container>>)>,
+        mut pending: BTreeSet<Provider>,
+        signals: &mut Signals,
+        generation: &mut Generation,
+        admin: &AdminState,
+        endpoints: &Endpoints,
+    ) -> Option<Event> {
+        let deadline = tokio::time::Instant::now() + FIRST_LISTING_TIMEOUT;
+        while !pending.is_empty() {
+            tokio::select! {
+                event = signals.next() => return Some(event),
+                Some((source, update)) = containers.recv() => match update {
+                    Some(update) => {
+                        self.follow_docker(source, update, generation, admin, endpoints)
+                            .await;
+                        pending.remove(&source);
+                    }
+                    None if upgrade::is_upgrade() => {}
+                    None => {
+                        pending.remove(&source);
+                    }
+                },
+                () = tokio::time::sleep_until(deadline) => {
+                    for source in &pending {
+                        eprintln!(
+                            "{} => no answer in {FIRST_LISTING_TIMEOUT:?}, starting without its routes",
+                            source.label()
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    /// Takes in `update`, the containers Docker runs or the instances of a
+    /// catalog now.
     async fn follow_docker(
         &self,
         source: Provider,
-        containers: Vec<Container>,
+        update: Vec<Container>,
         generation: &mut Generation,
         admin: &AdminState,
         endpoints: &Endpoints,
     ) {
+        let mut containers = generation.containers.clone();
+        containers.retain(|container| container.source != source);
+        containers.extend(update);
+        containers.sort_by_key(|container| container.source);
         if containers == generation.containers {
             return;
         }
-        let (_, plan) = docker::plan(&generation.config, &containers);
+        let what = format!("{} {}s changed", source.label(), source.noun());
+        self.update_routes(containers, &what, generation, admin, endpoints)
+            .await;
+    }
+
+    /// Routes to `containers`. Replicas that come and go only change the
+    /// members of the running pools; a change of routes swaps the generation,
+    /// as a reload does. `what` happened, for the log.
+    async fn update_routes(
+        &self,
+        containers: Vec<Container>,
+        what: &str,
+        generation: &mut Generation,
+        admin: &AdminState,
+        endpoints: &Endpoints,
+    ) {
+        // Else a route on the port of the challenge-only listener looks
+        // blocked.
+        acme::release_challenge_port(&docker::plan(&generation.config, &containers).0).await;
+        let (_, plan) = plan_free(&generation.config, &containers, &generation.listeners);
         docker::log_ignored(&plan.ignored, &generation.ignored);
         generation.ignored.clone_from(&plan.ignored);
+        generation.blocked = plan.blocked;
         if plan.routes == generation.routes {
             plan.sync(&generation.registry);
             generation.containers = containers;
             return;
         }
-        println!(
-            "Main => {} {}s changed, updating the routes",
-            source.label(),
-            source.noun()
-        );
+        println!("Main => {what}, updating the routes");
         // On top of the live members, like a change from the admin API.
         let config = generation.current().live_config();
         if let Err(message) = self
-            .apply(config, containers, generation, admin, endpoints)
+            .apply(config, containers.clone(), generation, admin, endpoints)
             .await
         {
+            // The pools that run still follow their containers.
+            plan.sync(&generation.registry);
+            generation.containers = containers;
+            generation.blocked = true;
             eprintln!("Main => Provider routes not updated, keeping the running ones: {message}");
         }
     }
@@ -895,91 +1023,26 @@ impl Daemon {
             eprintln!("Main => [cluster] changes take effect after a restart");
         }
 
-        let previous_registry = Arc::clone(&generation.registry);
-        let started = Generation::start(
-            config.clone(),
-            Some(&previous_registry),
+        let next = Generation::start(
+            config,
+            Some(&generation.registry),
             self.base_dir(),
-            containers.clone(),
+            containers,
             endpoints,
             &in_force,
             cluster.as_ref(),
-            &generation.tcp_listeners,
+            &generation.listeners,
         )
-        .await;
-        let next = match started {
-            Ok(next) => next,
-            Err(Error::Io(err)) if err.kind() == io::ErrorKind::AddrInUse => {
-                // UDP sockets and platforms without SO_REUSEPORT cannot bind
-                // twice: stop first, then start, restoring the old
-                // configuration if the new one still fails.
-                let previous = Config::clone(&generation.config);
-                let previous_containers = generation.containers.clone();
-                // A UDP bind can require the old generation to stop first.
-                // Keep the unchanged TCP sockets alive across that gap, but
-                // release removed addresses that might conflict with new binds.
-                let (effective, _) = docker::plan(&config, &containers);
-                let tcp_addresses: BTreeSet<_> = effective
-                    .servers
-                    .iter()
-                    .filter(|server| server.protocol != Protocol::Udp)
-                    .flat_map(|server| &server.listen)
-                    .collect();
-                let tcp_listeners = generation.tcp_listeners.clone();
-                let held_tcp: Vec<_> = tcp_listeners
-                    .iter()
-                    .flat_map(|listeners| listeners.iter())
-                    .filter(|(address, _)| tcp_addresses.contains(address))
-                    .filter_map(|(_, listener)| listener.upgrade())
-                    .collect();
-                let old = std::mem::replace(generation, placeholder(endpoints, &in_force).await?);
-                old.stop().await.map_err(|err| err.to_string())?;
-                let base = self.base_dir();
-                let started = Generation::start(
-                    config,
-                    Some(&previous_registry),
-                    base,
-                    containers,
-                    endpoints,
-                    &in_force,
-                    cluster.as_ref(),
-                    &tcp_listeners,
-                )
-                .await;
-                let next = match started {
-                    Ok(next) => next,
-                    Err(err) => {
-                        *generation = Generation::start(
-                            previous,
-                            Some(&previous_registry),
-                            base,
-                            previous_containers,
-                            endpoints,
-                            &in_force,
-                            cluster.as_ref(),
-                            &tcp_listeners,
-                        )
-                        .await
-                        .map_err(|err| err.to_string())?;
-                        *admin
-                            .current
-                            .write()
-                            .unwrap_or_else(PoisonError::into_inner) = generation.current();
-                        return Err(err.to_string());
-                    }
-                };
-                drop(held_tcp);
-                next
-            }
-            Err(err) => {
-                generation.restore_http3(endpoints);
-                return Err(err.to_string());
-            }
-        };
-
+        .await
+        .map_err(|err| err.to_string())?;
         // A new configuration can clash with other containers.
         docker::log_ignored(&next.ignored, &generation.ignored);
         let old = std::mem::replace(generation, next);
+        let udp: Vec<Weak<UdpSocket>> = old
+            .listeners
+            .iter()
+            .flat_map(|listeners| listeners.udp.values().cloned())
+            .collect();
         *admin
             .current
             .write()
@@ -989,12 +1052,92 @@ impl Daemon {
                 eprintln!("Main => Previous configuration stopped with error: {err}");
             }
         });
+        wait_until_closed(&udp).await;
 
         println!("Main => Reload complete");
         generation
             .logger
             .op_json("info", "reloaded", "Reload complete");
         Ok(())
+    }
+}
+
+/// [`docker::plan`] without the routes on an address that is taken, neither
+/// by `running` nor free.
+fn plan_free(
+    config: &Config,
+    containers: &[Container],
+    running: &[Listeners],
+) -> (Config, docker::Plan) {
+    docker::plan_checked(config, containers, |address| {
+        if running
+            .iter()
+            .any(|listeners| listeners.tcp.contains_key(&address))
+        {
+            return Ok(());
+        }
+        server::can_listen(address)
+    })
+}
+
+/// The tasks that follow `[docker]` and the service catalogs, with the
+/// settings each one was started with.
+struct Providers {
+    updates: docker::Updates,
+    docker: Option<(Docker, AbortOnDrop)>,
+    catalogs: BTreeMap<CatalogKind, (Catalog, AbortOnDrop)>,
+}
+
+impl Providers {
+    fn new(updates: docker::Updates) -> Self {
+        Self {
+            updates,
+            docker: None,
+            catalogs: BTreeMap::new(),
+        }
+    }
+
+    /// Follows the providers of `config`, and no other.
+    fn follow(&mut self, config: &Config) {
+        let settings = config.docker.as_ref();
+        if settings != self.docker.as_ref().map(|(settings, _)| settings) {
+            self.docker = settings.map(|settings| {
+                println!(
+                    "Docker => Following the {:?} containers of {}",
+                    settings.provider,
+                    settings.endpoint()
+                );
+                let task = docker::watch(settings.clone(), self.updates.clone());
+                (settings.clone(), AbortOnDrop(tokio::task::spawn(task)))
+            });
+        }
+        for kind in CatalogKind::ALL {
+            let settings = config.catalog(kind);
+            if settings == self.catalogs.get(&kind).map(|(settings, _)| settings) {
+                continue;
+            }
+            match settings {
+                Some(settings) => {
+                    println!(
+                        "{} => Following the services of {}",
+                        Provider::Catalog(kind).label(),
+                        settings.endpoint(kind)
+                    );
+                    let task = catalog::watch(kind, settings.clone(), self.updates.clone());
+                    let task = AbortOnDrop(tokio::task::spawn(task));
+                    self.catalogs.insert(kind, (settings.clone(), task));
+                }
+                None => {
+                    self.catalogs.remove(&kind);
+                }
+            }
+        }
+    }
+
+    fn followed(&self) -> BTreeSet<Provider> {
+        let docker = self.docker.iter().map(|_| Provider::Docker);
+        let catalogs = self.catalogs.keys().map(|kind| Provider::Catalog(*kind));
+        docker.chain(catalogs).collect()
     }
 }
 
@@ -1006,20 +1149,22 @@ fn http3_listeners(servers: &[ServerInfo]) -> Vec<Arc<http3::Listener>> {
         .collect()
 }
 
-/// Empty generation used while swapping.
-async fn placeholder(endpoints: &Endpoints, admin: &Admin) -> Result<Generation, String> {
-    Generation::start(
-        Config::default(),
-        None,
-        Path::new(""),
-        Vec::new(),
-        endpoints,
-        admin,
-        None,
-        &[],
-    )
-    .await
-    .map_err(|err| err.to_string())
+/// Waits, for a moment, until the stopped generation has closed `sockets`, so
+/// that the next datagrams go to the new one and the next reload can bind
+/// the addresses this one gave up.
+async fn wait_until_closed(sockets: &[Weak<UdpSocket>]) {
+    // ponytail: polls every 5 ms, a socket has no close event.
+    let closed = async {
+        while sockets.iter().any(|socket| socket.strong_count() > 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    if tokio::time::timeout(UDP_CLOSE_TIMEOUT, closed)
+        .await
+        .is_err()
+    {
+        eprintln!("Main => The UDP sockets of the previous configuration are still open");
+    }
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -1297,9 +1442,18 @@ forward = "@api"
         let daemon = Daemon::from_config(config);
         assert!(daemon.config_path().is_none());
         let endpoints = Endpoints::default();
-        let mut generation = placeholder(&endpoints, &Admin::default())
-            .await
-            .expect("generation");
+        let mut generation = Generation::start(
+            Config::default(),
+            None,
+            Path::new(""),
+            Vec::new(),
+            &endpoints,
+            &Admin::default(),
+            None,
+            &[],
+        )
+        .await
+        .expect("generation");
         let admin = {
             let (control, _) = mpsc::channel(1);
             AdminState {
