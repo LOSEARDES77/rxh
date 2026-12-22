@@ -1934,6 +1934,17 @@
             }
           }
         },
+        "response_header_timeout": {
+          "description": "Override of `response_header_timeout` for this route: time from sending\nthe request to receiving the response headers before the client gets\n`504`. When absent the pool's setting applies.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "rewrite": {
           "description": "New URI of the request before it is forwarded or served, a\n[`Template`] starting with `/`. Without a `?` the query is kept.",
           "type": [

@@ -149,6 +149,8 @@ pub(crate) const ALLOWED: &[&str] = &[
     "forward.fallback.policy",
     "forward.fallback.choose",
     "forward.fallback.key",
+    // Per-route timeout override.
+    "response_header_timeout",
 ];
 
 /// What only an administrator sets, each for the reason given. A key that

@@ -369,6 +369,8 @@ pub struct Upstream {
     active: AtomicUsize,
     total: AtomicU64,
     failure_total: AtomicU64,
+    /// Requests retried on this upstream (this upstream was tried and then replaced).
+    retries_total: AtomicU64,
     /// HTTP responses received, with their summed latency and how many were 5xx.
     responses: AtomicU64,
     response_micros: AtomicU64,
@@ -412,6 +414,7 @@ impl Upstream {
             active: AtomicUsize::new(0),
             total: AtomicU64::new(0),
             failure_total: AtomicU64::new(0),
+            retries_total: AtomicU64::new(0),
             responses: AtomicU64::new(0),
             response_micros: AtomicU64::new(0),
             server_errors: AtomicU64::new(0),
@@ -566,6 +569,19 @@ impl Upstream {
     #[must_use]
     pub fn total_failures(&self) -> u64 {
         self.failure_total.load(Ordering::Relaxed)
+    }
+
+    /// Requests retried away from this upstream since start: the request was
+    /// attempted on this backend and then tried on another one instead.
+    #[must_use]
+    pub fn total_retries(&self) -> u64 {
+        self.retries_total.load(Ordering::Relaxed)
+    }
+
+    /// Records a retry away from this backend: a request that was attempted
+    /// here and is being forwarded to another backend instead.
+    pub fn record_retry(&self) {
+        self.retries_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// HTTP responses received since start.

@@ -215,7 +215,7 @@ impl Metrics {
 
         // Counts print as integers: `Display` of a whole `f64` has no decimals.
         type Value = fn(&rxh_core::pool::Upstream) -> f64;
-        let families: [(&str, &str, &str, Value); 7] = [
+        let families: [(&str, &str, &str, Value); 8] = [
             (
                 "rxh_upstream_requests_total",
                 "Requests and connections sent to the upstream.",
@@ -227,6 +227,12 @@ impl Metrics {
                 "Requests and connections to the upstream that failed without a response.",
                 "counter",
                 |upstream| upstream.total_failures() as f64,
+            ),
+            (
+                "rxh_upstream_retries_total",
+                "Requests retried away from this upstream to another backend.",
+                "counter",
+                |upstream| upstream.total_retries() as f64,
             ),
             (
                 "rxh_upstream_responses_total",

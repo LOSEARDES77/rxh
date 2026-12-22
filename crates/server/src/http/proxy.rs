@@ -229,6 +229,7 @@ pub(crate) async fn forward(
         preface,
         // Like Caddy, HTTPS backends get their own host as `Host` unless the user sets it.
         rewrite_host: group.dialer.is_tls() && !sets_host(route),
+        response_header_timeout: route.response_header_timeout,
     };
 
     // Like Caddy, bodyless requests with a retryable method (safe methods
@@ -348,6 +349,7 @@ pub(crate) async fn forward(
                 selection
                     .upstream
                     .record_response(unwanted.status().as_u16(), started.elapsed());
+                selection.upstream.record_retry();
                 tried.push(Arc::clone(&selection.upstream));
                 round_trip_retries -= 1;
                 tokio::time::sleep(settings.try_interval).await;
@@ -378,6 +380,7 @@ pub(crate) async fn forward(
                         if in_budget(round_trip_retries)
                             && group.pool.allow_retry(&mut retry_permit) =>
                     {
+                        selection.upstream.record_retry();
                         tried.push(Arc::clone(&selection.upstream));
                         round_trip_retries -= 1;
                         tokio::time::sleep(settings.try_interval).await;
@@ -499,6 +502,9 @@ struct Exchange<'a> {
     site: &'a Site,
     preface: &'a [u8],
     rewrite_host: bool,
+    /// Route-level override of `response_header_timeout`, or `None` to use
+    /// the pool setting.
+    response_header_timeout: Option<std::time::Duration>,
 }
 
 impl Exchange<'_> {
@@ -519,7 +525,10 @@ impl Exchange<'_> {
 
         let transport = &self.group.transport;
         let sent = transport.send(&selection.upstream, self.preface, connection, request);
-        let sent = match self.group.pool.settings().response_header_timeout {
+        let timeout = self
+            .response_header_timeout
+            .or(self.group.pool.settings().response_header_timeout);
+        let sent = match timeout {
             Some(limit) => match tokio::time::timeout(limit, sent).await {
                 Ok(sent) => Some(sent),
                 Err(_) => {

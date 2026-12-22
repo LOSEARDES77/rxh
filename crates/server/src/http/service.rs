@@ -141,6 +141,9 @@ pub(crate) struct Route {
     /// Entry `security_headers` and `cors`, each replacing the site's.
     pub(crate) security_headers: Option<SecurityHeaders>,
     pub(crate) cors: Option<Cors>,
+    /// Per-route override of the pool's `response_header_timeout`. When
+    /// `Some`, it replaces the pool setting for requests on this route.
+    pub(crate) response_header_timeout: Option<std::time::Duration>,
 }
 
 impl Route {
@@ -387,6 +390,7 @@ impl Site {
                 )?,
                 security_headers: pattern.security_headers,
                 cors: pattern.cors.as_ref().map(Cors::new),
+                response_header_timeout: pattern.response_header_timeout,
             });
         }
 

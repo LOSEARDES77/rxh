@@ -52,11 +52,11 @@ The remaining rows of PARITY.md that a load balancer needs every day.
 
 - [x] Timeouts: `read_timeout`, `write_timeout`, `response_header_timeout`,
       `stream_timeout`.
-- [ ] Per route timeout overrides.
+- [x] Per route timeout overrides.
 - [x] Prometheus metrics on the admin listener: requests, latency
       histograms, in-flight, health state per backend, per pool and per
       server.
-- [ ] A retry counter in the metrics.
+- [x] A retry counter in the metrics.
 - [x] JSON access logs with a stable field set, log rotation left to the
       system.
 - [x] `lb_retry_match`, nested `fallback`, header `+` (add), regex replace
@@ -250,7 +250,7 @@ A release people can run without reading the source.
       in the images).
 - [] FastCGI transport.
 - [] Scripting to transform requests
-  - Maybe use Plugins or WASM middleware.
+  - Plugin system, with no need to recompile the project
 - [] Beat Nginx in performance
 
 ## Far future

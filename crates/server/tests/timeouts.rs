@@ -235,6 +235,47 @@ async fn idle_http2_connections_are_closed() {
     assert!(started.elapsed() >= Duration::from_millis(150));
 }
 
+#[tokio::test]
+async fn per_route_response_header_timeout_overrides_the_pool() {
+    // Backend that always delays responding.
+    let slow = FlakyBackend::spawn(Fault::SlowHeaders(Duration::from_secs(60))).await;
+    let fast = util::backend("ok").await;
+
+    // Pool has a generous timeout but the route tightens it.
+    let proxy = util::spawn(&format!(
+        r#"
+        [upstream.api]
+        response_header_timeout = "10s"
+        backends = ["{slow}"]
+
+        [[server]]
+        listen = "127.0.0.1:0"
+        [[server.match]]
+        path = "/slow"
+        response_header_timeout = "200ms"
+        forward = "@api"
+        [[server.match]]
+        forward = "{fast}"
+        "#,
+        slow = slow.address(),
+        fast = fast,
+    ))[0];
+
+    // /slow hits the pool with the tight per-route timeout: 504.
+    let started = Instant::now();
+    let (status, _, _) = util::get(proxy, "/slow").await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "per-route timeout did not fire in time"
+    );
+
+    // Other paths use the pool's generous timeout and reach the fast backend.
+    let (status, _, body) = util::get(proxy, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"ok");
+}
+
 /// Connects and sends nothing; the proxy must hang up on its own.
 async fn silent_client_is_dropped(config: &str) {
     let proxy = util::spawn(config)[0];

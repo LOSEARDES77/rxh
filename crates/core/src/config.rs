@@ -590,6 +590,15 @@ impl Config {
                     })?;
                     continue;
                 }
+                if pattern
+                    .response_header_timeout
+                    .is_some_and(|t| t.is_zero())
+                {
+                    return invalid(format!(
+                        "{label}: match[{pattern_index}]: response_header_timeout must be greater \
+                         than zero"
+                    ));
+                }
                 let Action::Forward(forward) = &pattern.action else {
                     continue;
                 };
@@ -2492,6 +2501,17 @@ pub struct Pattern {
     /// Bytes `regexp` looks at, 4 by default (tcp only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regexp_count: Option<usize>,
+
+    /// Override of `response_header_timeout` for this route: time from sending
+    /// the request to receiving the response headers before the client gets
+    /// `504`. When absent the pool's setting applies.
+    #[serde(
+        default,
+        with = "duration::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<DurationSchema>")]
+    pub response_header_timeout: Option<Duration>,
 }
 
 impl Pattern {
@@ -2528,6 +2548,7 @@ impl Pattern {
             http_host: Vec::new(),
             regexp: None,
             regexp_count: None,
+            response_header_timeout: None,
         }
     }
 

@@ -4,6 +4,14 @@
 
 ### Added
 
+- Per-route `response_header_timeout`: a `[[server.match]]` entry may now set
+  `response_header_timeout` to override the pool-level value for requests that
+  match that route. A route with a tight limit on a slow path no longer forces
+  all other routes to share the same budget.
+- `rxh_upstream_retries_total` Prometheus counter: number of times a request
+  was retried away from each upstream (status-based or failure-based retries).
+  Pairs with `rxh_upstream_requests_total` to give a retry rate per backend.
+
 - First run without a configuration file, like Nginx Proxy Manager:
   `rxh run --init-admin ADDR` (`RXH_INIT_ADMIN`) writes the missing file with
   only the admin API on `ADDR` over HTTPS, with a self-signed certificate
