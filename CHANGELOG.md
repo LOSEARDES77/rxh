@@ -194,6 +194,23 @@
 
 ### Fixed
 
+- ACME: a certificate renewed while the configuration reloads is served by the
+  new configuration, instead of the old one staying until it expires.
+- ACME: nothing is ordered while `[acme] storage` cannot be written. A
+  certificate that cannot be saved is served from memory and saved later,
+  without a new order.
+- ACME: the wait after a failed order survives a restart (`failed.json` in the
+  storage), so a restart loop no longer calls the CA every time. Delete the file
+  and restart to try at once.
+- ACME: a CA that cannot be reached is tried again after 30 seconds, growing to
+  10 minutes, instead of after an hour.
+- ACME: up to four names are ordered at the same time, so one whose validation
+  hangs does not hold up the others. DNS-01 orders still run one at a time.
+- ACME: a failed reload that wanted the port of the challenge-only listener no
+  longer leaves it closed.
+- ACME: stopping rxh while a DNS-01 record is published no longer aborts the
+  process with a stack overflow.
+- TLS: a renewed certificate also replaces the one served to clients without SNI.
 - A stalled upload or a client that stopped reading held its connections
   forever, and `rxh stop` with them.
 - `redirect` and `handle_response` redirects with `{path}` or `{uri}` could lead

@@ -224,7 +224,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
   uses. Report a timeout as "result unknown, see `rxh status`".
 - **Done when:** the file is byte-for-byte the same after a failed `service add`.
 
-### [ ] T12. A renewed certificate is not served if a reload happens during the order `[audit]`
+### [x] T12. A renewed certificate is not served if a reload happens during the order `[audit]`
 
 - **Problem:** the new certificate goes to the old generation only. The new one
   sees a served certificate and a fresh file on disk, so it does nothing. The old
@@ -336,19 +336,19 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
   `ip_deny` and `client_auth`. When one cannot be converted, leave out the route
   it protects and exit with an error, unless a flag accepts the risk.
 
-### [ ] T23. ACME wastes certificates and waits too long `[audit]`
+### [x] T23. ACME wastes certificates and waits too long `[audit]`
 
 Four problems in `crates/server/src/acme.rs`. Separate commits or agents are fine,
 in this order:
 
-- [ ] `:848` The order is made before checking that `storage` is writable. The
+- [x] `:848` The order is made before checking that `storage` is writable. The
       certificate is issued and lost: 4 restarts, 4 certificates, none served.
       Check first, and serve from memory if saving fails.
-- [ ] `:120` The backoff is only in memory, so a restart loop calls the CA every
+- [x] `:120` The backoff is only in memory, so a restart loop calls the CA every
       time. Save the last failure in `storage`.
-- [ ] `:835` If the CA cannot be reached at start, the next try is an hour later.
+- [x] `:835` If the CA cannot be reached at start, the next try is an hour later.
       Retry connection errors after 30s, growing to 10 minutes.
-- [ ] `:804` Names are ordered one by one: two stuck ones delayed a good one by
+- [x] `:804` Names are ordered one by one: two stuck ones delayed a good one by
       130s. Run a few in parallel.
 
 ### [x] T24. Provider routes are down during upgrade and after start `[audit]`
@@ -569,6 +569,12 @@ in this order:
       command reports it and exits 1 for most Caddyfiles that protect a path. Add
       an option to the matcher, use it in the adapter, and drop the failure. Same
       for nginx `location ~*`.
+- [ ] **T94. `rxh cert renew NAME`.** `[code]` The wait after a failed order now
+      survives a restart. After fixing the cause, the only way to try at once is
+      to delete `failed.json` and restart. Add a command and an admin endpoint.
+- [ ] **T95. DNS-01 records left behind.** `[run]` Stopping rxh in the middle of a
+      DNS-01 order leaves its TXT record at the provider. Delete it before the
+      process ends, within `grace_period`.
 - [ ] **T91. JSON for every log line.** With `format = "json"`, dial errors, health
       changes and most daemon messages are still plain text on stderr. Add levels.
 - [ ] **T92. Limit password guessing in `basic_auth`.** 200 wrong passwords cost 3s

@@ -2403,7 +2403,8 @@ forward = "@app"
     certificates, and closes it afterwards. It never shares the port
     (no `SO_REUSEPORT`): if another process holds it, the attempt fails and
     is retried later. A reload that adds a server on that port closes it
-    first, and the new server answers the pending challenges. Port 80
+    first, and the new server answers the pending challenges; if that reload
+    fails, the challenge-only listener opens again. Port 80
     usually needs root or `CAP_NET_BIND_SERVICE`.
   - If only TLS or `tcp` servers use `http_port`, challenges cannot be
     answered: rxh logs it and obtains nothing.
@@ -2438,12 +2439,23 @@ forward = "@app"
   background and swapped in without a restart; a daily check renews them.
   After a failed order a name waits an hour before the next one at the same
   CA, then twice as long after each failure in a row, up to a day, also
-  across reloads (logged once); a certificate obtained starts again from an
-  hour; changing `ca` or fixing a local
-  problem (blocked or busy `http_port`) and reloading retries at once. An
+  across reloads and restarts (logged once); a certificate obtained starts
+  again from an hour; changing `ca` or fixing a local
+  problem (blocked or busy `http_port`, storage that cannot be written) and
+  reloading retries at once. To order again before the wait is over, delete
+  `failed.json` of the name in the [storage](#certificate-storage) and
+  restart. A CA that cannot be reached is tried again after 30 seconds, then
+  twice as long each time, up to 10 minutes, and at once after a restart. An
   order that is running when the configuration reloads finishes, and the new
-  configuration picks the certificate up from the storage. A round gives up
+  configuration picks the certificate up from the storage within 10 seconds.
+  Up to four names are ordered at the same time (one with DNS-01), so a name
+  whose validation hangs does not hold up the others. A round gives up
   after one minute for the account plus five minutes per name.
+- Nothing is ordered while `storage` cannot be written, as the certificate
+  would be lost at the next restart. If storing a new certificate fails after
+  all, it is served from memory, also after a reload, and storing it is tried
+  again every minute; until then `GET /acme` shows the name as `failed` with
+  `served` true. A restart before that loses it.
   Until a name has a certificate its TLS handshakes fail and an error is
   logged (once a minute per name). ACME errors never stop the daemon.
 - With `ari`, the daily check also asks the CA for the renewal window it
@@ -2558,6 +2570,7 @@ rxh-data/certificates/
   accounts/acme-v02.api.letsencrypt.org_directory.json              account per CA
   acme-v02.api.letsencrypt.org_directory/example.com/cert.pem       certificate chain
   acme-v02.api.letsencrypt.org_directory/example.com/key.pem        private key
+  acme-v02.api.letsencrypt.org_directory/example.com/failed.json    last failed order, until one succeeds
 ```
 
 Accounts and certificates are kept per CA: the directory name is the `ca` URL

@@ -9,6 +9,7 @@
 //! accounts/<CA>.json        account credentials
 //! <CA>/<domain>/cert.pem    certificate chain
 //! <CA>/<domain>/key.pem     private key
+//! <CA>/<domain>/failed.json last failed order, until one succeeds
 //! ```
 //!
 //! `<CA>` is the `ca` URL without `https://`, every character other than
@@ -27,11 +28,19 @@
 //! never ordered twice at once, and a name whose order failed at a CA waits
 //! before the next one there, whichever generation asks: [`RETRY_INTERVAL`]
 //! after the first failure, twice as long after each next one, at most
-//! [`MAX_RETRY_INTERVAL`], until an order succeeds.
-//! Rounds that stop before contacting the CA (port problems) start no
-//! backoff. The generation that did not order a certificate picks it up from
-//! the storage. The challenge-only listener is process wide too; a reload
-//! that puts a server on its port closes it first.
+//! [`MAX_RETRY_INTERVAL`], until an order succeeds. The last failed order is
+//! stored, so a restart waits too. A CA that cannot be reached is tried again
+//! sooner, see [`UNREACHABLE_INTERVAL`], and nothing is stored for it.
+//! Rounds that stop before contacting the CA (port or storage problems)
+//! start no backoff. The generation that did not order a certificate picks it
+//! up from the storage. The challenge-only listener is process wide too; a
+//! reload that puts a server on its port closes it first, and opens it again
+//! if the new configuration does not start.
+//!
+//! Up to [`PARALLEL_ORDERS`] orders of a round run at the same time. Nothing
+//! is ordered while the storage cannot be written. A certificate that cannot
+//! be stored after all is served from memory, by later generations too, and
+//! stored as soon as that works.
 //!
 //! TLS-ALPN-01 needs no port of its own: the TLS listeners of the
 //! `tls = "auto"` servers answer a handshake with ALPN `acme-tls/1` with the
@@ -52,7 +61,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hyper::header;
@@ -64,8 +73,9 @@ use instant_acme::{
     ExternalAccountKey, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use rxh_core::config::{self, AcmeChallenge, AcmeDns, Config, Protocol, Tls};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::sign::CertifiedKey;
@@ -88,6 +98,20 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Longest time between two failed orders for a name.
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Time before trying again a CA that could not be reached: no order was
+/// made, so no rate limit is at stake. Doubled after each time in a row.
+const UNREACHABLE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Longest time between two attempts to reach a CA.
+const MAX_UNREACHABLE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Time between attempts to store a certificate that is only in memory.
+const SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Most orders of one round running at the same time, so that a name whose
+/// validation hangs does not hold up the others.
+const PARALLEL_ORDERS: usize = 4;
 
 /// Time between checks while another generation's order for a name runs.
 const IN_FLIGHT_POLL: Duration = Duration::from_secs(10);
@@ -202,13 +226,17 @@ impl Published {
     /// Deletes the DNS-01 records now. What is left when the order is
     /// cancelled is deleted by a task started on drop.
     async fn withdraw_records(&mut self) {
-        for (dns, record) in self.records.drain(..) {
-            if let Err(err) = dns01::withdraw(&dns, &record).await {
-                eprintln!(
-                    "ACME => Deleting a DNS-01 record at {}: {err}",
-                    dns.provider
-                );
-            }
+        withdraw(self.records.drain(..)).await;
+    }
+}
+
+async fn withdraw(records: impl Iterator<Item = (AcmeDns, dns01::Record)>) {
+    for (dns, record) in records {
+        if let Err(err) = dns01::withdraw(&dns, &record).await {
+            eprintln!(
+                "ACME => Deleting a DNS-01 record at {}: {err}",
+                dns.provider
+            );
         }
     }
 }
@@ -234,20 +262,21 @@ impl Drop for Published {
         if !self.records.is_empty()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            let mut rest = Self::default();
-            rest.records = std::mem::take(&mut self.records);
-            runtime.spawn(async move { rest.withdraw_records().await });
+            // Not a `Published`: a runtime that is shutting down drops the
+            // task at once, which would end up here again, without end.
+            let records = std::mem::take(&mut self.records);
+            runtime.spawn(withdraw(records.into_iter()));
         }
     }
 }
 
 /// Issuance history of the names, see the module documentation.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Issuance {
     names: HashMap<String, Attempt>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Attempt {
     /// Per name, whatever the CA: two orders would race on the same files.
     in_flight: bool,
@@ -256,27 +285,57 @@ struct Attempt {
     failed: Option<Failure>,
     /// Why the last attempt obtained nothing, until the next one starts.
     error: Option<String>,
+    /// The certificate in use, while it could not be stored.
+    unsaved: Option<Unsaved>,
+}
+
+/// A certificate that is only in memory. Not `Debug`: it holds the key.
+#[derive(Clone)]
+struct Unsaved {
+    /// CA directory URL.
+    ca: String,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    /// Why it is not stored.
+    error: String,
 }
 
 #[derive(Debug)]
 struct Failure {
     /// CA directory URL.
     ca: String,
-    /// Time of the last failed order.
-    at: Instant,
+    /// Earliest time of the next order.
+    until: Instant,
     /// Failed orders in a row at `ca`.
     count: u32,
+    /// Times in a row that `ca` could not be reached since then.
+    unreachable: u32,
 }
 
-impl Failure {
-    /// Time to wait after the last failed order: [`RETRY_INTERVAL`] doubled
-    /// for each failure in a row, at most [`MAX_RETRY_INTERVAL`].
-    fn delay(&self) -> Duration {
-        let doublings = self.count.saturating_sub(1).min(16);
-        RETRY_INTERVAL
-            .saturating_mul(1 << doublings)
-            .min(MAX_RETRY_INTERVAL)
-    }
+/// Contents of `failed.json`: a [`Failure`] for the next process.
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedFailure {
+    /// CA directory URL.
+    ca: String,
+    /// Failed orders in a row at `ca`.
+    count: u32,
+    /// Earliest time of the next order, in seconds since the Unix epoch.
+    retry_at: u64,
+    /// Why the last order failed.
+    error: String,
+}
+
+/// `first`, doubled for each failure in a row after the first one, at most
+/// `longest`.
+fn backoff(first: Duration, longest: Duration, count: u32) -> Duration {
+    let doublings = count.saturating_sub(1).min(16);
+    first.saturating_mul(1 << doublings).min(longest)
+}
+
+/// Seconds since the Unix epoch.
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// Answer of [`Issuance::claim`].
@@ -303,9 +362,61 @@ enum Outcome {
     /// The CA was contacted and the order failed: starts the backoff.
     Failed,
 
-    /// Stopped before contacting the CA (configuration or local port
-    /// problem): leaves the backoff as it was.
+    /// The CA could not be reached, so nothing was ordered: starts the
+    /// shorter backoff.
+    Unreachable,
+
+    /// Stopped before contacting the CA (configuration, local port or
+    /// storage problem): leaves the backoff as it was.
     NotAttempted,
+}
+
+/// Why no certificate was obtained.
+#[derive(Debug)]
+struct Stopped {
+    outcome: Outcome,
+    error: String,
+}
+
+impl Stopped {
+    fn not_attempted(error: String) -> Self {
+        Self {
+            outcome: Outcome::NotAttempted,
+            error,
+        }
+    }
+
+    /// For a request made before anything is ordered. In those,
+    /// `instant_acme` reports the errors of the connection as `Other`.
+    fn before_order(err: &instant_acme::Error) -> Self {
+        let outcome = match err {
+            instant_acme::Error::Other(_) | instant_acme::Error::Hyper(_) => Outcome::Unreachable,
+            _ => Outcome::Failed,
+        };
+        // The error of the HTTP client only names its cause as a source.
+        let mut error = err.to_string();
+        let mut source = std::error::Error::source(err);
+        while let Some(cause) = source {
+            error = format!("{error}: {cause}");
+            source = cause.source();
+        }
+        Self { outcome, error }
+    }
+}
+
+impl From<String> for Stopped {
+    fn from(error: String) -> Self {
+        Self {
+            outcome: Outcome::Failed,
+            error,
+        }
+    }
+}
+
+impl From<&str> for Stopped {
+    fn from(error: &str) -> Self {
+        Self::from(error.to_owned())
+    }
 }
 
 impl Issuance {
@@ -317,9 +428,9 @@ impl Issuance {
         if let Some(failure) = &attempt.failed
             && failure.ca == ca
         {
-            let elapsed = now.saturating_duration_since(failure.at);
-            if elapsed < failure.delay() {
-                return Claim::BackingOff(failure.delay() - elapsed);
+            let left = failure.until.saturating_duration_since(now);
+            if !left.is_zero() {
+                return Claim::BackingOff(left);
             }
         }
         attempt.in_flight = true;
@@ -330,24 +441,93 @@ impl Issuance {
     fn finish(&mut self, name: &str, ca: &str, outcome: Outcome, now: Instant) {
         let attempt = self.names.entry(name.to_owned()).or_default();
         attempt.in_flight = false;
-        if outcome == Outcome::Failed && attempt.error.is_none() {
+        if matches!(outcome, Outcome::Failed | Outcome::Unreachable) && attempt.error.is_none() {
             attempt.error = Some(String::from("stopped before it finished"));
         }
-        match outcome {
-            Outcome::Succeeded => attempt.failed = None,
-            Outcome::Failed => {
-                let count = match &attempt.failed {
-                    Some(failure) if failure.ca == ca => failure.count.saturating_add(1),
-                    Some(_) | None => 1,
-                };
-                attempt.failed = Some(Failure {
-                    ca: ca.to_owned(),
-                    at: now,
-                    count,
-                });
+        let (count, unreachable) = match &attempt.failed {
+            Some(failure) if failure.ca == ca => (failure.count, failure.unreachable),
+            Some(_) | None => (0, 0),
+        };
+        let (count, unreachable, delay) = match outcome {
+            Outcome::Succeeded => {
+                attempt.failed = None;
+                return;
             }
-            Outcome::NotAttempted => {}
+            Outcome::NotAttempted => return,
+            Outcome::Failed => {
+                let count = count.saturating_add(1);
+                (count, 0, backoff(RETRY_INTERVAL, MAX_RETRY_INTERVAL, count))
+            }
+            Outcome::Unreachable => {
+                let times = unreachable.saturating_add(1);
+                let delay = backoff(UNREACHABLE_INTERVAL, MAX_UNREACHABLE_INTERVAL, times);
+                (count, times, delay)
+            }
+        };
+        attempt.failed = Some(Failure {
+            ca: ca.to_owned(),
+            until: now + delay,
+            count,
+            unreachable,
+        });
+    }
+
+    /// The last failure of `name`, for the next process.
+    fn saved(&self, name: &str, now: Instant, clock: SystemTime) -> Option<SavedFailure> {
+        let attempt = self.names.get(name)?;
+        let failure = attempt.failed.as_ref()?;
+        Some(SavedFailure {
+            ca: failure.ca.clone(),
+            count: failure.count,
+            retry_at: unix_seconds(clock + failure.until.saturating_duration_since(now)),
+            error: attempt.error.clone().unwrap_or_default(),
+        })
+    }
+
+    /// Takes in what an earlier process saved about `name`, unless this one
+    /// knows better. The wait is never longer than the one the failure
+    /// started, whatever the clock did in between.
+    fn restore(&mut self, name: &str, saved: SavedFailure, now: Instant, clock: SystemTime) {
+        let attempt = self.names.entry(name.to_owned()).or_default();
+        let known = attempt.failed.as_ref();
+        if attempt.in_flight || known.is_some_and(|failure| failure.ca == saved.ca) {
+            return;
         }
+        let left = Duration::from_secs(saved.retry_at.saturating_sub(unix_seconds(clock)));
+        let longest = backoff(RETRY_INTERVAL, MAX_RETRY_INTERVAL, saved.count);
+        attempt.failed = Some(Failure {
+            ca: saved.ca,
+            until: now + left.min(longest),
+            count: saved.count,
+            unreachable: 0,
+        });
+        attempt.error = Some(saved.error);
+    }
+
+    /// Time until `name` may be tried again, if its last attempt failed.
+    fn retry_in(&self, name: &str, now: Instant) -> Option<Duration> {
+        let attempt = self.names.get(name)?;
+        attempt.error.as_ref()?;
+        let failure = attempt.failed.as_ref();
+        Some(failure.map_or(RETRY_INTERVAL, |failure| {
+            failure.until.saturating_duration_since(now)
+        }))
+    }
+
+    fn in_flight(&self, name: &str) -> bool {
+        self.names
+            .get(name)
+            .is_some_and(|attempt| attempt.in_flight)
+    }
+
+    /// The certificate of `name` from `ca` that is not stored, if any.
+    fn unsaved(&self, name: &str, ca: &str) -> Option<&Unsaved> {
+        let unsaved = self.names.get(name)?.unsaved.as_ref()?;
+        (unsaved.ca == ca).then_some(unsaved)
+    }
+
+    fn set_unsaved(&mut self, name: &str, unsaved: Option<Unsaved>) {
+        self.names.entry(name.to_owned()).or_default().unsaved = unsaved;
     }
 
     /// Remembers why the running attempt for `name` fails.
@@ -357,7 +537,10 @@ impl Issuance {
 
     fn status(&self, name: &str, served: bool, now: Instant) -> NameStatus {
         let attempt = self.names.get(name);
-        let error = attempt.and_then(|attempt| attempt.error.clone());
+        let error = attempt.and_then(|attempt| {
+            let unsaved = attempt.unsaved.as_ref().map(|unsaved| &unsaved.error);
+            attempt.error.as_ref().or(unsaved).cloned()
+        });
         let state = if attempt.is_some_and(|attempt| attempt.in_flight) {
             NameState::Ordering
         } else if error.is_some() {
@@ -370,10 +553,7 @@ impl Issuance {
         let retry_in_seconds = attempt
             .and_then(|attempt| attempt.failed.as_ref())
             .filter(|_| state == NameState::Failed)
-            .map(|failure| {
-                let elapsed = now.saturating_duration_since(failure.at);
-                failure.delay().saturating_sub(elapsed).as_secs()
-            });
+            .map(|failure| failure.until.saturating_duration_since(now).as_secs());
         NameStatus {
             name: name.to_owned(),
             state,
@@ -397,7 +577,8 @@ enum NameState {
     /// An order is running.
     Ordering,
 
-    /// The last order, or the preparation for it, failed.
+    /// The last order, the preparation for it or storing its certificate
+    /// failed.
     Failed,
 }
 
@@ -426,14 +607,18 @@ pub(crate) fn statuses<'a>(
             *names.entry(name).or_insert(true) &= served;
         }
     }
-    let issuance = ISSUANCE
-        .lock()
-        .expect("nothing panics while holding the issuance lock");
+    let issuance = issuance();
     let now = Instant::now();
     names
         .iter()
         .map(|(name, served)| issuance.status(name, *served, now))
         .collect()
+}
+
+fn issuance() -> MutexGuard<'static, Issuance> {
+    ISSUANCE
+        .lock()
+        .expect("nothing panics while holding the issuance lock")
 }
 
 /// A granted claim on the global [`ISSUANCE`]; finishes it when dropped
@@ -449,20 +634,15 @@ impl ClaimGuard {
         self.outcome = outcome;
     }
 
-    fn note_error(&self, error: &str) {
-        ISSUANCE
-            .lock()
-            .expect("nothing panics while holding the issuance lock")
-            .note_error(&self.name, error);
+    fn stop(&mut self, stopped: &Stopped) {
+        issuance().note_error(&self.name, &stopped.error);
+        self.outcome = stopped.outcome;
     }
 }
 
 impl Drop for ClaimGuard {
     fn drop(&mut self) {
-        ISSUANCE
-            .lock()
-            .expect("nothing panics while holding the issuance lock")
-            .finish(&self.name, &self.ca, self.outcome, Instant::now());
+        issuance().finish(&self.name, &self.ca, self.outcome, Instant::now());
     }
 }
 
@@ -522,6 +702,46 @@ impl Storage {
         let dir = self.domain_dir(domain)?;
         write_private(&dir.join("key.pem"), key_pem)?;
         write_private(&dir.join("cert.pem"), cert_pem)
+    }
+
+    /// Fails if a certificate of `domain`, or the account when there is none
+    /// yet, could not be stored.
+    fn check_writable(&self, domain: &str) -> io::Result<()> {
+        let account = self.account_path();
+        let accounts = account.parent().filter(|_| !account.exists());
+        let domain = self.domain_dir(domain)?;
+        for dir in accounts.into_iter().chain([domain.as_path()]) {
+            let probe = dir.join("write-test");
+            // As much as a certificate chain, to notice a full disk.
+            write_private(&probe, &[0; 16 * 1024])
+                .and_then(|()| fs::remove_file(&probe))
+                .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", dir.display())))?;
+        }
+        Ok(())
+    }
+
+    fn failure_path(&self, domain: &str) -> io::Result<PathBuf> {
+        Ok(self.domain_dir(domain)?.join("failed.json"))
+    }
+
+    /// The last failed order for `domain`, `None` if there is none.
+    fn load_failure(&self, domain: &str) -> io::Result<Option<SavedFailure>> {
+        match fs::read(self.failure_path(domain)?) {
+            Ok(json) => Ok(Some(serde_json::from_slice(&json)?)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn save_failure(&self, domain: &str, failure: &SavedFailure) -> io::Result<()> {
+        write_private(&self.failure_path(domain)?, &serde_json::to_vec(failure)?)
+    }
+
+    fn clear_failure(&self, domain: &str) -> io::Result<()> {
+        match fs::remove_file(self.failure_path(domain)?) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -585,6 +805,18 @@ impl Domain {
         self.resolvers
             .iter()
             .all(|resolver| resolver.select(Some(&self.name)).is_some())
+    }
+
+    /// True if every listener serves the first certificate of `cert_pem`.
+    fn serves(&self, cert_pem: &[u8]) -> bool {
+        let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(cert_pem) else {
+            return false;
+        };
+        self.resolvers.iter().all(|resolver| {
+            let served = resolver.select(Some(&self.name));
+            let leaf = served.as_ref().and_then(|served| served.cert.first());
+            leaf.is_some_and(|leaf| leaf.as_ref() == pem.contents)
+        })
     }
 }
 
@@ -693,14 +925,58 @@ impl Manager {
             {
                 eprintln!("ACME => Stored certificate of {}: {err}", domain.name);
             }
+            match manager.storage.load_failure(&domain.name) {
+                Ok(Some(saved)) if saved.ca == manager.settings.ca => {
+                    issuance().restore(&domain.name, saved, Instant::now(), SystemTime::now());
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!(
+                    "ACME => Ignoring the last failed order of {} (failed.json): {err}",
+                    domain.name
+                ),
+            }
         }
         Some(manager)
     }
 
     /// Installs the stored certificate of `domain`.
     fn load_stored(&self, domain: &Domain) -> io::Result<()> {
-        let (cert, key) = self.storage.load(&domain.name)?;
+        let (cert, key) = self.stored(&domain.name)?;
         install(domain, &cert, &key).map_err(io::Error::other)
+    }
+
+    /// Certificate chain and key of `name`: the ones that could not be
+    /// stored, else the ones in the storage.
+    fn stored(&self, name: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let unsaved = issuance().unsaved(name, &self.settings.ca).cloned();
+        match unsaved {
+            Some(unsaved) => Ok((unsaved.cert, unsaved.key)),
+            None => self.storage.load(name),
+        }
+    }
+
+    /// Stores the certificates that could not be stored before. Returns true
+    /// if some still cannot.
+    fn save_unsaved(&self) -> bool {
+        let mut left = false;
+        for Domain { name, .. } in &self.domains {
+            let unsaved = {
+                let issuance = issuance();
+                // A running order stores a newer one.
+                if issuance.in_flight(name) {
+                    continue;
+                }
+                issuance.unsaved(name, &self.settings.ca).cloned()
+            };
+            let Some(unsaved) = unsaved else { continue };
+            if self.storage.save(name, &unsaved.cert, &unsaved.key).is_ok() {
+                issuance().set_unsaved(name, None);
+                println!("ACME => Certificate for {name} stored");
+            } else {
+                left = true;
+            }
+        }
+        left
     }
 
     /// Obtains missing and expiring certificates now, then checks daily.
@@ -708,7 +984,12 @@ impl Manager {
     pub(crate) async fn run(self) {
         loop {
             let wait = self.check().await;
-            tokio::time::sleep(wait).await;
+            let next = tokio::time::Instant::now() + wait;
+            while self.save_unsaved() && tokio::time::Instant::now() < next {
+                let again = tokio::time::Instant::now() + SAVE_INTERVAL;
+                tokio::time::sleep_until(again.min(next)).await;
+            }
+            tokio::time::sleep_until(next).await;
         }
     }
 
@@ -720,11 +1001,21 @@ impl Manager {
         // Loaded once per check, by the first certificate not due yet.
         let mut ari_account: Option<Option<Account>> = None;
         for domain in &self.domains {
-            if !domain.served() {
-                // Possibly ordered by another generation in the meantime.
-                let _ = self.load_stored(domain);
+            // Before the storage is read: an order that ends in between is
+            // then seen here or at the next check.
+            let in_flight = issuance().in_flight(&domain.name);
+            let cert = self.stored(&domain.name).ok();
+            // Possibly ordered by another generation in the meantime.
+            if let Some((cert, key)) = &cert
+                && !domain.serves(cert)
+                && install(domain, cert, key).is_ok()
+            {
+                println!("ACME => Stored certificate for {} installed", domain.name);
             }
-            let cert = self.storage.load(&domain.name).ok();
+            if in_flight {
+                wait = wait.min(IN_FLIGHT_POLL);
+                continue;
+            }
             // A stored pair that does not install is replaced too.
             let mut needed = !domain.served()
                 || renewal_due(
@@ -743,10 +1034,7 @@ impl Manager {
             if !needed {
                 continue;
             }
-            let claim = ISSUANCE
-                .lock()
-                .expect("nothing panics while holding the issuance lock")
-                .claim(&domain.name, &self.settings.ca, Instant::now());
+            let claim = issuance().claim(&domain.name, &self.settings.ca, Instant::now());
             let mut backoff_logged = self
                 .backoff_logged
                 .lock()
@@ -782,105 +1070,189 @@ impl Manager {
         }
 
         // Detached: a reload aborts this task, not the orders. The deadline
-        // frees the names and the challenge port even if the CA stalls.
+        // frees the names and the challenge port even if the CA stalls. It
+        // allows for DNS-01 orders, which run one by one.
+        let names: Vec<String> = due.iter().map(|(domain, _)| domain.name.clone()).collect();
         let count = u32::try_from(due.len()).unwrap_or(u32::MAX);
         let deadline = ACCOUNT_TIMEOUT + self.issue_timeout().saturating_mul(count);
         let round = self.clone().issue_round(due);
         let round = tokio::task::spawn(async move {
-            let result = tokio::time::timeout(deadline, round).await;
-            result.unwrap_or_else(|_| {
+            if tokio::time::timeout(deadline, round).await.is_err() {
                 eprintln!("ACME => Issuance stopped after {deadline:?}");
-                false
-            })
+            }
         });
-        match round.await {
-            Ok(true) => wait,
-            _ => wait.min(RETRY_INTERVAL),
-        }
+        // A round that panics leaves its names failed.
+        let _ = round.await;
+        let issuance = issuance();
+        let now = Instant::now();
+        let retries = names.iter().filter_map(|name| issuance.retry_in(name, now));
+        retries.fold(wait, Duration::min)
     }
 
-    /// Issues a certificate for every domain of `due`. Returns false if any
-    /// failed.
-    async fn issue_round(self, mut due: Vec<(Domain, ClaimGuard)>) -> bool {
+    /// Issues a certificate for every domain of `due`.
+    async fn issue_round(self, due: Vec<(Domain, ClaimGuard)>) {
         // Local problems are not the CA's: no backoff, so a fixed
         // configuration is retried as soon as it is reloaded.
-        let mut not_attempted = |message: String| {
+        let local_problem = |message: String, guards: &mut [(Domain, ClaimGuard)]| {
             eprintln!("ACME => {message}; retrying in {RETRY_INTERVAL:?} or on reload");
-            for (_, guard) in &mut due {
-                guard.note_error(&message);
-                guard.set_outcome(Outcome::NotAttempted);
+            let stopped = Stopped::not_attempted(message);
+            for (_, guard) in guards {
+                guard.stop(&stopped);
             }
         };
+        // A certificate that cannot be stored is lost at the next restart,
+        // which would order it again.
+        let mut storable = Vec::with_capacity(due.len());
+        for mut order in due {
+            match self.storage.check_writable(&order.0.name) {
+                Ok(()) => storable.push(order),
+                Err(err) => local_problem(
+                    format!("Cannot store a certificate for {}: {err}", order.0.name),
+                    std::slice::from_mut(&mut order),
+                ),
+            }
+        }
+        let mut due = storable;
+        if due.is_empty() {
+            return;
+        }
         let _listener = match &self.challenge_port {
             ChallengePort::Served => None,
             ChallengePort::Listener(address) => {
                 match ChallengeListener::acquire_soon(*address).await {
                     Ok(listener) => Some(listener),
                     Err(err) => {
-                        not_attempted(format!(
-                            "Cannot answer HTTP-01 challenges on {address}: {err}"
-                        ));
-                        return false;
+                        local_problem(
+                            format!("Cannot answer HTTP-01 challenges on {address}: {err}"),
+                            &mut due,
+                        );
+                        return;
                     }
                 }
             }
             ChallengePort::Blocked(why) => {
-                not_attempted(format!("Cannot obtain certificates: {why}"));
-                return false;
+                local_problem(format!("Cannot obtain certificates: {why}"), &mut due);
+                return;
             }
         };
         let account = tokio::time::timeout(ACCOUNT_TIMEOUT, self.account())
             .await
-            .unwrap_or_else(|_| Err(String::from("timed out")));
+            .unwrap_or_else(|_| {
+                Err(Stopped {
+                    outcome: Outcome::Unreachable,
+                    error: String::from("timed out"),
+                })
+            });
         let account = match account {
             Ok(account) => account,
-            Err(err) => {
-                let message = format!("Account at {}: {err}", self.settings.ca);
-                eprintln!("ACME => {message}");
-                for (_, guard) in &due {
-                    guard.note_error(&message);
+            Err(mut stopped) => {
+                stopped.error = format!("Account at {}: {}", self.settings.ca, stopped.error);
+                eprintln!("ACME => {}", stopped.error);
+                for (domain, guard) in due {
+                    self.record_failure(&domain.name, guard, &stopped);
                 }
-                return false;
+                return;
             }
         };
 
-        let mut ok = true;
-        for (domain, mut guard) in due {
-            println!("ACME => Obtaining a certificate for {}", domain.name);
-            let order = issue(&account, &domain, &self.settings);
-            let result = match tokio::time::timeout(self.issue_timeout(), order).await {
-                Ok(result) => result,
-                Err(_) => Err(String::from("timed out")),
-            };
-            let installed = result.and_then(|(cert, key)| {
-                self.storage
-                    .save(&domain.name, cert.as_bytes(), key.as_bytes())
-                    .map_err(|err| format!("storing in {}: {err}", self.storage.root.display()))?;
-                install(&domain, cert.as_bytes(), key.as_bytes())?;
-                Ok(cert)
+        let slots = Arc::new(Semaphore::new(match self.settings.challenge {
+            AcmeChallenge::Dns01 => 1,
+            AcmeChallenge::Http01 | AcmeChallenge::TlsAlpn01 => PARALLEL_ORDERS,
+        }));
+        let mut orders = JoinSet::new();
+        for (domain, guard) in due {
+            // Before the task starts, to keep the order of the configuration.
+            let slot = Arc::clone(&slots).acquire_owned().await;
+            let (manager, account) = (self.clone(), account.clone());
+            orders.spawn(async move {
+                let _slot = slot.expect("the semaphore is never closed");
+                manager.order(&account, &domain, guard).await;
             });
-            match installed {
-                Ok(cert) => {
-                    guard.set_outcome(Outcome::Succeeded);
-                    println!("ACME => Certificate for {} installed", domain.name);
-                    let renew_before = self.settings.renew_before;
-                    if renewal_due(Some(cert.as_bytes()), SystemTime::now(), renew_before) {
-                        eprintln!(
-                            "ACME => The new certificate of {} is already within renew_before \
-                             ({renew_before:?}) of its expiry, it will be renewed at every \
-                             daily check; lower [acme] renew_before",
-                            domain.name
-                        );
-                    }
-                }
-                Err(err) => {
-                    eprintln!("ACME => Certificate for {} failed: {err}", domain.name);
-                    guard.note_error(&err);
-                    ok = false;
-                }
-            }
         }
-        ok
+        // Dropped at the deadline, which stops the orders still running.
+        while orders.join_next().await.is_some() {}
+    }
+
+    /// Obtains and installs the certificate of `domain`, claimed by `guard`.
+    async fn order(&self, account: &Account, domain: &Domain, mut guard: ClaimGuard) {
+        // Before the timeout: the wait is not this order's time.
+        let _one_dns_order = match self.settings.challenge {
+            AcmeChallenge::Dns01 => Some(DNS_ORDER.lock().await),
+            AcmeChallenge::Http01 | AcmeChallenge::TlsAlpn01 => None,
+        };
+        println!("ACME => Obtaining a certificate for {}", domain.name);
+        let order = issue(account, domain, &self.settings);
+        let issued = match tokio::time::timeout(self.issue_timeout(), order).await {
+            Ok(issued) => issued,
+            Err(_) => Err(Stopped::from("timed out")),
+        };
+        let installed = issued.and_then(|(cert, key)| {
+            install(domain, cert.as_bytes(), key.as_bytes())?;
+            Ok((cert, key))
+        });
+        let (cert, key) = match installed {
+            Ok(pair) => pair,
+            Err(stopped) => {
+                eprintln!(
+                    "ACME => Certificate for {} failed: {}",
+                    domain.name, stopped.error
+                );
+                self.record_failure(&domain.name, guard, &stopped);
+                return;
+            }
+        };
+        println!("ACME => Certificate for {} installed", domain.name);
+        self.keep(&domain.name, cert.as_bytes(), key.as_bytes());
+        if let Err(err) = self.storage.clear_failure(&domain.name) {
+            eprintln!(
+                "ACME => Deleting the last failed order of {} (failed.json): {err}",
+                domain.name
+            );
+        }
+        guard.set_outcome(Outcome::Succeeded);
+        let renew_before = self.settings.renew_before;
+        if renewal_due(Some(cert.as_bytes()), SystemTime::now(), renew_before) {
+            eprintln!(
+                "ACME => The new certificate of {} is already within renew_before \
+                 ({renew_before:?}) of its expiry, it will be renewed at every \
+                 daily check; lower [acme] renew_before",
+                domain.name
+            );
+        }
+    }
+
+    /// Stores the certificate of `name`, or remembers it until that works.
+    fn keep(&self, name: &str, cert: &[u8], key: &[u8]) {
+        let unsaved = self.storage.save(name, cert, key).err().map(|err| {
+            let root = self.storage.root.display();
+            let error = format!("not stored in {root}, served from memory only: {err}");
+            eprintln!("ACME => Certificate for {name} {error}; retrying every {SAVE_INTERVAL:?}");
+            Unsaved {
+                ca: self.settings.ca.clone(),
+                cert: cert.to_vec(),
+                key: key.to_vec(),
+                error,
+            }
+        });
+        issuance().set_unsaved(name, unsaved);
+    }
+
+    /// Ends the claim `guard` on `name` with `stopped`. A failed order is
+    /// stored for the next process.
+    fn record_failure(&self, name: &str, mut guard: ClaimGuard, stopped: &Stopped) {
+        guard.stop(stopped);
+        drop(guard);
+        if stopped.outcome != Outcome::Failed {
+            return;
+        }
+        let saved = issuance().saved(name, Instant::now(), SystemTime::now());
+        if let Some(saved) = saved
+            && let Err(err) = self.storage.save_failure(name, &saved)
+        {
+            eprintln!(
+                "ACME => The failed order of {name} is not stored, a restart orders again: {err}"
+            );
+        }
     }
 
     /// Upper bound for one order: [`ISSUE_TIMEOUT`] plus the DNS-01
@@ -929,26 +1301,29 @@ impl Manager {
 
     /// Loads the stored account for the CA, or registers a new one (agreeing
     /// to the CA's terms of service) and stores it.
-    async fn account(&self) -> Result<Account, String> {
+    async fn account(&self) -> Result<Account, Stopped> {
         let builder = || {
             match &self.ca_root {
                 Some(root) => Account::builder_with_root(root),
                 None => Account::builder(),
             }
-            .map_err(|err| err.to_string())
+            .map_err(|err| Stopped::not_attempted(err.to_string()))
         };
         let path = self.storage.account_path();
         match fs::read_to_string(&path) {
             Ok(text) => {
                 let credentials: AccountCredentials = serde_json::from_str(&text)
-                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                    .map_err(|err| Stopped::not_attempted(format!("{}: {err}", path.display())))?;
                 return builder()?
                     .from_credentials(credentials)
                     .await
-                    .map_err(|err| err.to_string());
+                    .map_err(|err| Stopped::before_order(&err));
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("{}: {err}", path.display())),
+            Err(err) => {
+                let error = format!("{}: {err}", path.display());
+                return Err(Stopped::not_attempted(error));
+            }
         }
 
         let contact = self
@@ -966,7 +1341,7 @@ impl Manager {
         let eab_key = self
             .settings
             .eab_hmac_key_bytes()
-            .map_err(|err| format!("eab_hmac_key {err}"))?;
+            .map_err(|err| Stopped::not_attempted(format!("eab_hmac_key {err}")))?;
         let eab = self
             .settings
             .eab_kid
@@ -977,7 +1352,7 @@ impl Manager {
         let (account, credentials) = builder()?
             .create(&new_account, self.settings.ca.clone(), eab.as_ref())
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| Stopped::before_order(&err))?;
         let json = serde_json::to_vec(&credentials).map_err(|err| err.to_string())?;
         write_private(&path, &json).map_err(|err| format!("{}: {err}", path.display()))?;
         println!("ACME => Registered an account at {}", self.settings.ca);
@@ -1002,18 +1377,14 @@ async fn issue(
     account: &Account,
     domain: &Domain,
     settings: &config::Acme,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), Stopped> {
     let error = |err: instant_acme::Error| err.to_string();
     let challenge = settings.challenge;
-    let _one_dns_order = match challenge {
-        AcmeChallenge::Dns01 => Some(DNS_ORDER.lock().await),
-        AcmeChallenge::Http01 | AcmeChallenge::TlsAlpn01 => None,
-    };
     let identifiers = [Identifier::Dns(domain.name.clone())];
     let mut order = account
         .new_order(&NewOrder::new(&identifiers))
         .await
-        .map_err(error)?;
+        .map_err(|err| Stopped::before_order(&err))?;
 
     let mut published = Published::default();
     let mut authorizations = order.authorizations();
@@ -1022,7 +1393,7 @@ async fn issue(
         match authorization.status {
             AuthorizationStatus::Pending => {}
             AuthorizationStatus::Valid => continue,
-            status => return Err(format!("authorization is {status:?}")),
+            status => return Err(format!("authorization is {status:?}").into()),
         }
         let mut offered = match challenge {
             AcmeChallenge::Http01 => {
@@ -1073,7 +1444,7 @@ async fn issue(
     drop(published);
     let status = status.map_err(error)?;
     if status != OrderStatus::Ready {
-        return Err(format!("order is {status:?} after validation"));
+        return Err(format!("order is {status:?} after validation").into());
     }
     let key = order.finalize().await.map_err(error)?;
     let cert = order.poll_certificate(&retries).await.map_err(error)?;
@@ -1118,16 +1489,40 @@ impl ChallengeListener {
     /// [`ChallengeListener::acquire`], retrying for a moment while a just
     /// dropped listener's socket is still closing.
     async fn acquire_soon(address: SocketAddr) -> io::Result<Arc<Self>> {
-        for _ in 0..10 {
-            match Self::acquire(address) {
-                Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                result => return result,
-            }
-        }
-        Self::acquire(address)
+        while_in_use(|| Self::acquire(address)).await
     }
+
+    /// Binds the port again after [`release`] closed it. Does nothing if
+    /// another round opened a listener in the meantime.
+    fn reopen(self: &Arc<Self>) -> io::Result<()> {
+        let mut current = CHALLENGE_LISTENER
+            .lock()
+            .expect("nothing panics while holding the challenge listener lock");
+        if current.upgrade().is_some() {
+            return Ok(());
+        }
+        let socket = bind_exclusive(SocketAddr::new(self.address.ip(), self.port))?;
+        *self
+            .task
+            .lock()
+            .expect("nothing panics while holding the challenge task lock") =
+            Some(tokio::task::spawn(serve_challenges(socket)));
+        *current = Arc::downgrade(self);
+        Ok(())
+    }
+}
+
+/// Runs `open`, again for up to a second while its address is in use.
+async fn while_in_use<T>(open: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..10 {
+        match open() {
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+    open()
 }
 
 impl Drop for ChallengeListener {
@@ -1145,8 +1540,8 @@ impl Drop for ChallengeListener {
 /// Closes the challenge-only listener now if a server of `config` listens on
 /// its port, so the new generation can bind it. The round that opened it
 /// keeps going: the new `http` servers answer its tokens, which are process
-/// wide.
-pub(crate) async fn release_challenge_port(config: &Config) {
+/// wide. Pass the result to [`reopen_challenge_port`] if they do not start.
+pub(crate) async fn release_challenge_port(config: &Config) -> Option<ReleasedListener> {
     let ports: HashSet<u16> = config
         .servers
         .iter()
@@ -1160,35 +1555,53 @@ pub(crate) async fn release_challenge_port(config: &Config) {
     if let Some(listener) = current
         && ports.contains(&listener.port)
     {
-        release(listener.port).await;
+        return release(listener.port).await;
+    }
+    None
+}
+
+/// A challenge-only listener closed by [`release_challenge_port`]. Does not
+/// keep it alive: it belongs to the round that opened it.
+pub(crate) struct ReleasedListener(Weak<ChallengeListener>);
+
+/// Opens `released` again after the configuration that wanted its port did
+/// not start, unless the round that needs it has ended.
+pub(crate) async fn reopen_challenge_port(released: Option<ReleasedListener>) {
+    let Some(ReleasedListener(listener)) = released else {
+        return;
+    };
+    // Sockets of the configuration that failed may still be closing.
+    let reopened = while_in_use(|| match listener.upgrade() {
+        Some(listener) => listener.reopen().map(|()| Some(listener.port)),
+        None => Ok(None),
+    });
+    match reopened.await {
+        Ok(Some(port)) => println!("ACME => Answering HTTP-01 challenges on port {port} again"),
+        Ok(None) => {}
+        Err(err) => eprintln!("ACME => Cannot answer HTTP-01 challenges again: {err}"),
     }
 }
 
 /// Closes the challenge-only listener bound to `port`, waiting until its
-/// socket is closed. Returns false if there is none.
-async fn release(port: u16) -> bool {
-    let task = {
+/// socket is closed. Returns `None` if there is none.
+async fn release(port: u16) -> Option<ReleasedListener> {
+    let (released, task) = {
         let mut current = CHALLENGE_LISTENER
             .lock()
             .expect("nothing panics while holding the challenge listener lock");
-        let Some(listener) = current.upgrade().filter(|listener| listener.port == port) else {
-            return false;
-        };
-        *current = Weak::new();
-        listener
+        let listener = current.upgrade().filter(|listener| listener.port == port)?;
+        let task = listener
             .task
             .lock()
             .expect("nothing panics while holding the challenge task lock")
-            .take()
-    };
-    let Some(task) = task else {
-        return false;
+            .take()?;
+        (std::mem::take(&mut *current), task)
     };
     task.abort();
     // Resolves once the task, and with it the socket, is dropped.
     let _ = task.await;
     println!("ACME => Closed the challenge listener on port {port} for the new configuration");
-    true
+    Some(ReleasedListener(released))
 }
 
 fn bind_exclusive(address: SocketAddr) -> io::Result<TcpListener> {
@@ -1488,6 +1901,93 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_ca_backs_off_from_seconds_to_minutes() {
+        const CA: &str = "https://ca.test/dir";
+        let mut issuance = Issuance::default();
+        let mut now = Instant::now();
+        let hour = Duration::from_secs(60 * 60);
+        issuance.claim("a.test", CA, now);
+        issuance.finish("a.test", CA, Outcome::Failed, now);
+        now += hour;
+        for expected in [30, 60, 120, 240, 480, 600, 600] {
+            assert_eq!(issuance.claim("a.test", CA, now), Claim::Granted);
+            issuance.finish("a.test", CA, Outcome::Unreachable, now);
+            let expected = Duration::from_secs(expected);
+            assert_eq!(
+                issuance.claim("a.test", CA, now),
+                Claim::BackingOff(expected)
+            );
+            assert_eq!(issuance.retry_in("a.test", now), Some(expected));
+            now += expected;
+        }
+        // The failed orders are not forgotten, the lost connections are.
+        issuance.claim("a.test", CA, now);
+        issuance.finish("a.test", CA, Outcome::Failed, now);
+        assert_eq!(
+            issuance.claim("a.test", CA, now),
+            Claim::BackingOff(2 * hour)
+        );
+        now += 2 * hour;
+        issuance.claim("a.test", CA, now);
+        issuance.finish("a.test", CA, Outcome::Unreachable, now);
+        assert_eq!(
+            issuance.claim("a.test", CA, now),
+            Claim::BackingOff(UNREACHABLE_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn a_saved_failure_continues_in_the_next_process() {
+        const CA: &str = "https://ca.test/dir";
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_owned(), CA);
+        assert!(storage.load_failure("a.test").unwrap().is_none());
+        storage.clear_failure("a.test").unwrap();
+
+        let (now, clock) = (Instant::now(), SystemTime::now());
+        let hour = Duration::from_secs(60 * 60);
+        let mut first = Issuance::default();
+        for start in [now, now + hour] {
+            first.claim("a.test", CA, start);
+            first.note_error("a.test", "rejected");
+            first.finish("a.test", CA, Outcome::Failed, start);
+        }
+        let saved = first.saved("a.test", now + hour, clock).unwrap();
+        storage.save_failure("a.test", &saved).unwrap();
+        let load = || storage.load_failure("a.test").unwrap().unwrap();
+
+        // Half an hour later, a new process.
+        let mut second = Issuance::default();
+        second.restore("a.test", load(), now, clock + hour / 2);
+        let Claim::BackingOff(left) = second.claim("a.test", CA, now) else {
+            panic!("the name waits");
+        };
+        assert!(left.abs_diff(hour * 3 / 2) <= Duration::from_secs(1));
+        let status = second.status("a.test", false, now);
+        assert_eq!(status.error.as_deref(), Some("rejected"));
+        // Another CA is not affected, and the count goes on.
+        let other = "https://other.test/dir";
+        assert_eq!(second.claim("a.test", other, now), Claim::Granted);
+        second.finish("a.test", other, Outcome::NotAttempted, now);
+        assert_eq!(second.claim("a.test", CA, now + 2 * hour), Claim::Granted);
+        second.finish("a.test", CA, Outcome::Failed, now);
+        assert_eq!(second.claim("a.test", CA, now), Claim::BackingOff(4 * hour));
+        // What this process knows wins over the file.
+        second.restore("a.test", load(), now, clock);
+        assert_eq!(second.claim("a.test", CA, now), Claim::BackingOff(4 * hour));
+
+        // A clock set back does not make the wait longer.
+        let mut third = Issuance::default();
+        third.restore("a.test", load(), now, SystemTime::UNIX_EPOCH);
+        assert_eq!(third.claim("a.test", CA, now), Claim::BackingOff(2 * hour));
+
+        storage.clear_failure("a.test").unwrap();
+        assert!(storage.load_failure("a.test").unwrap().is_none());
+        fs::write(storage.failure_path("a.test").unwrap(), b"\xff{").unwrap();
+        assert!(storage.load_failure("a.test").is_err());
+    }
+
+    #[test]
     fn challenge_port_needs_a_plain_http_server_or_a_free_port() {
         let port = |servers: &str| {
             let text = format!("[acme]\nhttp_port = 8080\n{servers}");
@@ -1559,7 +2059,10 @@ mod tests {
         // A new configuration takes the port while the round still holds
         // the listener.
         let port = first.port;
-        assert!(!release(port.wrapping_add(1)).await, "another port");
+        assert!(
+            release(port.wrapping_add(1)).await.is_none(),
+            "another port"
+        );
         let config = Config::from_toml(&format!(
             "[[server]]\nlisten = \"127.0.0.1:{port}\"\nforward = \"a:1\"\n"
         ))
@@ -1576,7 +2079,24 @@ mod tests {
         );
         // The round that held the released listener ends without trouble.
         drop(first);
-        assert!(release(third.port).await);
+        let released = release(third.port).await;
+        assert!(released.is_some());
+
+        // The configuration that wanted the port did not start.
+        let busy = std::net::TcpListener::bind(("127.0.0.1", third.port)).unwrap();
+        tokio::task::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(busy);
+        });
+        let port = third.port;
+        reopen_challenge_port(released).await;
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let released = release(port).await;
+        assert!(released.is_some(), "a reopened listener is released again");
+        // Nobody needs it once its round has ended.
+        drop(third);
+        reopen_challenge_port(released).await;
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
 
     #[tokio::test]
@@ -1597,16 +2117,38 @@ mod tests {
         assert!(challenge_response(&Method::GET, path).is_none());
     }
 
-    #[tokio::test]
-    async fn dns_records_are_deleted_when_the_order_ends_or_is_cancelled() {
-        let server = rxh_test_util::DnsServer::spawn("127.0.0.1:0", "a.test").await;
+    /// `[acme.dns]` for `server`.
+    fn dns_settings(server: &rxh_test_util::DnsServer) -> AcmeDns {
         let config = Config::from_toml(&format!(
             "[[server]]\nlisten = \"127.0.0.1:443\"\nforward = \"a:1\"\n\
              [acme.dns]\nprovider = \"rfc2136\"\nserver = \"{}\"\n",
             server.address()
-        ))
-        .unwrap();
-        let dns = config.acme.dns.unwrap();
+        ));
+        config.unwrap().acme.dns.unwrap()
+    }
+
+    #[test]
+    fn stopping_with_a_dns_record_published_does_not_abort() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (sender, published) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let server = rxh_test_util::DnsServer::spawn("127.0.0.1:0", "a.test").await;
+            let dns = dns_settings(&server);
+            let record = dns01::publish(&dns, "_acme-challenge.a.test", "v").await;
+            let mut published = Published::default();
+            published.records.push((dns, record.unwrap()));
+            sender.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        published.recv().unwrap();
+        // The runtime drops the order, as when the daemon exits.
+        drop(runtime);
+    }
+
+    #[tokio::test]
+    async fn dns_records_are_deleted_when_the_order_ends_or_is_cancelled() {
+        let server = rxh_test_util::DnsServer::spawn("127.0.0.1:0", "a.test").await;
+        let dns = dns_settings(&server);
         let name = "_acme-challenge.a.test";
         let publish = async |value: &str| {
             let record = dns01::publish(&dns, name, value).await.unwrap();

@@ -286,7 +286,9 @@ mod unix {
                 set_mode(&path, mode);
             }
 
-            drop(lock);
+            // Not only dropped: a process that another test is starting has a copy
+            // of the descriptor, and with it the lock, until it runs its program.
+            lock.unlock().unwrap();
             let err = directories.find().unwrap_err();
             assert!(err.to_string().contains("stale PID file"), "{err}");
 

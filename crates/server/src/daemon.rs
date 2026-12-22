@@ -1008,7 +1008,8 @@ impl Daemon {
     ) {
         // Else a route on the port of the challenge-only listener looks
         // blocked.
-        acme::release_challenge_port(&docker::plan(&generation.config, &containers).0).await;
+        let released =
+            acme::release_challenge_port(&docker::plan(&generation.config, &containers).0).await;
         let (_, plan) = plan_free(&generation.config, &containers, &generation.listeners);
         docker::log_ignored(&plan.ignored, &generation.ignored);
         generation.ignored.clone_from(&plan.ignored);
@@ -1016,6 +1017,7 @@ impl Daemon {
         if plan.routes == generation.routes {
             plan.sync(&generation.registry);
             generation.containers = containers;
+            acme::reopen_challenge_port(released).await;
             return;
         }
         println!("Main => {what}, updating the routes");
@@ -1029,6 +1031,7 @@ impl Daemon {
             plan.sync(&generation.registry);
             generation.containers = containers;
             generation.blocked = true;
+            acme::reopen_challenge_port(released).await;
             eprintln!("Main => Provider routes not updated, keeping the running ones: {message}");
         }
     }
@@ -1045,7 +1048,7 @@ impl Daemon {
     ) -> Result<(), String> {
         // A server taking over the port of the challenge-only listener must
         // be able to bind it.
-        acme::release_challenge_port(&docker::plan(&config, &containers).0).await;
+        let released = acme::release_challenge_port(&docker::plan(&config, &containers).0).await;
 
         let in_force = generation.admin.clone();
         if admin_differs(&config.admin, &in_force) {
@@ -1056,7 +1059,7 @@ impl Daemon {
             eprintln!("Main => [cluster] changes take effect after a restart");
         }
 
-        let next = Generation::start(
+        let started = Generation::start(
             config,
             Some(&generation.registry),
             self.base_dir(),
@@ -1066,8 +1069,14 @@ impl Daemon {
             cluster.as_ref(),
             &generation.listeners,
         )
-        .await
-        .map_err(|err| err.to_string())?;
+        .await;
+        let next = match started {
+            Ok(next) => next,
+            Err(err) => {
+                acme::reopen_challenge_port(released).await;
+                return Err(err.to_string());
+            }
+        };
         // A new configuration can clash with other containers.
         docker::log_ignored(&next.ignored, &generation.ignored);
         let old = std::mem::replace(generation, next);

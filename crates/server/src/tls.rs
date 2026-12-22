@@ -180,13 +180,24 @@ impl CertResolver {
             .collect::<Result<_, _>>()?;
 
         self.update(|certificates| {
+            let mut replaced = Vec::new();
             for pattern in patterns {
                 match certificates.hosts.iter_mut().find(|(p, _)| *p == pattern) {
-                    Some((_, existing)) => *existing = Arc::clone(&key),
+                    Some((_, existing)) => {
+                        replaced.push(std::mem::replace(existing, Arc::clone(&key)));
+                    }
                     None => certificates.hosts.push((pattern, Arc::clone(&key))),
                 }
             }
-            certificates.default.get_or_insert(key);
+            // A renewed certificate is the default one if the old one was.
+            let served = |old| certificates.hosts.iter().any(|(_, k)| Arc::ptr_eq(k, old));
+            if certificates
+                .default
+                .as_ref()
+                .is_none_or(|old| replaced.iter().any(|r| Arc::ptr_eq(r, old)) && !served(old))
+            {
+                certificates.default = Some(key);
+            }
         });
         Ok(())
     }
@@ -744,18 +755,19 @@ pub(crate) fn quic_config(tcp: &ServerConfig) -> Arc<ServerConfig> {
 mod tests {
     use super::*;
 
+    fn key_for(resolver: &CertResolver, name: &str) -> Arc<CertifiedKey> {
+        let generated = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
+        let (cert, key) = (generated.cert.pem(), generated.signing_key.serialize_pem());
+        resolver
+            .certified_key(cert.as_bytes(), key.as_bytes())
+            .unwrap()
+    }
+
     fn resolver_with(hosts: &[&[&str]]) -> (CertResolver, Vec<Arc<CertifiedKey>>) {
         let resolver = CertResolver::new(Arc::clone(ServerConfig::builder().crypto_provider()));
         let mut keys = Vec::new();
         for names in hosts {
-            let generated =
-                rcgen::generate_simple_self_signed(vec![String::from("x.test")]).unwrap();
-            let key = resolver
-                .certified_key(
-                    generated.cert.pem().as_bytes(),
-                    generated.signing_key.serialize_pem().as_bytes(),
-                )
-                .unwrap();
+            let key = key_for(&resolver, "x.test");
             let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
             resolver.set(&names, Arc::clone(&key)).unwrap();
             keys.push(key);
@@ -879,6 +891,26 @@ mod tests {
         // The old certificate is gone: replacing it again changes nothing.
         resolver.replace(&keys[0], Arc::clone(&keys[1]));
         assert!(is(resolver.select(Some("a.test")), &stapled));
+    }
+
+    #[test]
+    fn a_renewed_certificate_replaces_the_default_one_too() {
+        let (resolver, keys) = resolver_with(&[&["a.test"], &["b.test"]]);
+        let renew = |name: &str| {
+            let key = key_for(&resolver, name);
+            resolver.set(&[name.to_owned()], Arc::clone(&key)).unwrap();
+            key
+        };
+        renew("b.test");
+        assert!(is(resolver.select(None), &keys[0]), "a.test is the default");
+        let renewed = renew("a.test");
+        assert!(is(resolver.select(None), &renewed));
+
+        // Still served for another name: it stays the default.
+        let (resolver, keys) = resolver_with(&[&["a.test", "b.test"]]);
+        let other = key_for(&resolver, "a.test");
+        resolver.set(&[String::from("a.test")], other).unwrap();
+        assert!(is(resolver.select(None), &keys[0]));
     }
 
     #[test]

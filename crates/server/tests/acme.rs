@@ -5,7 +5,7 @@
 mod util;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +30,8 @@ use tokio_rustls::rustls::{
     SignatureScheme,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use x509_parser::certification_request::X509CertificationRequest;
+use x509_parser::prelude::FromDer;
 
 /// Accepts any server certificate; the tests compare it themselves.
 #[derive(Debug)]
@@ -286,6 +288,12 @@ struct CaLog {
     renewal_checks: AtomicUsize,
     /// Whether the suggested renewal window has started.
     window_started: AtomicBool,
+    /// Accepts the orders and issues, instead of refusing them.
+    issues: bool,
+    /// Names whose validation does not end.
+    stuck: Mutex<Vec<String>>,
+    /// Certificates issued.
+    issued: AtomicUsize,
 }
 
 impl CaLog {
@@ -301,10 +309,61 @@ impl CaLog {
             .iter()
             .any(|order| order["identifiers"][0]["value"] == name)
     }
+
+    fn order_count(&self) -> usize {
+        self.payloads("/order").len()
+    }
+
+    /// The order `id` as ACME describes it: ready as soon as its name is not
+    /// stuck, valid once `/finalize` was asked.
+    fn order_state(&self, id: usize, url: impl Fn(&str) -> String) -> Value {
+        let name = self.payloads("/order")[id]["identifiers"][0]["value"].clone();
+        let stuck = self.stuck.lock().expect("lock").iter().any(|s| *s == name);
+        let finalized = !self.payloads(&format!("/finalize/{id}")).is_empty();
+        let mut order = json!({
+            "status": if stuck { "pending" } else if finalized { "valid" } else { "ready" },
+            "identifiers": [{ "type": "dns", "value": name }],
+            "authorizations": [url(&format!("/authz/{id}"))],
+            "finalize": url(&format!("/finalize/{id}")),
+        });
+        if finalized {
+            order["certificate"] = json!(url(&format!("/cert/{id}")));
+        }
+        order
+    }
+
+    /// A certificate for the signing request sent for the order `id`.
+    fn certificate(&self, id: usize) -> String {
+        let csr = self.payloads(&format!("/finalize/{id}"))[0]["csr"].clone();
+        let csr = base64url(csr.as_str().expect("a CSR"));
+        let (_, csr) = X509CertificationRequest::from_der(&csr).expect("valid CSR");
+        let info = csr.certification_request_info;
+        let key = RequestedKey(info.subject_pki.subject_public_key.data.to_vec());
+        let name = self.payloads("/order")[id]["identifiers"][0]["value"].clone();
+        let name = name.as_str().expect("a name").to_owned();
+        let params = rcgen::CertificateParams::new(vec![name]).expect("params");
+        let ca = rcgen::KeyPair::generate().expect("key");
+        let ca = rcgen::Issuer::new(rcgen::CertificateParams::default(), ca);
+        self.issued.fetch_add(1, Ordering::SeqCst);
+        params.signed_by(&key, &ca).expect("certificate").pem()
+    }
+}
+
+/// Public key of a signing request; `instant_acme` generates P-256 ones.
+struct RequestedKey(Vec<u8>);
+
+impl rcgen::PublicKeyData for RequestedKey {
+    fn der_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
 }
 
 /// An ACME CA that registers any account, answers renewal information and
-/// refuses every order. Returns its address and the PEM root to trust.
+/// refuses every order, or validates nothing and issues with `log.issues`. Returns its address and the PEM root to trust.
 async fn fake_ca(log: Arc<CaLog>) -> (SocketAddr, String) {
     let certificate = self_signed("127.0.0.1");
     let key = PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).expect("key");
@@ -339,15 +398,19 @@ async fn ca_answer(
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let path = request.uri().path().to_owned();
     let body = request.into_body().collect().await?.to_bytes();
+    // With this request, whatever others ask at the same time.
+    let mut orders = 0;
     if let Ok(jws) = serde_json::from_slice::<Value>(&body) {
         let payload = jws["payload"].as_str().expect("a JWS");
         let payload = serde_json::from_slice(&base64url(payload)).unwrap_or_default();
-        log.signed
-            .lock()
-            .expect("lock")
-            .push((path.clone(), payload));
+        let mut signed = log.signed.lock().expect("lock");
+        signed.push((path.clone(), payload));
+        orders = signed.iter().filter(|(asked, _)| asked == "/order").count();
     }
     let url = |path: &str| format!("https://{address}{path}");
+    let id = path.rsplit('/').next().and_then(|id| id.parse().ok());
+    let mut location = url("/account/1");
+    let mut pem = None;
     let (status, json) = match path.as_str() {
         "/directory" => (
             200,
@@ -361,6 +424,11 @@ async fn ca_answer(
             }),
         ),
         "/account" => (201, json!({ "status": "valid" })),
+        "/order" if log.issues => {
+            let id = orders - 1;
+            location = url(&format!("/order/{id}"));
+            (201, log.order_state(id, url))
+        }
         "/order" => (
             403,
             json!({
@@ -382,14 +450,44 @@ async fn ca_answer(
             });
             (200, json!({ "suggestedWindow": window }))
         }
-        _ => (200, json!({})),
+        path => match id {
+            Some(id) if path.starts_with("/authz/") => {
+                let order = log.order_state(id, url);
+                let challenge = |kind: &str| {
+                    let token = format!("token-{}-{id}", address.port());
+                    json!({ "type": kind, "url": url(&format!("/challenge/{id}")),
+                            "token": token, "status": "pending" })
+                };
+                let challenges = ["http-01", "tls-alpn-01", "dns-01"].map(challenge);
+                let authorization = json!({ "identifier": order["identifiers"][0],
+                                            "status": "pending", "challenges": challenges });
+                (200, authorization)
+            }
+            Some(_) if path.starts_with("/challenge/") => {
+                let kind = json!({ "type": "http-01", "url": url(path), "token": "t",
+                                   "status": "processing" });
+                (200, kind)
+            }
+            Some(id) if path.starts_with("/order/") || path.starts_with("/finalize/") => {
+                location = url(&format!("/order/{id}"));
+                (200, log.order_state(id, url))
+            }
+            Some(id) if path.starts_with("/cert/") => {
+                pem = Some(log.certificate(id));
+                (200, json!({}))
+            }
+            _ => (200, json!({})),
+        },
     };
-    let response = Response::builder()
+    let mut response = Response::builder()
         .status(status)
         .header("replay-nonce", "bm9uY2U")
-        .header("location", url("/account/1"))
-        .header("retry-after", "3600")
-        .body(Full::from(json.to_string()))
+        .header("location", location);
+    if path.starts_with("/renewal/") {
+        response = response.header("retry-after", "3600");
+    }
+    let response = response
+        .body(Full::from(pem.unwrap_or_else(|| json.to_string())))
         .expect("valid response");
     Ok(response)
 }
@@ -503,6 +601,368 @@ async fn accounts_are_bound_and_certificates_renewed_when_the_ca_says() {
     let (_, daemon) = start(true);
     util::eventually(async || log.ordered("stored.ari.test")).await;
     assert_eq!(log.payloads("/account").len(), 1, "the account is reused");
+    daemon.abort();
+}
+
+/// A daemon that orders at a [`fake_ca`], and its files.
+struct Site {
+    dir: tempfile::TempDir,
+    admin: SocketAddr,
+    web: SocketAddr,
+    config: String,
+}
+
+impl Site {
+    /// `acme` is added to `[acme]`, TLS-ALPN-01 unless it says otherwise.
+    fn new(ca: SocketAddr, root: &str, names: &[&str], acme: &str) -> Self {
+        let (admin, web) = (free_address(), free_address());
+        let challenge = if acme.contains("challenge") {
+            ""
+        } else {
+            "challenge = \"tls-alpn-01\"\n"
+        };
+        let config = format!(
+            "[admin]\nlisten = \"{admin}\"\n\
+             [acme]\nstorage = \"certs\"\nca = \"https://{ca}/directory\"\n\
+             ca_root = \"root.pem\"\n{challenge}{acme}\n\
+             [[server]]\nlisten = \"{web}\"\ntls = \"auto\"\nhttps_redirect = false\n\
+             host = {names:?}\nforward = \"127.0.0.1:1\"\n"
+        );
+        let dir = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(dir.path().join("root.pem"), root).expect("write root");
+        std::fs::write(dir.path().join("rxh.toml"), &config).expect("write config");
+        Self {
+            dir,
+            admin,
+            web,
+            config,
+        }
+    }
+
+    fn ca_dir(&self, ca: SocketAddr) -> PathBuf {
+        let name = format!("certs/127.0.0.1_{}_directory", ca.port());
+        self.dir.path().join(name)
+    }
+
+    async fn start(&self) -> tokio::task::JoinHandle<Result<(), rxh_server::Error>> {
+        util::admin::start(&self.dir.path().join("rxh.toml"), self.admin).await
+    }
+
+    async fn reload(&self) -> StatusCode {
+        util::admin::send(self.admin, hyper::Method::POST, "/reload", "")
+            .await
+            .0
+    }
+
+    async fn state(&self, name: &str) -> Value {
+        let (_, names) = util::admin::get(self.admin, "/acme").await;
+        let names = names.as_array().cloned().unwrap_or_default();
+        let found = names.into_iter().find(|entry| entry["name"] == name);
+        found.unwrap_or_default()
+    }
+
+    /// The certificate handshakes for `name` get.
+    async fn served(&self, name: &str) -> Option<Vec<u8>> {
+        let client = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate))
+            .with_no_client_auth();
+        let stream = TcpStream::connect(self.web).await.ok()?;
+        let server_name = ServerName::try_from(name.to_owned()).expect("valid name");
+        let connector = TlsConnector::from(Arc::new(client));
+        let tls = connector.connect(server_name, stream).await.ok()?;
+        Some(tls.get_ref().1.peer_certificates()?[0].to_vec())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_ordered_before_a_reload_is_served_after_it() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        stuck: Mutex::new(vec![String::from("renewed.test")]),
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let site = Site::new(ca, &root, &["renewed.test"], "");
+    // Expires tomorrow, so it is renewed and served in the meantime.
+    let mut params = rcgen::CertificateParams::new(vec![String::from("renewed.test")]).unwrap();
+    let tomorrow = std::time::SystemTime::now() + Duration::from_secs(24 * 60 * 60);
+    params.not_after = tomorrow.into();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let old = params.self_signed(&key).unwrap();
+    let stored = site.ca_dir(ca).join("renewed.test");
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join("cert.pem"), old.pem()).unwrap();
+    std::fs::write(stored.join("key.pem"), key.serialize_pem()).unwrap();
+
+    let daemon = site.start().await;
+    util::eventually(async || log.ordered("renewed.test")).await;
+    assert_eq!(site.reload().await, StatusCode::OK);
+    assert_eq!(site.served("renewed.test").await.unwrap(), **old.der());
+    // The new configuration has looked at the certificate by now.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    log.stuck.lock().unwrap().clear();
+
+    let new = async || {
+        let served = site.served("renewed.test").await;
+        served.is_some_and(|served| served != **old.der())
+    };
+    // It looks again every 10 seconds while the order runs.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !new().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the old certificate is still served"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(log.order_count(), 1);
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_orders_of_an_earlier_process_are_waited_for() {
+    let log = Arc::new(CaLog::default());
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let names = ["waits.test", "moved.test", "corrupt.test", "over.test"];
+    let site = Site::new(ca, &root, &names, "");
+    let in_seconds = |seconds: u64| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.unwrap().as_secs() + seconds
+    };
+    let write = |name: &str, contents: String| {
+        let dir = site.ca_dir(ca).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("failed.json"), contents).unwrap();
+    };
+    let failure = |ca: String, retry_at: u64| {
+        json!({ "ca": ca, "count": 2, "retry_at": retry_at, "error": "refused before" }).to_string()
+    };
+    let this_ca = format!("https://{ca}/directory");
+    write("waits.test", failure(this_ca.clone(), in_seconds(3000)));
+    write("over.test", failure(this_ca, 1_700_000_000));
+    // The directory name of a CA is not unique, its URL is.
+    let other_ca = format!("https://{ca}_directory");
+    write("moved.test", failure(other_ca, in_seconds(3000)));
+    write("corrupt.test", String::from("{\"ca\": 7"));
+
+    let daemon = site.start().await;
+    for name in ["moved.test", "corrupt.test", "over.test"] {
+        util::eventually(async || site.state(name).await["error"] != "refused before").await;
+        util::eventually(async || site.state(name).await["state"] == "failed").await;
+        assert!(log.ordered(name), "{name}");
+    }
+    assert!(!log.ordered("waits.test"));
+    let waits = site.state("waits.test").await;
+    assert_eq!(waits["state"], "failed");
+    assert_eq!(waits["error"], "refused before");
+    let left = waits["retry_in_seconds"].as_u64().unwrap();
+    assert!((2900..=3000).contains(&left), "{left}");
+
+    // The failures of this process are there for the next one.
+    let saved = |name: &str| {
+        let json = std::fs::read(site.ca_dir(ca).join(name).join("failed.json")).unwrap();
+        serde_json::from_slice::<Value>(&json).unwrap_or_default()
+    };
+    util::eventually(async || saved("over.test")["count"] == 3).await;
+    util::eventually(async || saved("corrupt.test")["count"] == 1).await;
+    let corrupt = saved("corrupt.test");
+    assert!(corrupt["retry_at"].as_u64().unwrap() > in_seconds(3500));
+    assert!(
+        corrupt["error"]
+            .as_str()
+            .unwrap()
+            .contains("no orders today")
+    );
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_ca_is_tried_again_within_seconds() {
+    let ca = util::dead_address();
+    let root = self_signed("127.0.0.1").cert.pem();
+    let site = Site::new(ca, &root, &["early.test"], "");
+    let daemon = site.start().await;
+    util::eventually(async || site.state("early.test").await["state"] == "failed").await;
+    let early = site.state("early.test").await;
+    let left = early["retry_in_seconds"].as_u64().unwrap();
+    assert!(left <= 30, "{early}");
+    let error = early["error"].as_str().unwrap();
+    assert!(error.contains("refused"), "names the cause: {error}");
+    let saved = site.ca_dir(ca).join("early.test/failed.json");
+    assert!(!saved.exists(), "a restart tries at once");
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_ordered_while_the_storage_cannot_be_written() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let site = Site::new(ca, &root, &["unstorable.test"], "");
+    // A file where the directory of the CA goes, which stops root too.
+    std::fs::create_dir(site.dir.path().join("certs")).unwrap();
+    std::fs::write(site.ca_dir(ca), "").unwrap();
+    let daemon = site.start().await;
+    util::eventually(async || site.state("unstorable.test").await["state"] == "failed").await;
+    let state = site.state("unstorable.test").await;
+    let error = state["error"].as_str().unwrap();
+    assert!(error.contains("Cannot store a certificate"), "{error}");
+    assert_eq!(log.order_count(), 0);
+
+    // Fixed: a reload orders at once.
+    std::fs::remove_file(site.ca_dir(ca)).unwrap();
+    assert_eq!(site.reload().await, StatusCode::OK);
+    util::eventually(async || site.served("unstorable.test").await.is_some()).await;
+    assert_eq!(log.order_count(), 1);
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_that_cannot_be_stored_is_served_and_stored_later() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let site = Site::new(ca, &root, &["unsaved.test"], "");
+    // The directory can be written, but not this file.
+    let file = site.ca_dir(ca).join("unsaved.test/cert.pem");
+    std::fs::create_dir_all(&file).unwrap();
+    let daemon = site.start().await;
+    util::eventually(async || site.served("unsaved.test").await.is_some()).await;
+    let certificate = site.served("unsaved.test").await.unwrap();
+    util::eventually(async || site.state("unsaved.test").await["state"] == "failed").await;
+    let state = site.state("unsaved.test").await;
+    assert_eq!(state["served"], true);
+    assert!(state["error"].as_str().unwrap().contains("not stored"));
+
+    // It outlives the configuration that ordered it.
+    assert_eq!(site.reload().await, StatusCode::OK);
+    assert_eq!(site.served("unsaved.test").await.unwrap(), certificate);
+
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(site.reload().await, StatusCode::OK);
+    util::eventually(async || site.state("unsaved.test").await["state"] == "valid").await;
+    let stored = std::fs::read(&file).unwrap();
+    let stored = CertificateDer::from_pem_slice(&stored).unwrap();
+    assert_eq!(*stored, *certificate);
+    assert_eq!(site.served("unsaved.test").await.unwrap(), certificate);
+    assert_eq!(log.issued.load(Ordering::SeqCst), 1);
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stuck_orders_do_not_hold_up_the_others() {
+    let stuck = ["s1.test", "s2.test", "s3.test", "s4.test", "s5.test"];
+    let log = Arc::new(CaLog {
+        issues: true,
+        stuck: Mutex::new(stuck.map(String::from).to_vec()),
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let names = [
+        "s1.test",
+        "s2.test",
+        "s3.test",
+        "good.test",
+        "s4.test",
+        "s5.test",
+    ];
+    let site = Site::new(ca, &root, &names, "");
+    let daemon = site.start().await;
+    util::eventually(async || site.served("good.test").await.is_some()).await;
+    assert_eq!(site.state("s1.test").await["state"], "ordering");
+
+    // Four at a time: the last one waits for one of the others.
+    util::eventually(async || log.ordered("s4.test")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(log.order_count(), 5);
+    assert!(!log.ordered("s5.test"));
+    log.stuck.lock().unwrap().retain(|name| name != "s2.test");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !log.ordered("s5.test") {
+        assert!(tokio::time::Instant::now() < deadline, "s5.test is ordered");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    util::eventually(async || site.served("s2.test").await.is_some()).await;
+    assert_eq!(log.order_count(), 6, "no name is ordered twice");
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_01_orders_run_one_at_a_time() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        stuck: Mutex::new(vec![String::from("one.dns.test")]),
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let dns = rxh_test_util::DnsServer::spawn("127.0.0.1:0", "dns.test").await;
+    let acme = format!(
+        "challenge = \"dns-01\"\n[acme.dns]\nprovider = \"rfc2136\"\nserver = \"{}\"\n\
+         propagation_wait = \"0s\"\n",
+        dns.address()
+    );
+    let site = Site::new(ca, &root, &["one.dns.test", "two.dns.test"], &acme);
+    let daemon = site.start().await;
+    util::eventually(async || log.ordered("one.dns.test")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!log.ordered("two.dns.test"));
+    log.stuck.lock().unwrap().clear();
+    util::eventually(async || site.served("two.dns.test").await.is_some()).await;
+    assert!(site.served("one.dns.test").await.is_some());
+    assert_eq!(log.order_count(), 2);
+    assert!(dns.txt("_acme-challenge.two.dns.test").is_empty());
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_reload_keeps_answering_the_pending_challenges() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        stuck: Mutex::new(vec![String::from("pending.test")]),
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let port = free_address().port();
+    let acme = format!("challenge = \"http-01\"\nhttp_port = {port}\n");
+    let site = Site::new(ca, &root, &["pending.test"], &acme);
+    let daemon = site.start().await;
+    let answered = async || {
+        let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await else {
+            return false;
+        };
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("HTTP handshake");
+        tokio::task::spawn(connection);
+        let token = format!("/.well-known/acme-challenge/token-{}-0", ca.port());
+        let request = Request::get(token).header("host", "pending.test");
+        let request = request.body(Empty::<Bytes>::new()).expect("valid request");
+        let response = sender.send_request(request).await;
+        response.is_ok_and(|response| response.status() == StatusCode::OK)
+    };
+    util::eventually(answered).await;
+
+    // The new configuration wants the port, and another one that is taken.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = taken.local_addr().map(|address| (taken, address)).unwrap();
+    let server =
+        |listen: String| format!("[[server]]\nlisten = \"{listen}\"\nforward = \"127.0.0.1:1\"\n");
+    let config = site.dir.path().join("rxh.toml");
+    let wanted = server(format!("127.0.0.1:{port}"));
+    let failing = format!("{}{wanted}{}", site.config, server(taken.1.to_string()));
+    std::fs::write(&config, failing).unwrap();
+    assert_ne!(site.reload().await, StatusCode::OK);
+    assert!(answered().await, "the running order is still validated");
+
+    // One that starts still gets the port, and answers there itself.
+    std::fs::write(&config, format!("{}{wanted}", site.config)).unwrap();
+    assert_eq!(site.reload().await, StatusCode::OK);
+    assert!(answered().await);
     daemon.abort();
 }
 
