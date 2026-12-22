@@ -1,13 +1,20 @@
 //! Caddyfile to RXH: global options, site addresses, `reverse_proxy`,
 //! `file_server`, `redir`, `handle`, `handle_path`, `route`, `root`,
-//! `encode`, `header`, `basic_auth`, `tls` and named matchers.
+//! `encode`, `header`, `basic_auth`, `forward_auth`, refused requests
+//! (`respond 403`), `tls`, `bind` and named matchers.
+//!
+//! Caddy runs a request through a chain of handlers; rxh picks one route.
+//! [`Adapter::chain`] walks the chain and makes one route for each way
+//! through it, so that a route has every guard Caddy runs before it.
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::rc::Rc;
 
 use toml_edit::{Array, InlineTable, Item, Table, Value};
 
 use crate::adapt::directive::{self, Directive, Syntax};
+use crate::adapt::guard::{self, Meet};
 use crate::adapt::output::{self, Headers, Output, Server};
 
 /// Load balancing policies with the same name in Caddy and RXH.
@@ -37,6 +44,53 @@ const PRIVATE_RANGES: [&str; 7] = [
     "fc00::/7",
 ];
 
+/// The directives converted here, in the order Caddy runs them.
+const ORDER: [&str; 16] = [
+    "root",
+    "header",
+    "redir",
+    "basic_auth",
+    "forward_auth",
+    "request_header",
+    "encode",
+    "handle",
+    "route",
+    "abort",
+    "error",
+    "respond",
+    "metrics",
+    "reverse_proxy",
+    "php_fastcgi",
+    "file_server",
+];
+
+/// Directives that are left out and restrict no access. Any other unknown
+/// one (a plugin) may do so.
+const HARMLESS: [&str; 19] = [
+    "tracing",
+    "map",
+    "vars",
+    "fs",
+    "log_append",
+    "skip_log",
+    "log_skip",
+    "log_name",
+    "copy_response_headers",
+    "request_body",
+    "method",
+    "rewrite",
+    "uri",
+    "try_files",
+    "push",
+    "intercept",
+    "templates",
+    "handle_errors",
+    "acme_server",
+];
+
+/// Steps walked at most for a site: nested `route` blocks multiply them.
+const MAX_WORK: usize = 2000;
+
 /// Adds the sites of a Caddyfile to `out`.
 pub(crate) fn convert(text: &str, out: &mut Output) -> Result<(), String> {
     let mut directives: Vec<Directive> = directive::parse(text, Syntax::Caddyfile)?;
@@ -46,7 +100,21 @@ pub(crate) fn convert(text: &str, out: &mut Output) -> Result<(), String> {
         http_port: 80,
         https_port: 443,
         auto_https: AutoHttps::On,
+        has_trusted_proxies: false,
+        default_bind: Vec::new(),
+        snippets: HashMap::new(),
+        work: 0,
+        is_too_complex: false,
+        address_matchers: Vec::new(),
     };
+    for snippet in directives.iter().filter(|d| d.name.starts_with('(')) {
+        let protects: bool = snippet
+            .children()
+            .iter()
+            .any(|child| adapter.protects(child));
+        let name: &str = snippet.name.trim_matches(['(', ')']);
+        adapter.snippets.insert(name.to_owned(), protects);
+    }
     if directives
         .first()
         .is_some_and(|first| first.name.is_empty())
@@ -64,11 +132,11 @@ pub(crate) fn convert(text: &str, out: &mut Output) -> Result<(), String> {
         let addresses: Directive = directives.next().expect("checked above");
         let body: Vec<Directive> = directives.collect();
         adapter.site(&addresses, &body);
-        return Ok(());
+        return adapter.result();
     }
     for site in &directives {
         match &site.block {
-            _ if site.name.starts_with('(') => {
+            _ if site.name.starts_with(['(', '&']) => {
                 adapter
                     .out
                     .warn(site.line, format!("snippet {} (inline it)", site.name));
@@ -79,7 +147,7 @@ pub(crate) fn convert(text: &str, out: &mut Output) -> Result<(), String> {
                 .warn(site.line, format!("{} outside of a site block", site.name)),
         }
     }
-    Ok(())
+    adapter.result()
 }
 
 /// Replaces `{$NAME}` and `{$NAME:default}` with RXH's `{env.NAME}`.
@@ -125,6 +193,82 @@ struct Adapter<'a> {
     http_port: u16,
     https_port: u16,
     auto_https: AutoHttps,
+    /// `client_ip` is not the peer.
+    has_trusted_proxies: bool,
+    default_bind: Vec<String>,
+    /// Whether each snippet restricts access.
+    snippets: HashMap<String, bool>,
+    /// Steps walked so far for a site, see [`MAX_WORK`].
+    work: usize,
+    is_too_complex: bool,
+    /// Named matchers rxh does not have that look at the client address.
+    address_matchers: Vec<String>,
+}
+
+/// A matcher: the requests of `table`, but not those from `allow`.
+#[derive(Clone, Default)]
+struct Matcher {
+    table: Table,
+    allow: Option<Array>,
+}
+
+impl Matcher {
+    /// The matcher for request paths that still have `prefix`, which an
+    /// enclosing `handle_path` removes.
+    fn within(&self, prefix: &Option<String>) -> Table {
+        let mut table: Table = self.table.clone();
+        if let (Some(prefix), Some(paths)) = (prefix, self.table.get("path")) {
+            let paths: Array = guard::texts(paths)
+                .iter()
+                .map(|path| match path.strip_prefix('/') {
+                    Some(rest) => format!("{prefix}/{rest}"),
+                    None => path.clone(),
+                })
+                .collect();
+            table.insert("path", toml_edit::value(paths));
+        }
+        table
+    }
+}
+
+/// Named matchers; `None` for those using an unsupported matcher.
+type Named = HashMap<String, Option<Matcher>>;
+
+/// A directive to run, with the matcher and the arguments after it.
+#[derive(Clone)]
+struct Step<'d> {
+    directive: &'d Directive,
+    /// `None` for a matcher rxh does not have.
+    matcher: Option<Matcher>,
+    args: &'d [String],
+    /// Matchers of the block it is in.
+    named: Rc<Named>,
+}
+
+/// A rule for the requests of `matcher` in the routes after it.
+#[derive(Clone)]
+struct Guard {
+    matcher: Table,
+    /// The route key it sets.
+    key: &'static str,
+    value: Value,
+}
+
+struct Route {
+    table: Table,
+    /// Line of the `handle` block that does not answer these requests.
+    dead_end: Option<usize>,
+}
+
+impl Route {
+    fn denied(matcher: &Table) -> Self {
+        let mut table: Table = matcher.clone();
+        guard::deny(&mut table);
+        Self {
+            table,
+            dead_end: None,
+        }
+    }
 }
 
 /// Settings a block passes down to the blocks inside it.
@@ -132,26 +276,27 @@ struct Adapter<'a> {
 struct Context {
     /// Matchers of the enclosing `handle` blocks.
     matcher: Table,
-    /// Path pattern of an enclosing `handle_path`.
+    /// Prefix removed by the enclosing `handle_path` blocks.
     strip: Option<String>,
     root: Option<String>,
     encode: Vec<String>,
+    request: Headers,
     response: Headers,
-    basic_auth: Option<InlineTable>,
-    /// Named matchers; `None` for those using an unsupported matcher.
-    named: HashMap<String, Option<Table>>,
+    guards: Vec<Guard>,
+    /// A directive left out changes the path later matchers see.
+    is_rewritten: bool,
     /// Base of the names of the pools made for this site.
     pool_base: String,
 }
 
 /// A site address such as `example.com`, `http://:8080` or `localhost:3000`.
 struct Address {
-    listen: String,
+    listen: Vec<String>,
     host: Option<String>,
     tls: bool,
 }
 
-/// What kind of route a directive makes, for the matcher of `handle_path`.
+/// What kind of route a directive makes.
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     Forward,
@@ -160,6 +305,15 @@ enum Action {
 }
 
 impl Adapter<'_> {
+    fn result(&self) -> Result<(), String> {
+        if self.is_too_complex {
+            return Err(String::from(
+                "too many nested route and handle blocks to convert",
+            ));
+        }
+        Ok(())
+    }
+
     fn global(&mut self, options: &[Directive]) {
         for option in options {
             let line: usize = option.line;
@@ -203,6 +357,20 @@ impl Adapter<'_> {
                         .insert("grace_period", toml_edit::value(duration));
                 }
                 ("debug", []) => {}
+                ("default_bind", addresses) => {
+                    self.default_bind = self.bind(addresses, line).unwrap_or_default();
+                }
+                ("order", _) => {
+                    // The routes are made for the standard order.
+                    let _ = self.out.refuse(line, "global option order");
+                }
+                ("servers", _) => {
+                    self.has_trusted_proxies |= option
+                        .children()
+                        .iter()
+                        .any(|child| child.name == "trusted_proxies");
+                    self.out.warn(line, "global option servers");
+                }
                 (name, _) => self.out.warn(line, format!("global option {name}")),
             }
         }
@@ -222,18 +390,45 @@ impl Adapter<'_> {
             .flat_map(|word| word.split(','))
             .filter(|word| !word.is_empty())
             .collect();
+        let mut bind: Vec<String> = self.default_bind.clone();
+        for directive in body.iter().filter(|directive| directive.name == "bind") {
+            match self.bind(&directive.args, directive.line) {
+                Some(addresses) => bind = addresses,
+                None => return,
+            }
+        }
         let addresses: Vec<Address> = words
             .iter()
-            .filter_map(|word| self.address(word, head.line))
+            .filter_map(|word| self.address(word, &bind, head.line))
             .collect();
 
         let mut tls_files: Option<InlineTable> = None;
         let mut internal = false;
+        let mut client_auth: Option<InlineTable> = None;
+        let mut is_tls13 = false;
+        let mut is_refused = false;
         for directive in body.iter().filter(|directive| directive.name == "tls") {
-            if directive.block.is_some() {
-                self.out.warn(directive.line, "options in the tls block");
+            for option in directive.children() {
+                match (option.name.as_str(), option.args.as_slice()) {
+                    ("client_auth", _) => match self.client_auth(option) {
+                        Some(auth) => client_auth = Some(auth),
+                        None => {
+                            is_refused |= self
+                                .out
+                                .refuse(option.line, "client_auth cannot be converted");
+                        }
+                    },
+                    ("protocols", [min, max @ ..]) => {
+                        is_tls13 = min == "tls1.3";
+                        if max.iter().any(|max| max != "tls1.3") {
+                            self.out.warn(option.line, "highest version of protocols");
+                        }
+                    }
+                    (name, _) => self.out.warn(option.line, format!("tls option {name}")),
+                }
             }
             match directive.args.as_slice() {
+                [] if directive.block.is_some() => {}
                 [email] if email.contains('@') => {
                     if !self.out.acme.contains_key("email") {
                         self.out.acme.insert("email", toml_edit::value(email));
@@ -258,7 +453,22 @@ impl Adapter<'_> {
                 .unwrap_or_else(|| String::from("proxy")),
             ..Context::default()
         };
-        let routes: Vec<Table> = self.routes(body, &context);
+        self.work = 0;
+        let steps: Vec<Step> = self.steps(body, &Rc::default(), /* is_sorted= */ true);
+        let (mut routes, _) = self.chain(&steps, &context);
+        // Without a route after them, these requests get 404 anyway.
+        while routes.last().is_some_and(|route| route.dead_end.is_some()) {
+            routes.pop();
+        }
+        for line in routes.iter().filter_map(|route| route.dead_end) {
+            self.out
+                .warn(line, "requests this block does not answer: they get 403");
+        }
+        let routes: Vec<Table> = routes.into_iter().map(|route| route.table).collect();
+        self.check_paths(&routes, head.line);
+        if is_refused {
+            return;
+        }
         if routes.is_empty() {
             self.out.warn(
                 head.line,
@@ -268,7 +478,7 @@ impl Adapter<'_> {
         }
 
         // One server per listen address and TLS setting, like Caddy's.
-        let mut servers: Vec<(String, bool, Vec<String>)> = Vec::new();
+        let mut servers: Vec<(Vec<String>, bool, Vec<String>)> = Vec::new();
         for address in addresses {
             let mut tls: bool = address.tls;
             if tls && tls_files.is_none() && (internal || address.host.is_none()) {
@@ -276,10 +486,18 @@ impl Adapter<'_> {
                     head.line,
                     format!(
                         "HTTPS with Caddy's internal CA on {}: served over plain HTTP",
-                        address.listen
+                        address.listen.join(" ")
                     ),
                 );
                 tls = false;
+            }
+            if !tls
+                && client_auth.is_some()
+                && self
+                    .out
+                    .refuse(head.line, "client_auth on a site without HTTPS")
+            {
+                continue;
             }
             let hosts: Vec<String> = address.host.into_iter().collect();
             match servers
@@ -292,7 +510,7 @@ impl Adapter<'_> {
         }
         for (listen, tls, hosts) in servers {
             let mut table = Table::new();
-            table.insert("listen", toml_edit::value(listen));
+            table.insert("listen", output::one_or_many(&listen));
             if !hosts.is_empty() {
                 table.insert("host", output::one_or_many(&hosts));
             }
@@ -304,6 +522,14 @@ impl Adapter<'_> {
                 if self.auto_https == AutoHttps::DisableRedirects {
                     table.insert("https_redirect", toml_edit::value(false));
                 }
+                if let Some(auth) = &client_auth {
+                    table.insert("client_auth", toml_edit::value(auth.clone()));
+                }
+                if is_tls13 {
+                    let mut options = InlineTable::new();
+                    options.insert("min_version", Value::from("1.3"));
+                    table.insert("tls_options", toml_edit::value(options));
+                }
             }
             self.out.servers.push(Server {
                 table,
@@ -312,17 +538,81 @@ impl Adapter<'_> {
         }
     }
 
-    fn address(&mut self, text: &str, line: usize) -> Option<Address> {
+    /// The addresses of a `bind`, `None` (with a warning) for one rxh cannot
+    /// listen on: every address instead would be open to more clients.
+    fn bind(&mut self, addresses: &[String], line: usize) -> Option<Vec<String>> {
+        let mut bind: Vec<String> = Vec::new();
+        for address in addresses {
+            let ip: &str = match address.as_str() {
+                "localhost" => "127.0.0.1",
+                address => address.trim_start_matches('[').trim_end_matches(']'),
+            };
+            match ip.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => bind.push(ip.to_string()),
+                Ok(IpAddr::V6(ip)) => bind.push(format!("[{ip}]")),
+                Err(_) => {
+                    if self.out.refuse(line, format!("bind {address}")) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(bind)
+    }
+
+    /// The `client_auth` table of a `tls` block, `None` for a check rxh does
+    /// not make.
+    fn client_auth(&mut self, directive: &Directive) -> Option<InlineTable> {
+        let mut mode: Option<&str> = None;
+        let mut ca: Vec<String> = Vec::new();
+        for option in directive.children() {
+            match (option.name.as_str(), option.args.as_slice()) {
+                ("mode", [name]) => mode = Some(name),
+                ("trusted_ca_cert_file", [file]) => ca.push(file.clone()),
+                ("trust_pool", [file, files @ ..]) if file == "file" => {
+                    ca.extend_from_slice(files);
+                    for child in option.children() {
+                        if child.name != "pem_file" {
+                            return None;
+                        }
+                        ca.extend_from_slice(&child.args);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let default: &str = if ca.is_empty() {
+            "require"
+        } else {
+            "require_and_verify"
+        };
+        let mode: &str = mode.unwrap_or(default);
+        let is_verified: bool = match mode {
+            "request" | "require" => false,
+            "verify_if_given" | "require_and_verify" if !ca.is_empty() => true,
+            _ => return None,
+        };
+        let mut auth = InlineTable::new();
+        auth.insert("mode", Value::from(mode));
+        if is_verified {
+            auth.insert("ca", Value::Array(output::strings(&ca)));
+        }
+        Some(auth)
+    }
+
+    /// `bind` replaces the address the host stands for, if not empty.
+    /// `None` (with a warning) for a site address rxh cannot serve.
+    fn address(&mut self, text: &str, bind: &[String], line: usize) -> Option<Address> {
         let (scheme, rest): (Option<&str>, &str) = match text.split_once("://") {
             Some((scheme, rest)) => (Some(scheme), rest),
             None => (None, text),
         };
         let authority: &str = match rest.split_once('/') {
             Some((authority, path)) => {
-                self.out.warn(
-                    line,
-                    format!("path /{path} of site address {text} (whole site used)"),
-                );
+                let message = format!("path /{path} of site address {text} (whole site used)");
+                if !["", "*"].contains(&path) && self.out.refuse(line, message) {
+                    return None;
+                }
                 authority
             }
             None => rest,
@@ -355,69 +645,435 @@ impl Adapter<'_> {
             (format!("0.0.0.0:{port}"), None)
         } else if host == "localhost" {
             (format!("127.0.0.1:{port}"), None)
-        } else if ip.parse::<std::net::IpAddr>().is_ok() {
+        } else if ip.parse::<IpAddr>().is_ok() {
             (format!("{host}:{port}"), None)
         } else {
             (format!("0.0.0.0:{port}"), Some(host.to_owned()))
         };
+        let listen: Vec<String> = if bind.is_empty() {
+            vec![listen]
+        } else {
+            bind.iter().map(|ip| format!("{ip}:{port}")).collect()
+        };
         Some(Address { listen, host, tls })
     }
 
-    /// The routes of a block, ordered like Caddy orders its directives:
-    /// `redir`, then `handle` blocks, then `reverse_proxy`, then
-    /// `file_server`, longer paths first among the same directive.
-    fn routes(&mut self, body: &[Directive], parent: &Context) -> Vec<Table> {
-        let mut context: Context = parent.clone();
-        for directive in body {
-            self.setting(directive, &mut context);
+    /// The directives of a block with their matchers. Sorted as Caddy runs
+    /// them, except in `route`, which keeps the order of the file.
+    fn steps<'d>(
+        &mut self,
+        body: &'d [Directive],
+        named: &Rc<Named>,
+        is_sorted: bool,
+    ) -> Vec<Step<'d>> {
+        let mut named: Rc<Named> = Rc::clone(named);
+        // Matchers apply to the whole block, whatever their place in it.
+        for directive in body.iter().filter(|d| d.name.starts_with('@')) {
+            let matcher: Option<Matcher> = self.define(directive);
+            Rc::make_mut(&mut named).insert(directive.name.clone(), matcher);
         }
-
-        let mut ranked: Vec<(u8, usize, Vec<Table>)> = Vec::new();
+        let mut steps: Vec<Step> = Vec::new();
         for directive in body {
-            let rank: u8 = match directive.name.as_str() {
-                "redir" => 0,
-                "handle" | "handle_path" | "route" => 1,
-                "reverse_proxy" => 2,
-                "file_server" => 3,
-                _ => continue,
-            };
-            let routes: Vec<Table> = match rank {
-                0 => self.redirect(directive, &context).into_iter().collect(),
-                1 => self.handle(directive, &context),
-                2 => self
-                    .reverse_proxy(directive, &context)
-                    .into_iter()
-                    .collect(),
-                _ => self.file_server(directive, &context).into_iter().collect(),
-            };
-            let specificity: usize = directive
-                .args
-                .first()
-                .filter(|arg| arg.starts_with('/'))
-                .map_or(0, String::len);
-            ranked.push((rank, specificity, routes));
+            if directive.name.starts_with('@')
+                || ["tls", "log", "bind"].contains(&directive.name.as_str())
+            {
+                continue;
+            }
+            if directive.name == "php_fastcgi" {
+                // Here because a `reverse_proxy` before it may answer it all.
+                self.out.warn(directive.line, "directive php_fastcgi");
+            }
+            let (matcher, args) = self.matcher(directive, &named);
+            steps.push(Step {
+                directive,
+                matcher,
+                args,
+                named: Rc::clone(&named),
+            });
         }
-        ranked.sort_by_key(|(rank, specificity, _)| (*rank, Reverse(*specificity)));
-        ranked
-            .into_iter()
-            .flat_map(|(_, _, routes)| routes)
-            .collect()
+        if is_sorted {
+            // Insertion sort, as Go does for these sizes: `runs_before` is
+            // no total order, so the algorithm shows in the result.
+            for end in 1..steps.len() {
+                for index in (1..=end).rev() {
+                    if !runs_before(&steps[index], &steps[index - 1]) {
+                        break;
+                    }
+                    steps.swap(index, index - 1);
+                }
+            }
+        }
+        steps
     }
 
-    /// Directives that change the routes of their block instead of making one.
-    fn setting(&mut self, directive: &Directive, context: &mut Context) {
+    /// The routes for the requests of `context` that go through `steps`, in
+    /// order, and whether one of the steps answers all of them.
+    fn chain(&mut self, steps: &[Step], context: &Context) -> (Vec<Route>, bool) {
+        let mut context: Context = context.clone();
+        let mut routes: Vec<Route> = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            self.work += 1;
+            if self.work > MAX_WORK {
+                self.is_too_complex = true;
+                return (routes, true);
+            }
+            let rest: &[Step] = &steps[index + 1..];
+            let directive: &Directive = step.directive;
+            let line: usize = directive.line;
+            let name: &str = ordered_name(&directive.name);
+
+            let scope: Meet = match &step.matcher {
+                Some(matcher)
+                    if !(context.is_rewritten
+                        && matcher.table.contains_key("path")
+                        && self.protects(directive)) =>
+                {
+                    guard::meet(&context.matcher, &matcher.within(&context.strip))
+                }
+                _ => Meet::Unknown,
+            };
+            let (scope, allow): (Table, Option<Array>) = match scope {
+                Meet::Some(scope) => (scope, step.matcher.as_ref().and_then(|m| m.allow.clone())),
+                Meet::None => continue,
+                Meet::Unknown if ["basic_auth", "forward_auth"].contains(&name) => {
+                    self.out.warn(
+                        line,
+                        format!("matcher of {name}: it applies to every request instead"),
+                    );
+                    (context.matcher.clone(), None)
+                }
+                Meet::Unknown => {
+                    let message = format!("{} with a matcher rxh does not have", directive.name);
+                    // Without a route for them, the clients the matcher
+                    // tells apart would get the next one.
+                    let is_by_address: bool = directive
+                        .args
+                        .first()
+                        .is_some_and(|name| self.address_matchers.contains(name));
+                    if is_by_address || removes_header(directive) || self.protects(directive) {
+                        if self.out.refuse(line, message) {
+                            routes.push(Route::denied(&context.matcher));
+                            return (routes, true);
+                        }
+                    } else {
+                        self.out.warn(line, message);
+                    }
+                    continue;
+                }
+            };
+            let is_whole: bool = scope.to_string() == context.matcher.to_string();
+            let is_everything: bool = allow.is_none() && is_whole;
+
+            if let Some(allow) = allow {
+                // `not remote_ip`: refusing those requests is an allow list
+                // for the rest of the block. Nothing else can be converted.
+                if refuses(directive) {
+                    self.refusal(only_child(directive).unwrap_or(directive));
+                    context.guards.push(Guard {
+                        matcher: scope,
+                        key: "ip_allow",
+                        value: Value::Array(allow),
+                    });
+                } else if ["basic_auth", "forward_auth"].contains(&name) {
+                    self.out.warn(
+                        line,
+                        format!("matcher of {name}: it applies to every address instead"),
+                    );
+                    if !self.authentication(step, scope.clone(), &mut context)
+                        && self.out.refuse(line, format!("{name} cannot be converted"))
+                    {
+                        routes.push(Route::denied(&scope));
+                        if is_whole {
+                            return (routes, true);
+                        }
+                    }
+                } else {
+                    let message = format!("{} with a not matcher", directive.name);
+                    if self.out.refuse(line, message) {
+                        routes.push(Route::denied(&scope));
+                        if is_whole {
+                            return (routes, true);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            match name {
+                "root" | "encode" | "header" | "request_header" => {
+                    self.setting(step, &mut context);
+                }
+                "basic_auth" | "forward_auth" => {
+                    if !self.authentication(step, scope.clone(), &mut context)
+                        && self.out.refuse(line, format!("{name} cannot be converted"))
+                    {
+                        routes.push(Route::denied(&scope));
+                        if is_everything {
+                            return (routes, true);
+                        }
+                    }
+                }
+                "redir" | "reverse_proxy" | "file_server" => {
+                    let action: Option<(Table, Action)> = match name {
+                        "redir" => self.redirect(step).map(|route| (route, Action::Redirect)),
+                        "reverse_proxy" => self
+                            .reverse_proxy(step, &context)
+                            .map(|route| (route, Action::Forward)),
+                        _ => Some((self.file_server(step, &context), Action::Serve)),
+                    };
+                    match action {
+                        Some((route, action)) => {
+                            routes.extend(self.guarded(&route, &scope, &context, action, line));
+                        }
+                        // Caddy would not have gone on to the next one.
+                        None => routes.push(Route::denied(&scope)),
+                    }
+                    if is_everything {
+                        return (routes, true);
+                    }
+                }
+                "abort" | "error" | "respond" | "metrics" => {
+                    self.refusal(directive);
+                    routes.push(Route::denied(&scope));
+                    if is_everything {
+                        return (routes, true);
+                    }
+                }
+                "php_fastcgi" => {
+                    // A file server after it must not hand out the sources.
+                    let mut scripts = Table::new();
+                    let patterns = Array::from_iter(["*.php", "*.php/*"]);
+                    scripts.insert("path", toml_edit::value(patterns));
+                    match guard::meet(&scope, &scripts) {
+                        Meet::Some(scripts) => routes.push(Route::denied(&scripts)),
+                        Meet::None => {}
+                        Meet::Unknown => routes.push(Route::denied(&scope)),
+                    }
+                }
+                "handle" => {
+                    if !step.args.is_empty() {
+                        self.out
+                            .warn(line, format!("arguments of {}", directive.name));
+                    }
+                    let mut inner: Context = context.clone();
+                    inner.matcher = scope.clone();
+                    if directive.name == "handle_path" {
+                        self.strip(directive, &mut inner);
+                    }
+                    let mut body: Vec<Step> = self.steps(
+                        directive.children(),
+                        &step.named,
+                        /* is_sorted= */ true,
+                    );
+                    // Only one `handle` of a block runs; what follows them
+                    // still does when it does not answer.
+                    body.extend(
+                        rest.iter()
+                            .filter(|step| ordered_name(&step.directive.name) != "handle")
+                            .cloned(),
+                    );
+                    let (inner_routes, is_answered) = self.chain(&body, &inner);
+                    routes.extend(inner_routes);
+                    if !is_answered {
+                        // The requests of this block must not reach the next.
+                        routes.push(Route {
+                            dead_end: Some(line),
+                            ..Route::denied(&scope)
+                        });
+                    }
+                    if is_everything {
+                        return (routes, true);
+                    }
+                }
+                "route" => {
+                    let mut inner: Context = context.clone();
+                    inner.matcher = scope;
+                    let mut body: Vec<Step> = self.steps(
+                        directive.children(),
+                        &step.named,
+                        /* is_sorted= */ false,
+                    );
+                    body.extend_from_slice(rest);
+                    let (inner_routes, is_answered) = self.chain(&body, &inner);
+                    routes.extend(inner_routes);
+                    if is_everything {
+                        return (routes, is_answered);
+                    }
+                }
+                name => {
+                    let message = format!("directive {name}");
+                    if !self.protects(directive) {
+                        self.out.warn(line, message);
+                        // Later matchers see the new path in Caddy, not in rxh.
+                        context.is_rewritten |= ["rewrite", "uri"].contains(&name)
+                            || name == "try_files"
+                                && step
+                                    .args
+                                    .iter()
+                                    .any(|arg| arg.contains('{') && !arg.starts_with("{path}"));
+                    } else if self.out.refuse(line, message) {
+                        routes.push(Route::denied(&scope));
+                        if is_everything {
+                            return (routes, true);
+                        }
+                    }
+                }
+            }
+        }
+        (routes, false)
+    }
+
+    /// Returns true if a directive restricts access, or may do so.
+    fn protects(&self, directive: &Directive) -> bool {
+        match ordered_name(&directive.name) {
+            "basic_auth" | "forward_auth" | "respond" | "abort" | "error" => true,
+            "handle" | "route" => directive
+                .children()
+                .iter()
+                .any(|child| self.protects(child)),
+            "import" => {
+                let snippet: Option<&bool> = directive
+                    .args
+                    .first()
+                    .and_then(|name| self.snippets.get(name));
+                *snippet.unwrap_or(&true)
+            }
+            name => {
+                !(name.starts_with('@')
+                    || ORDER.contains(&name)
+                    || HARMLESS.contains(&name)
+                    || ["tls", "log", "bind"].contains(&name))
+            }
+        }
+    }
+
+    /// Reports what a refused request gets in Caddy, if not a plain `403`.
+    fn refusal(&mut self, directive: &Directive) {
+        let args: &[String] = match directive.args.split_first() {
+            Some((first, rest)) if first.starts_with(['/', '@', '*']) => rest,
+            _ => &directive.args,
+        };
+        if args.len() != 1 || args[0] != "403" || directive.block.is_some() {
+            let words: Vec<&str> = std::iter::once(&directive.name)
+                .chain(&directive.args)
+                .map(String::as_str)
+                .collect();
+            self.out.warn(
+                directive.line,
+                format!("{}: answered with a plain 403", words.join(" ")),
+            );
+        }
+    }
+
+    /// The routes of one action: a request gets the first one, so those with
+    /// the guards of a narrower matcher come before the plain one.
+    fn guarded(
+        &mut self,
+        action: &Table,
+        scope: &Table,
+        context: &Context,
+        kind: Action,
+        line: usize,
+    ) -> Vec<Route> {
+        let mut variants: Vec<(Table, Vec<&Guard>)> = Vec::new();
+        if !variants_of(scope, &context.guards, &mut Vec::new(), &mut variants) {
+            if self.out.refuse(
+                line,
+                "rules for the same requests that rxh cannot combine, such as two basic_auth",
+            ) {
+                return vec![Route::denied(scope)];
+            }
+            variants = vec![(scope.clone(), Vec::new())];
+        }
+        let mut routes: Vec<Route> = Vec::new();
+        for (mut table, guards) in variants {
+            if let Some(prefix) = &context.strip {
+                match kind {
+                    Action::Serve => {
+                        table.insert("uri", toml_edit::value(prefix));
+                    }
+                    Action::Forward => self.out.warn(
+                        line,
+                        format!("prefix of handle_path {prefix}: requests are forwarded unchanged"),
+                    ),
+                    Action::Redirect => {}
+                }
+            }
+            for (key, item) in action {
+                table.insert(key, item.clone());
+            }
+            for guard in guards {
+                table.insert(guard.key, toml_edit::value(guard.value.clone()));
+            }
+            let table: Table = self.finish(table, context, kind, line);
+            routes.push(Route {
+                table,
+                dead_end: None,
+            });
+        }
+        routes
+    }
+
+    /// Reports the routes whose path rxh compares in another way than Caddy,
+    /// when that leads to a route with less protection.
+    fn check_paths(&mut self, routes: &[Table], line: usize) {
+        for (index, route) in routes.iter().enumerate() {
+            let Some(paths) = route.get("path").map(guard::texts) else {
+                continue;
+            };
+            let paths_text: String = paths.join(" ");
+            let has_letters: bool = paths_text.contains(|c: char| c.is_ascii_alphabetic());
+            // Inside a path, `*` stops at a slash in Caddy.
+            let is_wider: bool = paths.iter().any(|path| {
+                let inner: &str = path.strip_prefix('*').unwrap_or(path);
+                inner.strip_suffix('*').unwrap_or(inner).contains('*')
+            });
+            let mut message: Option<&str> = None;
+            for later in &routes[index + 1..] {
+                if matches!(guard::meet(&matchers(route), &matchers(later)), Meet::None) {
+                    continue;
+                }
+                if has_letters && !guard::is_as_strict(later, route) {
+                    message =
+                        Some("ignores case in Caddy only: other spellings get past its rules");
+                } else if is_wider && !guard::is_as_strict(route, later) {
+                    message = Some("has a * that matches slashes in rxh only");
+                }
+            }
+            if let Some(message) = message {
+                // Nothing to refuse: rxh cannot match those requests.
+                let _ = self
+                    .out
+                    .refuse(line, format!("path {paths_text} {message}"));
+            }
+        }
+    }
+
+    /// Directives that change the routes after them instead of making one.
+    fn setting(&mut self, step: &Step, context: &mut Context) {
+        let directive: &Directive = step.directive;
         let line: usize = directive.line;
+        let args: &[String] = step.args;
+        if step.matcher.as_ref().is_some_and(|m| !m.table.is_empty()) {
+            if !removes_header(directive) {
+                let message = format!(
+                    "{} with a matcher (only site wide is supported)",
+                    directive.name
+                );
+                self.out.warn(line, message);
+                return;
+            }
+            self.out.warn(
+                line,
+                "matcher of request_header: it applies to every request instead",
+            );
+        }
         match directive.name.as_str() {
-            name if name.starts_with('@') => self.define(directive, context),
-            "root" => match self.plain_args(directive, context) {
-                Some([root]) => context.root = Some(root.clone()),
-                Some(_) => self.out.warn(line, "root arguments"),
-                None => {}
+            "root" => match args {
+                [root] => context.root = Some(root.clone()),
+                _ => self.out.warn(line, "root arguments"),
             },
             "encode" => {
-                let Some(args) = self.plain_args(directive, context) else {
-                    return;
-                };
                 let formats = args
                     .iter()
                     .chain(directive.children().iter().map(|child| &child.name));
@@ -433,61 +1089,58 @@ impl Adapter<'_> {
                 }
                 context.encode = encode;
             }
-            "header" => {
-                let Some(args) = self.plain_args(directive, context) else {
-                    return;
+            name => {
+                let mut headers: Headers = if name == "header" {
+                    context.response.clone()
+                } else {
+                    context.request.clone()
                 };
-                let mut response: Headers = context.response.clone();
                 if !args.is_empty() {
-                    self.header_rule(&mut response, args, line);
+                    self.header_rule(&mut headers, args, line);
                 }
                 for child in directive.children() {
                     let args: Vec<String> = std::iter::once(&child.name)
                         .chain(&child.args)
                         .cloned()
                         .collect();
-                    self.header_rule(&mut response, &args, child.line);
+                    self.header_rule(&mut headers, &args, child.line);
                 }
-                context.response = response;
+                if name == "header" {
+                    context.response = headers;
+                } else {
+                    context.request = headers;
+                }
             }
-            "basic_auth" | "basicauth" => self.basic_auth(directive, context),
-            "tls" | "log" | "redir" | "handle" | "handle_path" | "route" | "reverse_proxy"
-            | "file_server" => {}
-            name => self.out.warn(line, format!("directive {name}")),
         }
     }
 
-    /// The arguments of a site wide setting, `None` (with a warning) when it
-    /// has a matcher other than `*`.
-    fn plain_args<'d>(
-        &mut self,
-        directive: &'d Directive,
-        context: &Context,
-    ) -> Option<&'d [String]> {
-        let (matcher, args) = self.matcher(directive, context)?;
-        if !matcher.is_empty() {
-            self.out.warn(
-                directive.line,
-                format!(
-                    "{} with a matcher (only site wide is supported)",
-                    directive.name
-                ),
-            );
-            return None;
-        }
-        Some(args)
+    /// Adds the guard of `basic_auth` or `forward_auth` for the requests of
+    /// `matcher`; false if it cannot be converted.
+    fn authentication(&mut self, step: &Step, matcher: Table, context: &mut Context) -> bool {
+        let (key, value): (&'static str, InlineTable) =
+            if ordered_name(&step.directive.name) == "basic_auth" {
+                ("basic_auth", self.basic_auth(step))
+            } else {
+                match self.forward_auth(step) {
+                    Some(value) => ("forward_auth", value),
+                    None => return false,
+                }
+            };
+        context.guards.push(Guard {
+            matcher,
+            key,
+            value: Value::InlineTable(value),
+        });
+        true
     }
 
-    fn basic_auth(&mut self, directive: &Directive, context: &mut Context) {
-        let Some(args) = self.plain_args(directive, context) else {
-            return;
-        };
-        let args: &[String] = match args {
+    fn basic_auth(&mut self, step: &Step) -> InlineTable {
+        let args: &[String] = match step.args {
             [algorithm, rest @ ..] if algorithm == "bcrypt" => rest,
             args => args,
         };
         let mut users = InlineTable::new();
-        for user in directive.children() {
+        for user in step.directive.children() {
             match user.args.as_slice() {
                 [hash] => {
                     if !hash.starts_with("$2") {
@@ -506,11 +1159,72 @@ impl Adapter<'_> {
             auth.insert("realm", Value::from(realm.as_str()));
         }
         auth.insert("users", Value::InlineTable(users));
-        context.basic_auth = Some(auth);
+        auth
     }
 
-    /// A named matcher definition such as `@api path /api/*` or a block.
-    fn define(&mut self, directive: &Directive, context: &mut Context) {
+    /// `None` (with a warning) with an option rxh does not have: what the
+    /// service sees, or the backend trusts, would change.
+    fn forward_auth(&mut self, step: &Step) -> Option<InlineTable> {
+        let line: usize = step.directive.line;
+        let [upstream, others @ ..] = step.args else {
+            self.out.warn(line, "forward_auth without an upstream");
+            return None;
+        };
+        if !others.is_empty() {
+            self.out
+                .warn(line, format!("forward_auth: only {upstream} is asked"));
+        }
+        let base: String = match upstream.split_once("://") {
+            Some(("http" | "https", _)) => upstream.clone(),
+            None if !upstream.starts_with("unix/") => match upstream.strip_prefix(':') {
+                Some(port) => format!("http://127.0.0.1:{port}"),
+                None => format!("http://{upstream}"),
+            },
+            _ => {
+                self.out.warn(line, format!("forward_auth to {upstream}"));
+                return None;
+            }
+        };
+        let mut uri: Option<&String> = None;
+        let mut headers: Vec<String> = Vec::new();
+        for option in step.directive.children() {
+            match (option.name.as_str(), option.args.as_slice()) {
+                ("uri", [target]) => uri = Some(target),
+                ("copy_headers", names) => {
+                    let names = names
+                        .iter()
+                        .chain(option.children().iter().map(|child| &child.name));
+                    for name in names {
+                        if name.contains('>') {
+                            self.out
+                                .warn(option.line, format!("copy_headers {name} (a new name)"));
+                            return None;
+                        }
+                        headers.push(name.clone());
+                    }
+                }
+                (name, _) => {
+                    self.out
+                        .warn(option.line, format!("forward_auth option {name}"));
+                    return None;
+                }
+            }
+        }
+        let Some(uri) = uri else {
+            self.out.warn(line, "forward_auth without uri");
+            return None;
+        };
+        let mut auth = InlineTable::new();
+        auth.insert("url", Value::from(format!("{base}{uri}")));
+        if !headers.is_empty() {
+            auth.insert("copy_headers", Value::Array(output::strings(&headers)));
+        }
+        Some(auth)
+    }
+
+    /// A named matcher definition such as `@api path /api/*` or a block;
+    /// `None` (with a warning) for one rxh cannot express.
+    fn define(&mut self, directive: &Directive) -> Option<Matcher> {
         let lines: Vec<(&str, &[String], usize)> = match directive.args.split_first() {
             Some((kind, values)) => vec![(kind.as_str(), values, directive.line)],
             None => directive
@@ -520,6 +1234,7 @@ impl Adapter<'_> {
                 .collect(),
         };
         let mut matcher = Table::new();
+        let mut allow: Option<Array> = None;
         let mut supported = true;
         for (kind, values, line) in lines {
             match (kind, values) {
@@ -533,15 +1248,16 @@ impl Adapter<'_> {
                         .collect();
                     extend(&mut matcher, kind, &values);
                 }
-                ("remote_ip" | "client_ip", values) => {
-                    let ranges: Vec<String> = values
-                        .iter()
-                        .flat_map(|value| match value.as_str() {
-                            "private_ranges" => PRIVATE_RANGES.map(String::from).to_vec(),
-                            _ => vec![value.clone()],
-                        })
-                        .collect();
-                    extend(&mut matcher, "remote_ip", &ranges);
+                ("remote_ip" | "client_ip", values) if self.is_peer(kind) => {
+                    extend(&mut matcher, "remote_ip", &ranges(values));
+                }
+                ("not", [kind, values @ ..])
+                    if ["remote_ip", "client_ip"].contains(&kind.as_str())
+                        && self.is_peer(kind)
+                        && !values.is_empty()
+                        && allow.is_none() =>
+                {
+                    allow = Some(output::strings(&ranges(values)));
                 }
                 ("header" | "query", values) => {
                     let pairs: Vec<(String, String)> = match (kind, values) {
@@ -567,6 +1283,15 @@ impl Adapter<'_> {
                         .as_inline_table_mut()
                         .expect("header and query are inline tables");
                     for (key, value) in pairs {
+                        // rxh compares whole values, and wants all of them.
+                        let is_pattern: bool = value != "*" && value.contains(['*', '{']);
+                        if is_pattern || key.starts_with('!') || table.contains_key(&key) {
+                            self.out.warn(
+                                line,
+                                format!("{kind} matcher of {}: {key} {value}", directive.name),
+                            );
+                            supported = false;
+                        }
                         table.insert(&key, Value::from(value));
                     }
                 }
@@ -582,91 +1307,72 @@ impl Adapter<'_> {
                 }
             }
         }
-        context
-            .named
-            .insert(directive.name.clone(), supported.then_some(matcher));
+        let is_by_address: bool =
+            std::iter::once(directive)
+                .chain(directive.children())
+                .any(|line| {
+                    line.name.contains("_ip") || line.args.iter().any(|arg| arg.contains("_ip"))
+                });
+        if !supported && is_by_address {
+            self.address_matchers.push(directive.name.clone());
+        }
+        supported.then_some(Matcher {
+            table: matcher,
+            allow,
+        })
     }
 
-    /// The matcher in front of a directive's arguments and the arguments
-    /// after it; `None` (with a warning) for an unusable named matcher.
+    /// Whether an address matcher sees the peer, as those of rxh do.
+    fn is_peer(&self, kind: &str) -> bool {
+        kind == "remote_ip" || !self.has_trusted_proxies
+    }
+
+    /// The matcher in front of a directive's arguments, `None` (with a
+    /// warning) for an unusable named one, and the arguments after it.
     fn matcher<'d>(
         &mut self,
         directive: &'d Directive,
-        context: &Context,
-    ) -> Option<(Table, &'d [String])> {
+        named: &Named,
+    ) -> (Option<Matcher>, &'d [String]) {
         let args: &[String] = &directive.args;
-        let mut matcher = Table::new();
+        let mut matcher = Matcher::default();
         match args.first() {
-            Some(first) if first == "*" => {}
+            // An import has no matcher, and its file can be an absolute path.
+            _ if directive.name == "import" => return (Some(matcher), args),
+            Some(first) if first == "*" || first == "/*" => {}
             Some(first) if first.starts_with('/') => {
-                matcher.insert("path", toml_edit::value(Array::from_iter([first.as_str()])));
+                let path = Array::from_iter([first.as_str()]);
+                matcher.table.insert("path", toml_edit::value(path));
             }
-            Some(first) if first.starts_with('@') => match context.named.get(first) {
+            Some(first) if first.starts_with('@') => match named.get(first) {
                 Some(Some(named)) => matcher = named.clone(),
-                Some(None) => return None,
+                Some(None) => return (None, &args[1..]),
                 None => {
                     self.out
                         .warn(directive.line, format!("undefined matcher {first}"));
-                    return None;
+                    return (None, &args[1..]);
                 }
             },
-            _ => return Some((matcher, args)),
+            _ => return (Some(matcher), args),
         }
-        Some((matcher, &args[1..]))
+        (Some(matcher), &args[1..])
     }
 
-    /// The matchers of the route a directive makes, combined with those of
-    /// its blocks, and the arguments after the matcher.
-    fn start<'d>(
-        &mut self,
-        directive: &'d Directive,
-        context: &Context,
-        action: Action,
-    ) -> Option<(Table, &'d [String])> {
-        let (matcher, args) = self.matcher(directive, context)?;
-        let mut route: Table = context.matcher.clone();
-        let add = |route: &mut Table, key: &str, item: Item| -> bool {
-            if route.contains_key(key) {
-                return false;
+    /// The prefix `handle_path` removes from the path of its requests.
+    fn strip(&mut self, directive: &Directive, context: &mut Context) {
+        match directive.args.first() {
+            Some(pattern) if pattern.starts_with('/') => {
+                let prefix: String = strip_prefix(pattern);
+                if prefix != "/" {
+                    let outer: String = context.strip.take().unwrap_or_default();
+                    context.strip = Some(outer + &prefix);
+                }
             }
-            route.insert(key, item);
-            true
-        };
-        for (key, item) in matcher {
-            if !add(&mut route, &key, item) {
-                self.out.warn(
-                    directive.line,
-                    format!(
-                        "{} with a {key} matcher inside a block with one",
-                        directive.name
-                    ),
-                );
-                return None;
-            }
+            _ => self.out.warn(
+                directive.line,
+                "handle_path without one path pattern: the prefix is not stripped",
+            ),
         }
-        if let Some(pattern) = &context.strip {
-            let (key, value): (&str, Item) = match action {
-                Action::Serve => ("uri", toml_edit::value(strip_prefix(pattern))),
-                _ => (
-                    "path",
-                    toml_edit::value(Array::from_iter([pattern.as_str()])),
-                ),
-            };
-            if !add(&mut route, key, value) {
-                self.out.warn(
-                    directive.line,
-                    format!("{} with a path matcher inside handle_path", directive.name),
-                );
-                return None;
-            }
-            if action == Action::Forward {
-                self.out.warn(
-                    directive.line,
-                    format!("prefix of handle_path {pattern}: requests are forwarded unchanged"),
-                );
-            }
-        }
-        Some((route, args))
     }
 
     /// Settings of the block that apply to every route.
@@ -680,12 +1386,7 @@ impl Adapter<'_> {
         if action != Action::Redirect && !context.encode.is_empty() {
             route.insert("encode", toml_edit::value(output::strings(&context.encode)));
         }
-        if let Some(auth) = &context.basic_auth {
-            route.insert("basic_auth", toml_edit::value(auth.clone()));
-        }
-        if action == Action::Forward {
-            context.response.apply(&mut route, "response");
-        } else if !context.response.is_empty() {
+        if action != Action::Forward && !context.response.is_empty() {
             self.out.warn(
                 line,
                 "header on files and redirects (rxh sets response headers on proxied responses only)",
@@ -694,48 +1395,9 @@ impl Adapter<'_> {
         route
     }
 
-    fn handle(&mut self, directive: &Directive, context: &Context) -> Vec<Table> {
-        let Some((matcher, args)) = self.matcher(directive, context) else {
-            return Vec::new();
-        };
-        if !args.is_empty() {
-            self.out
-                .warn(directive.line, format!("arguments of {}", directive.name));
-        }
-        let mut inner: Context = context.clone();
-        let strip: Option<&String> = match (directive.name.as_str(), directive.args.first()) {
-            ("handle_path", Some(pattern)) if pattern.starts_with('/') => Some(pattern),
-            _ => None,
-        };
-        let mut matcher: Table = matcher;
-        if let Some(pattern) = strip {
-            matcher.remove("path");
-            inner.strip = Some(pattern.clone());
-        } else if directive.name == "handle_path" {
-            self.out.warn(
-                directive.line,
-                "handle_path without one path pattern: the prefix is not stripped",
-            );
-        }
-        for (key, item) in matcher {
-            if inner.matcher.contains_key(&key) {
-                self.out.warn(
-                    directive.line,
-                    format!(
-                        "{} with a {key} matcher inside a block with one",
-                        directive.name
-                    ),
-                );
-                return Vec::new();
-            }
-            inner.matcher.insert(&key, item);
-        }
-        self.routes(directive.children(), &inner)
-    }
-
-    fn redirect(&mut self, directive: &Directive, context: &Context) -> Option<Table> {
-        let (mut route, args) = self.start(directive, context, Action::Redirect)?;
-        let (to, code): (&String, Option<&str>) = match args {
+    fn redirect(&mut self, step: &Step) -> Option<Table> {
+        let directive: &Directive = step.directive;
+        let (to, code): (&String, Option<&str>) = match step.args {
             [to] => (to, None),
             [to, code] => (to, Some(code.as_str())),
             _ => {
@@ -764,13 +1426,14 @@ impl Adapter<'_> {
             target.insert("status", Value::from(status));
             Value::InlineTable(target)
         };
+        let mut route = Table::new();
         route.insert("redirect", Item::Value(target));
-        Some(self.finish(route, context, Action::Redirect, directive.line))
+        Some(route)
     }
 
-    fn file_server(&mut self, directive: &Directive, context: &Context) -> Option<Table> {
-        let (mut route, args) = self.start(directive, context, Action::Serve)?;
-        let mut browse: bool = match args {
+    fn file_server(&mut self, step: &Step, context: &Context) -> Table {
+        let directive: &Directive = step.directive;
+        let mut browse: bool = match step.args {
             [] => false,
             [browse] if browse == "browse" => true,
             _ => {
@@ -798,23 +1461,22 @@ impl Adapter<'_> {
         for (key, list) in lists {
             serve.insert(key, Value::Array(list));
         }
+        let mut route = Table::new();
         route.insert("serve", toml_edit::value(serve));
-        Some(self.finish(route, context, Action::Serve, directive.line))
+        route
     }
 
-    fn reverse_proxy(&mut self, directive: &Directive, context: &Context) -> Option<Table> {
-        let (mut route, args) = self.start(directive, context, Action::Forward)?;
+    fn reverse_proxy(&mut self, step: &Step, context: &Context) -> Option<Table> {
+        let directive: &Directive = step.directive;
         let mut pool = Table::new();
         let mut upstreams: Vec<String> = Vec::new();
         let mut weights: Vec<i64> = Vec::new();
         let mut health = Table::new();
         let mut passive = Table::new();
-        let mut request = Headers::default();
+        let mut request: Headers = context.request.clone();
         let mut response: Headers = context.response.clone();
-        let mut context: Context = context.clone();
-        context.response = Headers::default();
 
-        self.upstreams(args, &mut upstreams, &mut pool);
+        self.upstreams(step.args, &mut upstreams, &mut pool);
         for option in directive.children() {
             let line: usize = option.line;
             let args: &[String] = &option.args;
@@ -902,14 +1564,27 @@ impl Adapter<'_> {
             };
             pool.insert("backends", toml_edit::value(backends));
             pool.sort_values_by(|left, _, right, _| key_rank(left).cmp(&key_rank(right)));
-            let name: String = self.out.pool_name(&context.pool_base);
-            self.out.pools.push((name.clone(), pool));
+            // The same directive can be on several ways through a site.
+            let same: Option<&(String, Table)> = self
+                .out
+                .pools
+                .iter()
+                .find(|(_, known)| known.to_string() == pool.to_string());
+            let name: String = match same {
+                Some((name, _)) => name.clone(),
+                None => {
+                    let name: String = self.out.pool_name(&context.pool_base);
+                    self.out.pools.push((name.clone(), pool));
+                    name
+                }
+            };
             toml_edit::value(format!("@{name}"))
         };
+        let mut route = Table::new();
         route.insert("forward", forward);
         request.apply(&mut route, "request");
         response.apply(&mut route, "response");
-        Some(self.finish(route, &context, Action::Forward, directive.line))
+        Some(route)
     }
 
     fn upstreams(&mut self, args: &[String], upstreams: &mut Vec<String>, pool: &mut Table) {
@@ -1042,6 +1717,141 @@ impl Adapter<'_> {
             _ => self.out.warn(line, "header arguments"),
         }
     }
+}
+
+/// The name Caddy sorts and groups a directive by.
+fn ordered_name(name: &str) -> &str {
+    match name {
+        "basicauth" => "basic_auth",
+        "handle_path" => "handle",
+        name => name,
+    }
+}
+
+/// Whether Caddy runs `a` before `b` when `b` comes first in the file: by
+/// directive, then the longest path, then those with a matcher.
+fn runs_before(a: &Step, b: &Step) -> bool {
+    let rank = |step: &Step| {
+        let name: &str = ordered_name(&step.directive.name);
+        // Those left out go first: they may be a check.
+        ORDER
+            .iter()
+            .position(|known| *known == name)
+            .map_or(0, |rank| rank + 1)
+    };
+    if rank(a) != rank(b) {
+        return rank(a) < rank(b);
+    }
+    // The path of an unusable matcher is not known: before the others is
+    // the safe place.
+    if a.matcher.is_none() || b.matcher.is_none() {
+        return a.matcher.is_none() && b.matcher.is_some();
+    }
+    let path = |step: &Step| -> Option<String> {
+        if let Some(first) = step.directive.args.first()
+            && first.starts_with('/')
+        {
+            return Some(first.clone());
+        }
+        let paths: Vec<String> = guard::texts(step.matcher.as_ref()?.table.get("path")?);
+        <[String; 1]>::try_from(paths).ok().map(|[path]| path)
+    };
+    if let (Some(a), Some(b)) = (path(a), path(b)) {
+        return if a.trim_end_matches('*') == b.trim_end_matches('*') {
+            a.len() < b.len()
+        } else {
+            a.len() > b.len()
+        };
+    }
+    let has_matcher = |step: &Step| step.args.len() < step.directive.args.len();
+    let is_any = |step: &Step| step.directive.args.first().is_some_and(|arg| arg == "*");
+    (has_matcher(a) && !is_any(a)) && !(has_matcher(b) && !is_any(b))
+}
+
+/// The directive of a block with only one, for all its requests.
+fn only_child(directive: &Directive) -> Option<&Directive> {
+    match directive.children() {
+        [child] if ["handle", "route"].contains(&directive.name.as_str()) => Some(child),
+        _ => None,
+    }
+}
+
+/// Returns true if a directive only refuses its requests.
+fn refuses(directive: &Directive) -> bool {
+    let child: Option<&Directive> = only_child(directive);
+    let has_matcher: bool = child.is_some_and(|child| {
+        child
+            .args
+            .first()
+            .is_some_and(|arg| arg.starts_with(['/', '@']))
+    });
+    let name: &str = &child.unwrap_or(directive).name;
+    !has_matcher && ["respond", "abort", "error"].contains(&name)
+}
+
+/// Returns true for a `request_header -Name`: backends may trust the header,
+/// so clients must not get to send it.
+fn removes_header(directive: &Directive) -> bool {
+    directive.name == "request_header"
+        && (directive.args.iter().any(|arg| arg.starts_with('-'))
+            || directive
+                .children()
+                .iter()
+                .any(|child| child.name.starts_with('-')))
+}
+
+/// The matcher keys of a route.
+fn matchers(route: &Table) -> Table {
+    let mut table = Table::new();
+    for key in ["path", "method", "host", "header", "query", "remote_ip"] {
+        if let Some(item) = route.get(key) {
+            table.insert(key, item.clone());
+        }
+    }
+    table
+}
+
+/// Splits the requests of `scope` by the guards that apply to them, those
+/// with more guards first. False if a request needs a combination of them
+/// rxh cannot express.
+fn variants_of<'g>(
+    scope: &Table,
+    guards: &'g [Guard],
+    applied: &mut Vec<&'g Guard>,
+    variants: &mut Vec<(Table, Vec<&'g Guard>)>,
+) -> bool {
+    let Some((guard, rest)) = guards.split_first() else {
+        variants.push((scope.clone(), applied.clone()));
+        return variants.len() <= 64;
+    };
+    match guard::meet(scope, &guard.matcher) {
+        Meet::None => variants_of(scope, rest, applied, variants),
+        Meet::Unknown => false,
+        Meet::Some(common) => {
+            let clashes: bool = applied.iter().any(|other| {
+                other.key == guard.key && other.value.to_string() != guard.value.to_string()
+            });
+            if clashes {
+                return false;
+            }
+            applied.push(guard);
+            let is_converted: bool = variants_of(&common, rest, applied, variants);
+            applied.pop();
+            let is_everything: bool = common.to_string() == scope.to_string();
+            is_converted && (is_everything || variants_of(scope, rest, applied, variants))
+        }
+    }
+}
+
+/// `private_ranges` as the ranges it stands for.
+fn ranges(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .flat_map(|value| match value.as_str() {
+            "private_ranges" => PRIVATE_RANGES.map(String::from).to_vec(),
+            _ => vec![value.clone()],
+        })
+        .collect()
 }
 
 /// Order of the keys of a pool table: policy and backends first.

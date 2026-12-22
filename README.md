@@ -207,7 +207,7 @@ Docker, systemd and packaging files are in [`dist/`](dist).
 
    ```bash
    rxh run -c rxh.toml        # foreground
-   rxh start -c rxh.toml      # background, PID file in /tmp/rxh/rxh.pid
+   rxh start -c rxh.toml      # background, see --pid-file
    ```
 
 3. Manage it while it runs:
@@ -275,7 +275,8 @@ and [layer 4 (TCP and UDP)](docs/guides/layer4.md).
 | `rxh user list\|add\|passwd\|rm` | Manage admin API accounts in `[admin] users`, with or without a daemon: the way back in when every password is lost. |
 
 Global flags: `-c/--config` (`RXH_CONFIG`), `--admin` (`RXH_ADMIN`),
-`--pid-file`.
+`--pid-file`. The PID file and the log of `rxh start` go to `/run/rxh` for
+root and to `$XDG_RUNTIME_DIR/rxh` for other users.
 
 ## Admin API
 

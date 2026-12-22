@@ -230,8 +230,9 @@ configuration on standard output. The format comes from the file name
 when a line ends with `;`); `--adapter caddyfile|nginx` forces it. What has
 no RXH equivalent is left out and listed, with its line, on standard error
 and as `# Not converted:` comments at the top of the output. The command
-fails when the file cannot be parsed, when nothing could be converted, or
-when RXH rejects the result (still printed, to fix by hand).
+fails when the file cannot be parsed, when nothing could be converted, when
+access control was lost, or when RXH rejects the result (the last two are
+still printed, to fix by hand).
 
 ```sh
 rxh adapt /etc/caddy/Caddyfile > rxh.toml
@@ -239,28 +240,64 @@ rxh adapt --adapter nginx /etc/nginx/sites-available/app > rxh.toml
 rxh validate -c rxh.toml
 ```
 
+The result is never more open than the source without an error. A request
+that Caddy or nginx would have answered in a way RXH cannot (a fixed page,
+FastCGI, a variable in `proxy_pass`) gets `403` instead of the next route.
+Access control without an equivalent is listed as `access control: ...`:
+
+- The requests it protects get `403`, or the whole site when they cannot be
+  told apart (a server whose client certificates cannot be checked is left
+  out), and the command fails.
+- `--allow-open` converts them without that protection instead, and
+  succeeds. The lines are still printed.
+- A Caddy path matcher ignores case and one of RXH does not, so `/ADMIN/`
+  gets past a rule for `/admin/*` when a more open route follows it. The
+  routes are printed as usual, but the command fails. It is safe to go on if
+  the backend tells `/ADMIN/` from `/admin/`. The same goes for `location ~*`
+  in nginx.
+
 Caddyfile: global `email`, `acme_ca`, `admin`, `http_port`, `https_port`,
 `auto_https off|disable_redirects` and `grace_period`; site addresses (one
 server per listen address, `tls = "auto"` for host names like Caddy's
 automatic HTTPS); `reverse_proxy` with load balancing, retries, active and
 passive health checks, `header_up`/`header_down` and the `http` transport's
 timeouts and TLS; `file_server`, `root`, `redir`, `handle`, `handle_path`,
-`route`, `encode`, `header`, `basic_auth`, `tls` with certificate files,
+`route`, `encode`, `header`, `request_header`, `basic_auth`, `forward_auth`
+(`uri`, `copy_headers`), `respond`, `error` and `abort` as a plain `403`,
+`bind`, `tls` with certificate files, `protocols` and `client_auth`,
 `{$VAR}` as `{env.VAR}`, and named matchers on `path`, `method`, `host`,
-`header`, `query`, `remote_ip` and `client_ip`. Routes are ordered as Caddy
-orders its directives. Snippets, `import`, `php_fastcgi`, `rewrite`,
-`try_files` and other directives are reported.
+`header`, `query`, `remote_ip` and `client_ip`. `respond @outside 403` with
+`@outside not remote_ip RANGES` becomes `ip_allow`; other `not` matchers have
+no equivalent. Routes are ordered as Caddy orders its directives: `handle`
+blocks by path with the ones without a matcher last, `route` blocks as
+written. `basic_auth` and `forward_auth` with a matcher make a second route
+for the requests they cover. Snippets, `import`, `php_fastcgi`, `rewrite`,
+`try_files` and other directives are reported; an unknown one, or an `import`
+that may restrict access, counts as access control.
 
 nginx: `http` and `stream` servers (or bare `server` blocks of a
 `sites-available` file), `upstream` blocks with weights, `max_fails`,
 `fail_timeout`, `least_conn`, `ip_hash`, `random`, `hash` and `keepalive`;
-`listen`, `server_name`, `ssl_certificate`, exact and prefix `location`s
-with `proxy_pass`, `root`, `alias`, `index`, `autoindex`, `return` of a
-redirect, `add_header`, `proxy_set_header`, `gzip` and
+`listen`, `server_name`, `ssl_certificate`, `ssl_protocols TLSv1.3` as
+`tls_options.min_version`, exact and prefix `location`s, and those with a
+simple regular expression (`~ \.php$`, `~ /\.ht`, `~ ^/(a|b)/`), with
+`proxy_pass` (`http://unix:/run/app.sock` too), `root`, `alias`, `index`,
+`autoindex`, `return` of a redirect, `add_header`, `proxy_set_header`, `gzip` and
 `client_max_body_size`, ordered as nginx picks them. `$host`,
 `$request_uri`, `$uri`, `$args` and `$server_name` become placeholders.
-Regex and named locations, other variables, `include`, a URI in
-`proxy_pass` and `return` of a body are reported.
+Named locations, other regular expressions and variables, `include`,
+`try_files` with a fallback, `ssl_ciphers`, a URI in `proxy_pass` and
+`return` of a body are reported.
+
+nginx access control: `allow` and `deny` become `ip_allow` and `ip_deny` (in
+RXH a deny always wins, which can only refuse more), `ssl_verify_client` with
+`ssl_client_certificate` becomes `client_auth`, and `return 403` and
+`internal` a refused route. `auth_basic` becomes `basic_auth` with the users of
+`auth_basic_user_file`, read relative to the directory of the converted file:
+only bcrypt hashes (`htpasswd -B`) work, other users are left out. With
+`satisfy any` both the address and the password are needed. `auth_request`,
+`limit_except`, an `if` that refuses requests, `set_real_ip_from` with
+address rules, and an `include` inside a server have no equivalent.
 
 Caddy's `header` and nginx's `add_header` become `response.headers` on
 proxied routes only: RXH's response header rules do not apply to served
@@ -408,6 +445,13 @@ so no connection is refused and nothing waiting in a backlog is lost.
   that hangs before it is ready leaves the old one serving too.
 - `rxh upgrade` waits until the new process answers `GET /status`. Without
   the admin API it sends `SIGUSR2` to the PID in `--pid-file` and returns.
+  Without that option it looks where `rxh start` puts the file:
+  `/run/rxh/rxh.pid` for root, `$XDG_RUNTIME_DIR/rxh/rxh.pid` for other users
+  (`/tmp/rxh-UID/rxh.pid` without a session), with the log next to it. The
+  directory is created for its user only and refused when another user can
+  write to it. A daemon started by 0.3.0 or earlier, with its file in
+  `/tmp/rxh`, is still found if nobody else could have made that file; else
+  name it with `--pid-file`.
 - A daemon started with `rxh start` keeps its log file, and its PID file
   names the new process once the old one has exited.
 - Refused while rxh runs as PID 1, as in a container without an init

@@ -1,19 +1,22 @@
 //! nginx.conf to RXH: `http` and `stream` servers, `upstream` blocks,
-//! `listen`, `server_name`, certificates, prefix and exact `location`s with
-//! `proxy_pass`, `root`, `alias`, `return`, headers, `gzip` and
-//! `client_max_body_size`.
+//! `listen`, `server_name`, certificates, `location`s with `proxy_pass`,
+//! `root`, `alias`, `return`, headers, `gzip`, `client_max_body_size` and
+//! access control (`allow`, `deny`, `auth_basic`, `ssl_verify_client`).
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use toml_edit::{Array, InlineTable, Item, Table, Value};
 
 use crate::adapt::directive::{self, Directive, Syntax};
+use crate::adapt::guard::{self, Meet};
 use crate::adapt::output::{self, Headers, Output, Server};
 
-/// Directives that tune nginx itself (workers, logs, buffers, TLS
-/// protocols) and change nothing RXH has to know.
-const IGNORED: [&str; 34] = [
+/// Directives that tune nginx itself (workers, logs, buffers, TLS sessions)
+/// and change nothing clients or backends see.
+const IGNORED: [&str; 27] = [
     "user",
     "worker_processes",
     "worker_rlimit_nofile",
@@ -35,19 +38,12 @@ const IGNORED: [&str; 34] = [
     "server_tokens",
     "default_type",
     "types",
-    "charset",
-    "ssl_protocols",
-    "ssl_ciphers",
-    "ssl_prefer_server_ciphers",
     "ssl_session_cache",
     "ssl_session_timeout",
     "ssl_session_tickets",
     "ssl_stapling",
     "ssl_stapling_verify",
-    "http2",
-    "try_files",
     "proxy_http_version",
-    "proxy_redirect",
 ];
 
 /// Headers RXH already sends to backends (`X-Forwarded-*`, the original
@@ -62,12 +58,70 @@ const AUTOMATIC_HEADERS: [&str; 6] = [
     "connection",
 ];
 
-/// Adds the servers of an nginx configuration to `out`.
-pub(crate) fn convert(text: &str, out: &mut Output) -> Result<(), String> {
+/// Settings whose value is what rxh does anyway.
+const SAME_IN_RXH: [(&str, &str); 7] = [
+    ("http2", "on"),
+    ("proxy_redirect", "off"),
+    ("proxy_redirect", "default"),
+    ("ssl_prefer_server_ciphers", "off"),
+    ("charset", "off"),
+    ("ssl_verify_client", "off"),
+    ("auth_request", "off"),
+];
+
+/// Settings read by [`Adapter::settings`].
+const SETTINGS: [&str; 18] = [
+    "root",
+    "index",
+    "autoindex",
+    "gzip",
+    "client_max_body_size",
+    "add_header",
+    "proxy_set_header",
+    "allow",
+    "deny",
+    "auth_basic",
+    "auth_basic_user_file",
+    "satisfy",
+    "ssl_client_certificate",
+    "ssl_trusted_certificate",
+    "ssl_verify_client",
+    "ssl_protocols",
+    "try_files",
+    "set_real_ip_from",
+];
+
+/// Directives that hand a request to a backend rxh does not speak to.
+const OTHER_BACKENDS: [&str; 5] = [
+    "fastcgi_pass",
+    "uwsgi_pass",
+    "scgi_pass",
+    "grpc_pass",
+    "memcached_pass",
+];
+
+/// Files that come with nginx or certbot and hold no access control.
+const KNOWN_INCLUDES: [&str; 9] = [
+    "mime.types",
+    "fastcgi_params",
+    "fastcgi.conf",
+    "fastcgi-php.conf",
+    "uwsgi_params",
+    "scgi_params",
+    "proxy_params",
+    "options-ssl-nginx.conf",
+    "snakeoil.conf",
+];
+
+/// Adds the servers of an nginx configuration to `out`. The files it names
+/// are relative to the directory of `source`.
+pub(crate) fn convert(text: &str, source: &Path, out: &mut Output) -> Result<(), String> {
     let directives: Vec<Directive> = directive::parse(text, Syntax::Nginx)?;
     let mut adapter = Adapter {
         out,
         pools: HashMap::new(),
+        directory: source.parent().unwrap_or(Path::new("")).to_owned(),
+        has_real_ip: contains(&directives, "set_real_ip_from"),
     };
     // Files of `sites-available` hold bare `server` and `upstream` blocks.
     adapter.http(&directives, &Context::default(), /* top_level= */ true);
@@ -78,6 +132,26 @@ struct Adapter<'a> {
     out: &'a mut Output,
     /// RXH pool names of the `upstream` blocks.
     pools: HashMap<String, String>,
+    /// Where relative file names start.
+    directory: PathBuf,
+    /// `allow` and `deny` see the address in a header, not the peer.
+    has_real_ip: bool,
+}
+
+/// How a `location` is chosen.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Exact,
+    Prefix,
+    /// `^~`: regular expressions are not tried.
+    OnlyPrefix,
+    Regex,
+}
+
+struct Location {
+    kind: Kind,
+    path: String,
+    route: Table,
 }
 
 /// Settings inherited from `http` by `server` and from `server` by
@@ -91,6 +165,17 @@ struct Context {
     max_body_size: Option<String>,
     request: Headers,
     response: Headers,
+    /// `allow` (true) and `deny` (false) with their address, in order.
+    rules: Vec<(bool, String)>,
+    /// Realm of `auth_basic`, `None` when off.
+    realm: Option<String>,
+    user_file: Option<String>,
+    client_ca: Option<String>,
+    trusted_ca: Option<String>,
+    verify_client: Option<String>,
+    is_tls13: bool,
+    /// Access control that has no equivalent applies: refuse everything.
+    is_refused: bool,
 }
 
 impl Adapter<'_> {
@@ -101,13 +186,20 @@ impl Adapter<'_> {
         }
         let mut context: Context = parent.clone();
         self.settings(directives, &mut context);
+        // The files included here hold servers as a rule: the command fails,
+        // but the servers of this file are not refused for them.
+        context.is_refused = parent.is_refused
+            || !self.out.allow_open
+                && directives
+                    .iter()
+                    .any(|d| d.name != "include" && is_unknown_check(d));
         for directive in directives {
             match directive.name.as_str() {
                 "server" => self.http_server(directive, &context),
                 "http" if top_level => self.http(directive.children(), &context, false),
                 "stream" if top_level => self.stream(directive.children()),
                 "upstream" => {}
-                name if self.is_setting(name) => {}
+                _ if is_setting(directive) => {}
                 "include" => self
                     .out
                     .warn(directive.line, "include (convert the file it names)"),
@@ -116,25 +208,17 @@ impl Adapter<'_> {
         }
     }
 
-    fn is_setting(&self, name: &str) -> bool {
-        IGNORED.contains(&name)
-            || name.starts_with("gzip_")
-            || [
-                "root",
-                "index",
-                "autoindex",
-                "gzip",
-                "client_max_body_size",
-                "add_header",
-                "proxy_set_header",
-            ]
-            .contains(&name)
-    }
-
     /// Applies the inheritable settings among `directives` to `context`.
     /// Like nginx, `add_header` and `proxy_set_header` of a block replace
     /// all of the enclosing block's.
+    /// The same goes for `allow` and `deny`.
     fn settings(&mut self, directives: &[Directive], context: &mut Context) {
+        if directives
+            .iter()
+            .any(|d| ["allow", "deny"].contains(&d.name.as_str()))
+        {
+            context.rules.clear();
+        }
         let mut request = Headers::default();
         let mut response = Headers::default();
         for directive in directives {
@@ -161,6 +245,48 @@ impl Adapter<'_> {
                     } else if let Some(value) = self.variables(value, line, None) {
                         request.set.push((name.clone(), value));
                     }
+                }
+                ("allow" | "deny", [address]) => {
+                    context
+                        .rules
+                        .push((directive.name == "allow", address.clone()));
+                }
+                ("auth_basic", [realm]) => {
+                    context.realm = (realm != "off").then(|| realm.clone());
+                }
+                ("auth_basic_user_file", [file]) => context.user_file = Some(file.clone()),
+                ("satisfy", [any]) if any == "any" => {
+                    self.out
+                        .warn(line, "satisfy any: the address and the password are needed");
+                }
+                ("ssl_client_certificate", [file]) => context.client_ca = Some(file.clone()),
+                ("ssl_trusted_certificate", [file]) => context.trusted_ca = Some(file.clone()),
+                ("ssl_verify_client", [mode]) => context.verify_client = Some(mode.clone()),
+                ("ssl_protocols", versions) => {
+                    let has_tls13: bool = versions.iter().any(|version| version == "TLSv1.3");
+                    context.is_tls13 = has_tls13 && versions.len() == 1;
+                    if !has_tls13 {
+                        self.out
+                            .warn(line, "ssl_protocols without TLSv1.3: rxh accepts it too");
+                    }
+                }
+                ("try_files", files) => {
+                    // These are what serving the files does anyway.
+                    let is_plain: bool = files
+                        .iter()
+                        .all(|file| ["$uri", "$uri/", "=404"].contains(&file.as_str()));
+                    if !is_plain {
+                        self.out
+                            .warn(line, format!("try_files {}", files.join(" ")));
+                    }
+                }
+                ("set_real_ip_from", _) => self.out.warn(line, "set_real_ip_from"),
+                _ if is_unknown_check(directive) => {
+                    let mut message = format!("{} {}", directive.name, directive.args.join(" "));
+                    if directive.name == "include" {
+                        message.push_str(" (its content is not known)");
+                    }
+                    context.is_refused |= self.out.refuse(line, message.trim_end());
                 }
                 _ => {}
             }
@@ -294,10 +420,26 @@ impl Adapter<'_> {
         for directive in server.children().iter().filter(|d| d.name == "server_name") {
             self.server_names(directive, &mut hosts);
         }
+        let lost_name: Option<&Directive> = server.children().iter().find(|directive| {
+            directive.name == "server_name"
+                && directive
+                    .args
+                    .iter()
+                    .any(|name| !["", "_"].contains(&name.as_str()))
+        });
+        if hosts.is_empty()
+            && let Some(directive) = lost_name
+            && self.out.refuse(
+                directive.line,
+                "without its names, the server answers to any",
+            )
+        {
+            return;
+        }
         let mut certificate: Option<&String> = None;
         let mut key: Option<&String> = None;
-        let mut redirect: Option<Table> = None;
-        let mut locations: Vec<(u8, Reverse<usize>, Table)> = Vec::new();
+        let mut answer: Option<Table> = None;
+        let mut locations: Vec<Location> = Vec::new();
 
         for directive in server.children() {
             let line: usize = directive.line;
@@ -314,26 +456,28 @@ impl Adapter<'_> {
                 ("ssl_certificate_key", [path]) => key = Some(path),
                 ("return", args) => {
                     let mut route = Table::new();
-                    if self.return_action(args, line, hosts.first(), &mut route) {
-                        redirect = Some(route);
-                    }
+                    self.return_action(args, line, hosts.first(), &mut route);
+                    answer.get_or_insert(route);
                 }
                 ("location", _) => {
-                    if let Some(location) = self.location(directive, &context, hosts.first()) {
-                        locations.push(location);
-                    }
+                    let is_known: bool =
+                        self.location(directive, &context, hosts.first(), &mut locations);
+                    context.is_refused |= !is_known;
                 }
-                (name, _) if self.is_setting(name) => {}
+                _ if is_setting(directive) => {}
                 (name, _) => self.out.warn(line, format!("directive {name}")),
             }
         }
 
-        // Exact locations first, then the longest prefix, as nginx picks.
-        locations.sort_by_key(|(rank, length, _)| (*rank, *length));
-        let mut routes: Vec<Table> = match redirect {
+        let mut routes: Vec<Table> = match answer {
             // A `return` outside of locations answers every request.
             Some(route) => vec![route],
-            None => locations.into_iter().map(|(_, _, route)| route).collect(),
+            None if context.is_refused => {
+                let mut route = Table::new();
+                guard::deny(&mut route);
+                vec![route]
+            }
+            None => ordered(locations),
         };
         let has_catch_all: bool = routes
             .iter()
@@ -397,11 +541,51 @@ impl Adapter<'_> {
                 // nginx redirects only when told to, with its own server.
                 table.insert("https_redirect", toml_edit::value(false));
             }
+            if tls_listen {
+                match self.client_auth(&context, server.line) {
+                    Some(Some(auth)) => {
+                        table.insert("client_auth", toml_edit::value(auth));
+                    }
+                    Some(None) => {}
+                    None => continue,
+                }
+                if context.is_tls13 {
+                    let mut options = InlineTable::new();
+                    options.insert("min_version", Value::from("1.3"));
+                    table.insert("tls_options", toml_edit::value(options));
+                }
+            }
             self.out.servers.push(Server {
                 table,
                 routes: routes.clone(),
             });
         }
+    }
+
+    /// The `client_auth` table of a server, if it asks for certificates;
+    /// `None` (with a warning) for a server to leave out.
+    fn client_auth(&mut self, context: &Context, line: usize) -> Option<Option<InlineTable>> {
+        let ca: Option<&String> = context.client_ca.as_ref().or(context.trusted_ca.as_ref());
+        let (mode, ca): (&str, Option<&String>) = match (context.verify_client.as_deref(), ca) {
+            (None | Some("off"), _) => return Some(None),
+            (Some("on"), Some(ca)) => ("require_and_verify", Some(ca)),
+            (Some("optional"), Some(ca)) => ("verify_if_given", Some(ca)),
+            (Some("optional_no_ca"), _) => ("request", None),
+            (Some(mode), _) => {
+                let message = format!("ssl_verify_client {mode} without ssl_client_certificate");
+                return if self.out.refuse(line, message) {
+                    None
+                } else {
+                    Some(None)
+                };
+            }
+        };
+        let mut auth = InlineTable::new();
+        auth.insert("mode", Value::from(mode));
+        if let Some(ca) = ca {
+            auth.insert("ca", Value::from(ca.as_str()));
+        }
+        Some(Some(auth))
     }
 
     /// Adds the names of a `server_name` directive to `hosts`.
@@ -446,93 +630,168 @@ impl Adapter<'_> {
         Some(address)
     }
 
-    /// One route for a prefix or exact `location`, with its rank: exact
-    /// first, then longer prefixes.
+    /// Adds the routes of a `location` and those nested in it. False if it
+    /// has access control and rxh cannot tell its requests from others.
     fn location(
         &mut self,
         location: &Directive,
         parent: &Context,
         server_name: Option<&String>,
-    ) -> Option<(u8, Reverse<usize>, Table)> {
+        locations: &mut Vec<Location>,
+    ) -> bool {
         let line: usize = location.line;
-        let (exact, path): (bool, &String) = match location.args.as_slice() {
-            [modifier, path] if modifier == "=" => (true, path),
-            [modifier, path] if modifier == "^~" => (false, path),
-            [path] if path.starts_with('/') => (false, path),
+        let (kind, path): (Kind, &String) = match location.args.as_slice() {
+            [modifier, path] if modifier == "=" => (Kind::Exact, path),
+            [modifier, path] if modifier == "^~" => (Kind::OnlyPrefix, path),
+            [modifier, path] if ["~", "~*"].contains(&modifier.as_str()) => (Kind::Regex, path),
+            [path] if path.starts_with('/') => (Kind::Prefix, path),
+            // `~pattern` without a space.
+            [path] if path.starts_with('~') => {
+                return self.unknown_location(location);
+            }
+            // Named locations only get requests from other directives.
             args => {
                 self.out.warn(
                     line,
-                    format!("location {} (regex and named locations)", args.join(" ")),
+                    format!("location {} (named location)", args.join(" ")),
                 );
-                return None;
+                return true;
             }
         };
+        let paths: Vec<String> = match kind {
+            Kind::Exact => vec![path.clone()],
+            Kind::Prefix | Kind::OnlyPrefix => vec![format!("{path}*")],
+            Kind::Regex => match regex_paths(path) {
+                Some(paths) => paths,
+                None => return self.unknown_location(location),
+            },
+        };
+        if location.args[0] == "~*" && protects(location) {
+            // The route stays: it covers the usual spelling at least.
+            let _ = self.out.refuse(
+                line,
+                format!("location ~* {path} ignores case in nginx only: other spellings get past"),
+            );
+        }
         let mut context: Context = parent.clone();
         self.settings(location.children(), &mut context);
 
         let mut route = Table::new();
-        let matcher = |route: &mut Table, mount: bool| {
-            if exact {
-                route.insert("path", toml_edit::value(path));
-            } else if mount {
-                route.insert("uri", toml_edit::value(path.trim_end_matches('/')));
-            } else if path != "/" {
-                route.insert("path", toml_edit::value(format!("{path}*")));
-            }
-        };
+        if path != "/" || kind == Kind::Exact {
+            route.insert("path", output::one_or_many(&paths));
+        }
         let mut action: Option<&str> = None;
         for directive in location.children() {
             let line: usize = directive.line;
+            let name: &str = &directive.name;
             if action.is_some()
-                && ["proxy_pass", "return", "alias"].contains(&directive.name.as_str())
+                && (["proxy_pass", "return", "alias"].contains(&name)
+                    || OTHER_BACKENDS.contains(&name))
             {
-                self.out
-                    .warn(line, format!("{} after another action", directive.name));
-                continue;
+                // A `return` runs first, wherever it is.
+                if name != "return" || action == Some("return") {
+                    self.out.warn(line, format!("{name} after another action"));
+                    continue;
+                }
+                for key in ["forward", "serve", "redirect", "uri", "ip_deny"] {
+                    route.remove(key);
+                }
             }
-            match (directive.name.as_str(), directive.args.as_slice()) {
+            match (name, directive.args.as_slice()) {
                 ("proxy_pass", [url]) => {
-                    let forward: Item = self.proxy_pass(url, path, line)?;
-                    matcher(&mut route, false);
-                    route.insert("forward", forward);
+                    match self.proxy_pass(url, path, line) {
+                        Some(forward) => {
+                            route.insert("forward", forward);
+                        }
+                        // nginx would not have looked at another location.
+                        None => guard::deny(&mut route),
+                    }
                     action = Some("proxy_pass");
                 }
                 ("return", args) => {
-                    matcher(&mut route, false);
-                    if !self.return_action(args, line, server_name, &mut route) {
-                        return None;
-                    }
+                    self.return_action(args, line, server_name, &mut route);
                     action = Some("return");
                 }
+                ("alias", _) if kind == Kind::Regex => {
+                    self.out.warn(line, "alias in a regex location");
+                    guard::deny(&mut route);
+                    action = Some("alias");
+                }
                 ("alias", [root]) => {
-                    matcher(&mut route, !exact);
+                    if kind != Kind::Exact {
+                        let mount: &str = path.trim_end_matches('/');
+                        route.insert("uri", toml_edit::value(mount));
+                    }
                     route.insert("serve", toml_edit::value(serve(root, &context)));
                     action = Some("alias");
                 }
-                ("location", _) => self.out.warn(line, "nested location"),
+                ("internal", _) => {
+                    // Not for clients, whatever else is in the block.
+                    route.retain(|key, _| key == "path");
+                    guard::deny(&mut route);
+                    action = Some("internal");
+                    break;
+                }
+                (name, _) if OTHER_BACKENDS.contains(&name) => {
+                    self.out
+                        .warn(line, format!("{name}: answered with a plain 403"));
+                    guard::deny(&mut route);
+                    action = Some("other");
+                }
+                ("location", _) => {
+                    if kind == Kind::Regex || directive.args[0].starts_with('~') {
+                        if !self.unknown_location(directive) {
+                            return false;
+                        }
+                    } else if !self.location(directive, &context, server_name, locations) {
+                        return false;
+                    }
+                }
                 ("proxy_connect_timeout" | "proxy_read_timeout" | "proxy_send_timeout", _) => {
                     self.out.warn(
                         line,
                         format!("{} (set timeouts on the pool)", directive.name),
                     );
                 }
-                (name, _) if self.is_setting(name) => {}
+                _ if is_setting(directive) => {}
                 (name, _) => self.out.warn(line, format!("directive {name}")),
             }
         }
         if action.is_none() {
-            let Some(root) = &context.root else {
-                self.out
-                    .warn(line, format!("location {path} has nothing rxh can serve"));
-                return None;
-            };
-            matcher(&mut route, false);
-            route.insert("serve", toml_edit::value(serve(root, &context)));
+            match &context.root {
+                Some(root) => {
+                    route.insert("serve", toml_edit::value(serve(root, &context)));
+                }
+                None => {
+                    let is_denied: bool =
+                        context.is_refused || context.rules.first() == Some(&(false, "all".into()));
+                    if !is_denied {
+                        self.out
+                            .warn(line, format!("location {path} has nothing rxh can serve"));
+                    }
+                    guard::deny(&mut route);
+                }
+            }
         }
         let proxied: bool = action == Some("proxy_pass");
         let route: Table = self.finish(route, &context, proxied, line);
-        let rank: u8 = if exact { 0 } else { 1 };
-        Some((rank, Reverse(path.len()), route))
+        locations.push(Location {
+            kind,
+            path: path.clone(),
+            route,
+        });
+        true
+    }
+
+    /// Reports a `location` with a pattern rxh does not have. False if its
+    /// requests must not reach another one.
+    fn unknown_location(&mut self, location: &Directive) -> bool {
+        let message = format!("location {} (regex)", location.args.join(" "));
+        if protects(location) {
+            return !self.out.refuse(location.line, message);
+        }
+        self.out.warn(location.line, message);
+        true
     }
 
     /// The `forward` value of `proxy_pass`.
@@ -546,18 +805,24 @@ impl Adapter<'_> {
             self.out.warn(line, format!("proxy_pass {url}"));
             return None;
         };
+        // `unix:/path.sock`, with `:/uri` after it or not.
+        if let Some(socket) = rest.strip_prefix("unix:") {
+            let (path, uri): (&str, Option<&str>) = match socket.split_once(':') {
+                Some((path, uri)) => (path, Some(uri)),
+                None => (socket, None),
+            };
+            if scheme == "https" {
+                self.out.warn(line, format!("proxy_pass {url}"));
+                return None;
+            }
+            self.forwarded_uri(uri, location, line);
+            return Some(toml_edit::value(format!("unix/{path}")));
+        }
         let (authority, uri): (&str, Option<&str>) = match rest.find('/') {
             Some(slash) => (&rest[..slash], Some(&rest[slash..])),
             None => (rest, None),
         };
-        if let Some(uri) = uri
-            && !(uri == "/" && location == "/")
-        {
-            self.out.warn(
-                line,
-                format!("URI {uri} of proxy_pass: rxh forwards the request path unchanged"),
-            );
-        }
+        self.forwarded_uri(uri, location, line);
         if let Some(pool) = self.pools.get(authority) {
             if scheme == "https" {
                 self.out.warn(
@@ -574,35 +839,49 @@ impl Adapter<'_> {
         Some(toml_edit::value(address))
     }
 
-    /// `return CODE URL` or `return URL` as a redirect; `false` (with a
-    /// warning) for other responses.
+    fn forwarded_uri(&mut self, uri: Option<&str>, location: &str, line: usize) {
+        if let Some(uri) = uri
+            && !(uri == "/" && location == "/")
+        {
+            self.out.warn(
+                line,
+                format!("URI {uri} of proxy_pass: rxh forwards the request path unchanged"),
+            );
+        }
+    }
+
+    /// `return CODE URL` or `return URL` as a redirect. Other responses
+    /// become a `403`, so that no other route answers.
     fn return_action(
         &mut self,
         args: &[String],
         line: usize,
         server_name: Option<&String>,
         route: &mut Table,
-    ) -> bool {
-        let (status, target): (i64, &String) = match args {
+    ) {
+        let redirect: Option<(i64, &String)> = match args {
             [code, target] => match code.parse::<i64>() {
-                Ok(status @ (301 | 302 | 303 | 307 | 308)) => (status, target),
-                _ => {
-                    self.out
-                        .warn(line, format!("return {code} (only redirects)"));
-                    return false;
-                }
+                Ok(status @ (301 | 302 | 303 | 307 | 308)) => Some((status, target)),
+                _ => None,
             },
             [target] if target.starts_with("http://") || target.starts_with("https://") => {
-                (302, target)
+                Some((302, target))
             }
-            _ => {
-                self.out
-                    .warn(line, format!("return {} (only redirects)", args.join(" ")));
-                return false;
+            _ => None,
+        };
+        let Some((status, target)) = redirect else {
+            if args != ["403"] {
+                self.out.warn(
+                    line,
+                    format!("return {}: answered with a plain 403", args.join(" ")),
+                );
             }
+            guard::deny(route);
+            return;
         };
         let Some(target) = self.variables(target, line, server_name) else {
-            return false;
+            guard::deny(route);
+            return;
         };
         let value: Value = if status == 302 {
             Value::from(target)
@@ -613,7 +892,6 @@ impl Adapter<'_> {
             Value::InlineTable(redirect)
         };
         route.insert("redirect", Item::Value(value));
-        true
     }
 
     /// `text` with nginx variables as RXH placeholders, `None` (with a
@@ -687,6 +965,17 @@ impl Adapter<'_> {
 
     /// Settings of the enclosing blocks that apply to every route.
     fn finish(&mut self, mut route: Table, context: &Context, proxied: bool, line: usize) -> Table {
+        // Already refused for everybody.
+        if route.contains_key("ip_deny") {
+            return route;
+        }
+        if !self.protect(&mut route, context, line) {
+            for key in ["forward", "serve", "uri", "basic_auth"] {
+                route.remove(key);
+            }
+            guard::deny(&mut route);
+            return route;
+        }
         if context.gzip && !route.contains_key("redirect") {
             route.insert("encode", toml_edit::value(Array::from_iter(["gzip"])));
         }
@@ -708,16 +997,136 @@ impl Adapter<'_> {
         route
     }
 
+    /// Adds the access control of `context` to `route`; false if the route
+    /// has to be refused instead.
+    fn protect(&mut self, route: &mut Table, context: &Context, line: usize) -> bool {
+        if context.is_refused {
+            return false;
+        }
+        if !self.addresses(route, context, line) {
+            return false;
+        }
+        let Some(realm) = &context.realm else {
+            return true;
+        };
+        let Some(users) = self.users(context.user_file.as_deref(), line) else {
+            return !self.out.refuse(line, "auth_basic without users for rxh");
+        };
+        let mut auth = InlineTable::new();
+        auth.insert("realm", Value::from(realm.as_str()));
+        auth.insert("users", Value::InlineTable(users));
+        route.insert("basic_auth", toml_edit::value(auth));
+        true
+    }
+
+    /// Adds `allow` and `deny` to a route or a server; false if they cannot
+    /// be converted. In nginx the first rule for an address decides, in rxh
+    /// a deny always wins: that refuses more, never less.
+    fn addresses(&mut self, table: &mut Table, context: &Context, line: usize) -> bool {
+        if context.rules.is_empty() {
+            return true;
+        }
+        if self.has_real_ip {
+            return !self
+                .out
+                .refuse(line, "allow and deny with the address of set_real_ip_from");
+        }
+        let end: Option<usize> = context
+            .rules
+            .iter()
+            .position(|(_, address)| address == "all");
+        let is_open: bool = end.is_none_or(|end| context.rules[end].0);
+        let rules: &[(bool, String)] = &context.rules[..end.unwrap_or(context.rules.len())];
+        // Nobody connects from a unix socket here.
+        let rules: Vec<&(bool, String)> = rules
+            .iter()
+            .filter(|(_, address)| address != "unix:")
+            .collect();
+        let mut allow: Vec<String> = Vec::new();
+        let mut deny: Vec<String> = Vec::new();
+        for (index, (is_allowed, address)) in rules.iter().enumerate() {
+            // An allow before the default allow, or a deny before the
+            // default deny, changes nothing without another rule after it.
+            if rules[index..].iter().all(|(other, _)| *other == is_open) {
+                break;
+            }
+            if *is_allowed {
+                allow.push(address.clone());
+            } else {
+                deny.push(address.clone());
+            }
+        }
+        let is_mixed: bool = rules
+            .iter()
+            .position(|(is_allowed, _)| *is_allowed)
+            .is_some_and(|first| rules[first..].iter().any(|(is_allowed, _)| !is_allowed));
+        if is_mixed && !deny.is_empty() {
+            self.out.warn(
+                line,
+                "allow before deny: rxh refuses an address that is in both",
+            );
+        }
+        if is_open {
+            allow.clear();
+        } else if allow.is_empty() {
+            deny = vec![String::from("0.0.0.0/0"), String::from("::/0")];
+        }
+        for (key, list) in [("ip_allow", &allow), ("ip_deny", &deny)] {
+            if !list.is_empty() {
+                table.insert(key, toml_edit::value(output::strings(list)));
+            }
+        }
+        true
+    }
+
+    /// The users of an `auth_basic_user_file` whose password has a hash rxh
+    /// knows, `None` (with a warning) without any.
+    fn users(&mut self, file: Option<&str>, line: usize) -> Option<InlineTable> {
+        let Some(file) = file else {
+            self.out
+                .warn(line, "auth_basic without auth_basic_user_file");
+            return None;
+        };
+        let text: String = match fs::read_to_string(self.directory.join(file)) {
+            Ok(text) => text,
+            Err(err) => {
+                self.out
+                    .warn(line, format!("auth_basic_user_file {file}: {err}"));
+                return None;
+            }
+        };
+        let mut users = InlineTable::new();
+        for entry in text.lines().map(str::trim) {
+            if entry.is_empty() || entry.starts_with('#') {
+                continue;
+            }
+            let mut fields = entry.split(':');
+            let name: &str = fields.next().unwrap_or_default();
+            match fields.next() {
+                Some(hash) if hash.starts_with("$2") => {
+                    users.insert(name, Value::from(hash));
+                }
+                _ => self.out.warn(
+                    line,
+                    format!("user {name} of {file}: only bcrypt hashes (htpasswd -B)"),
+                ),
+            }
+        }
+        (!users.is_empty()).then_some(users)
+    }
+
     /// The `stream` block: TCP and UDP servers.
     fn stream(&mut self, directives: &[Directive]) {
+        let mut context = Context::default();
+        self.settings(directives, &mut context);
         for upstream in directives.iter().filter(|d| d.name == "upstream") {
             self.upstream(upstream);
         }
         for directive in directives {
             match directive.name.as_str() {
-                "server" => self.stream_server(directive),
+                "server" => self.stream_server(directive, &context),
                 "upstream" => {}
-                name if IGNORED.contains(&name) => {}
+                _ if is_setting(directive) => {}
                 name => self
                     .out
                     .warn(directive.line, format!("stream directive {name}")),
@@ -725,7 +1134,9 @@ impl Adapter<'_> {
         }
     }
 
-    fn stream_server(&mut self, server: &Directive) {
+    fn stream_server(&mut self, server: &Directive, parent: &Context) {
+        let mut context: Context = parent.clone();
+        self.settings(server.children(), &mut context);
         let mut listens: Vec<(String, &str)> = Vec::new();
         let mut common = Table::new();
         let mut idle_timeout: Option<String> = None;
@@ -759,7 +1170,10 @@ impl Adapter<'_> {
                 ("proxy_pass", [target]) => {
                     let forward: String = match self.pools.get(target) {
                         Some(pool) => format!("@{pool}"),
-                        None => output::with_port(target, 80),
+                        None => match target.strip_prefix("unix:") {
+                            Some(path) => format!("unix/{path}"),
+                            None => output::with_port(target, 80),
+                        },
                     };
                     common.insert("forward", toml_edit::value(forward));
                 }
@@ -767,9 +1181,18 @@ impl Adapter<'_> {
                     common.insert("proxy_protocol", toml_edit::value("v1"));
                 }
                 ("proxy_timeout", [timeout]) => idle_timeout = Some(duration(timeout)),
-                (name, _) if IGNORED.contains(&name) => {}
+                _ if is_setting(directive) => {}
                 (name, _) => self.out.warn(line, format!("stream directive {name}")),
             }
+        }
+        // rxh would pass the handshake through without looking at it.
+        let asks: bool = context.verify_client.is_some_and(|mode| mode != "off");
+        context.verify_client = None;
+        if context.is_refused
+            || asks && self.out.refuse(server.line, "ssl_verify_client in stream")
+            || !self.addresses(&mut common, &context, server.line)
+        {
+            return;
         }
         if !common.contains_key("forward") || listens.is_empty() {
             self.out
@@ -810,6 +1233,191 @@ impl Adapter<'_> {
             });
         }
     }
+}
+
+/// Whether a directive is one [`Adapter::settings`] reads or reports, or one
+/// that needs no report.
+fn is_setting(directive: &Directive) -> bool {
+    let name: &str = &directive.name;
+    let is_same: bool = directive
+        .args
+        .first()
+        .is_some_and(|value| SAME_IN_RXH.contains(&(name, value.as_str())));
+    IGNORED.contains(&name)
+        || SETTINGS.contains(&name)
+        || name.starts_with("gzip_")
+        || is_same
+        || is_unknown_check(directive)
+}
+
+/// Returns true for access control without an equivalent, or a directive
+/// that may hold some.
+fn is_unknown_check(directive: &Directive) -> bool {
+    let name: &str = &directive.name;
+    match name {
+        "auth_basic" | "auth_basic_user_file" => false,
+        "auth_request" => directive.args.first().is_some_and(|uri| uri != "off"),
+        "if" => directive.children().iter().any(protects),
+        "limit_except" | "valid_referers" | "ssl_crl" | "ssl_ocsp" | "js_access" => true,
+        "include" => {
+            let path: &str = directive.args.first().map_or("", String::as_str);
+            let file: &str = path.rsplit('/').next().unwrap_or_default();
+            !KNOWN_INCLUDES.contains(&file) && !path.contains("modules-enabled")
+        }
+        name => ["auth_", "access_by_", "secure_link", "modsecurity"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix)),
+    }
+}
+
+/// Returns true if a directive keeps requests from what another `location`
+/// would answer.
+fn protects(directive: &Directive) -> bool {
+    match (directive.name.as_str(), directive.args.as_slice()) {
+        ("deny" | "auth_basic" | "internal", _) => true,
+        ("return", [code, ..]) => code.parse::<u16>().is_ok_and(|code| code >= 400),
+        ("location", _) => directive.children().iter().any(protects),
+        (name, _) => OTHER_BACKENDS.contains(&name) || is_unknown_check(directive),
+    }
+}
+
+/// Returns true if a directive called `name` is anywhere in `directives`.
+fn contains(directives: &[Directive], name: &str) -> bool {
+    directives
+        .iter()
+        .any(|directive| directive.name == name || contains(directive.children(), name))
+}
+
+/// The routes in the order nginx chooses: exact names, then the longest
+/// prefix if it is a `^~` one, then the regular expressions in file order,
+/// then the longest prefix.
+fn ordered(locations: Vec<Location>) -> Vec<Table> {
+    let (regexes, mut others): (Vec<Location>, Vec<Location>) = locations
+        .into_iter()
+        .partition(|location| location.kind == Kind::Regex);
+    others.sort_by_key(|location| (location.kind != Kind::Exact, Reverse(location.path.len())));
+    let only_prefixes: Vec<String> = others
+        .iter()
+        .filter(|location| location.kind == Kind::OnlyPrefix)
+        .map(|location| location.path.clone())
+        .collect();
+    let mut routes: Vec<Table> = Vec::new();
+    let mut last: Vec<Table> = Vec::new();
+    for location in others {
+        let is_early: bool = location.kind != Kind::Prefix
+            || only_prefixes
+                .iter()
+                .any(|path| location.path.starts_with(path));
+        if !is_early {
+            last.push(location.route);
+            continue;
+        }
+        if location.kind == Kind::Prefix {
+            // It goes before a shorter `^~`, but after its own regexes.
+            let mut prefix = Table::new();
+            let paths = Array::from_iter([format!("{}*", location.path)]);
+            prefix.insert("path", toml_edit::value(paths));
+            for regex in &regexes {
+                let mut route: Table = regex.route.clone();
+                let mut paths = Table::new();
+                paths.insert("path", route["path"].clone());
+                match guard::meet(&paths, &prefix) {
+                    Meet::Some(both) => {
+                        route.insert("path", both["path"].clone());
+                        routes.push(route);
+                    }
+                    Meet::None => {}
+                    Meet::Unknown => {
+                        guard::deny(&mut prefix);
+                        routes.push(prefix.clone());
+                    }
+                }
+            }
+        }
+        routes.push(location.route);
+    }
+    routes.extend(regexes.into_iter().map(|location| location.route));
+    routes.extend(last);
+    routes
+}
+
+/// The path patterns for the regular expressions people use to pick paths by
+/// their start, a part or the extension. `None` for any other.
+fn regex_paths(regex: &str) -> Option<Vec<String>> {
+    let (is_anchored, mut rest): (bool, &str) = match regex.strip_prefix('^') {
+        Some(rest) => (true, rest),
+        None => (false, regex),
+    };
+    let mut ends: &[&str] = &["*"];
+    for end in ["(/|$)", "($|/)", "(?:/|$)", "(?:$|/)"] {
+        if let Some(start) = rest.strip_suffix(end) {
+            rest = start;
+            ends = &["", "/*"];
+        }
+    }
+    if let Some(start) = rest.strip_suffix('$')
+        && !start.ends_with('\\')
+    {
+        rest = start;
+        ends = &[""];
+    }
+    let mut paths: Vec<String> = vec![String::from(if is_anchored { "" } else { "*" })];
+    // The alternatives of the group being read, and what came before it.
+    let mut group: Option<(Vec<String>, Vec<String>)> = None;
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        let text: char = match c {
+            '\\' => chars.next().filter(char::is_ascii_punctuation)?,
+            '.' if chars.next_if_eq(&'*').is_some() => '*',
+            '(' if group.is_none() => {
+                if chars.next_if_eq(&'?').is_some() {
+                    chars.next_if_eq(&':')?;
+                }
+                group = Some((paths.clone(), Vec::new()));
+                continue;
+            }
+            '|' => {
+                let (before, done) = group.as_mut()?;
+                done.append(&mut paths);
+                paths.clone_from(before);
+                continue;
+            }
+            ')' => {
+                let (_, mut done) = group.take()?;
+                done.append(&mut paths);
+                paths = done;
+                // A group that repeats is not a list of names.
+                if chars.peek().is_some_and(|next| "?*+{".contains(*next)) {
+                    return None;
+                }
+                continue;
+            }
+            c if ".[]{}*+?^$(".contains(c) => return None,
+            c => c,
+        };
+        if chars.peek().is_some_and(|next| "?*+{".contains(*next)) {
+            return None;
+        }
+        // rxh has no pattern for a `*` in a path.
+        if text == '*' && c != '.' {
+            return None;
+        }
+        for path in &mut paths {
+            path.push(text);
+        }
+    }
+    if group.is_some() {
+        return None;
+    }
+    let paths: Vec<String> = paths
+        .iter()
+        .flat_map(|path| ends.iter().map(move |end| format!("{path}{end}")))
+        .map(|path| path.replace("**", "*"))
+        .collect();
+    paths
+        .iter()
+        .all(|path| path.starts_with(['/', '*']))
+        .then_some(paths)
 }
 
 /// The file server table for `root`.

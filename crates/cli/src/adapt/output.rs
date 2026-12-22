@@ -1,6 +1,10 @@
 //! The RXH configuration an adapter builds, and its TOML text.
 
+use std::cmp::Reverse;
+
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
+
+use crate::adapt::guard;
 
 /// Pools, servers and warnings collected while reading a foreign file.
 #[derive(Default)]
@@ -14,6 +18,10 @@ pub(crate) struct Output {
     pub servers: Vec<Server>,
     /// What could not be converted, with the line it comes from.
     pub warnings: Vec<(usize, String)>,
+    /// Leave open what loses its access control, instead of refusing it.
+    pub allow_open: bool,
+    /// Access control was lost: the conversion must not count as a success.
+    pub is_unsafe: bool,
 }
 
 /// One `[[server]]` with its `[[server.match]]` routes.
@@ -25,7 +33,77 @@ pub(crate) struct Server {
 
 impl Output {
     pub fn warn(&mut self, line: usize, message: impl AsRef<str>) {
-        self.warnings.push((line, message.as_ref().to_owned()));
+        let warning: (usize, String) = (line, message.as_ref().to_owned());
+        // A directive that ends up in several routes is reported once.
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+
+    /// Reports access control that has no equivalent. Returns true if the
+    /// caller has to refuse the requests it protects.
+    #[must_use]
+    pub fn refuse(&mut self, line: usize, message: impl AsRef<str>) -> bool {
+        self.warn(line, format!("access control: {}", message.as_ref()));
+        self.is_unsafe |= !self.allow_open;
+        !self.allow_open
+    }
+
+    /// Orders the servers for rxh, which tries those of one address in file
+    /// order: Caddy and nginx prefer exact names, then wildcards, longest
+    /// first, then the servers without a name.
+    pub fn sort_servers(&mut self) {
+        let hosts = |server: &Server| -> Vec<String> {
+            server
+                .table
+                .get("host")
+                .map(guard::texts)
+                .unwrap_or_default()
+        };
+        if self.servers.len() > 1 {
+            // An exact name must also win over the wildcards of a server
+            // that comes first for another of its names.
+            let servers: Vec<Server> = std::mem::take(&mut self.servers);
+            for server in servers {
+                let (wild, exact): (Vec<String>, Vec<String>) = hosts(&server)
+                    .into_iter()
+                    .partition(|host| host.starts_with("*."));
+                if wild.is_empty() || exact.is_empty() {
+                    self.servers.push(server);
+                    continue;
+                }
+                for names in [exact, wild] {
+                    let mut part: Server = server.clone();
+                    part.table.insert("host", one_or_many(&names));
+                    self.servers.push(part);
+                }
+            }
+        }
+        self.servers.sort_by_key(|server| {
+            let hosts: Vec<String> = hosts(server);
+            let longest: usize = hosts.iter().map(String::len).max().unwrap_or(0);
+            let is_wild: bool = hosts.iter().any(|host| host.starts_with("*."));
+            // Exact names cannot shadow each other: they keep their order.
+            let length: usize = if is_wild { longest } else { 0 };
+            (hosts.is_empty(), is_wild, Reverse(length))
+        });
+        // A default server that only refuses requests is what rxh does for
+        // unknown names anyway, and with TLS it could not come last.
+        let addresses = |server: &Server| guard::texts(&server.table["listen"]);
+        let named: Vec<String> = self
+            .servers
+            .iter()
+            .filter(|server| !hosts(server).is_empty())
+            .flat_map(addresses)
+            .collect();
+        self.servers.retain(|server| {
+            !hosts(server).is_empty()
+                || server.routes.is_empty()
+                || !server.routes.iter().all(guard::is_denied)
+                || !addresses(server)
+                    .iter()
+                    .all(|address| named.contains(address))
+        });
     }
 
     /// `base`, or `base_2`, `base_3`... when a pool already has that name.

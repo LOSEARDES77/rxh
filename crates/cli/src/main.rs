@@ -6,6 +6,7 @@ mod client;
 mod commands;
 mod first_run;
 mod fmt;
+mod pid_file;
 mod process;
 mod quick;
 mod top;
@@ -49,7 +50,11 @@ fn main() -> ExitCode {
             })
         }
         Some(Command::Fmt { files, check }) => format_files(&cli, files, check),
-        Some(Command::Adapt { file, adapter }) => adapt_file(&file, adapter),
+        Some(Command::Adapt {
+            file,
+            adapter,
+            allow_open,
+        }) => adapt_file(&file, adapter, allow_open),
         Some(Command::Schema) => schema(),
         Some(Command::HashPassword) => hash_password(),
         Some(Command::User(command)) => users::execute(&cli, command),
@@ -158,11 +163,11 @@ fn format_files(cli: &Cli, mut files: Vec<PathBuf>, check: bool) -> Result<(), S
 }
 
 /// `rxh adapt`: prints the RXH configuration of a Caddyfile or nginx file.
-fn adapt_file(path: &Path, adapter: Option<Adapter>) -> Result<(), String> {
+fn adapt_file(path: &Path, adapter: Option<Adapter>, allow_open: bool) -> Result<(), String> {
     let text: String =
         fs::read_to_string(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     let adapter: Adapter = adapter.unwrap_or_else(|| adapt::detect(path, &text));
-    let adapted = adapt::adapt(&text, adapter, &path.display().to_string())
+    let adapted = adapt::adapt(&text, adapter, &path.display().to_string(), allow_open)
         .map_err(|err| format!("{}: {err}", path.display()))?;
     print!("{}", adapted.toml);
     for warning in &adapted.warnings {
@@ -170,6 +175,12 @@ fn adapt_file(path: &Path, adapter: Option<Adapter>) -> Result<(), String> {
     }
     if adapted.is_empty {
         return Err(String::from("nothing could be converted"));
+    }
+    if adapted.is_unsafe {
+        return Err(String::from(
+            "access control could not be converted: check the lines above, then complete the \
+             configuration by hand or accept the risk with --allow-open",
+        ));
     }
     // `{env.NAME}` placeholders from Caddy's `{$NAME}` are checked with the
     // current environment; without the variables the check is left to `rxh validate`.
@@ -261,8 +272,10 @@ fn start(cli: &Cli, log_file: Option<PathBuf>) -> Result<(), String> {
     // Started by the daemon it replaces: already in the background, with
     // its output on the same log, and the admin address is busy on purpose.
     if rxh_server::is_upgrade() {
-        process::take_over_pid_file(&cli.pid_file).map_err(|err| err.to_string())?;
-        return run_background(cli, None);
+        let pid_file: PathBuf = process::running_pid_file(cli.pid_file.as_deref())
+            .and_then(|path| process::take_over_pid_file(&path).map(|()| path))
+            .map_err(|err| err.to_string())?;
+        return run_background(cli, &pid_file, None);
     }
 
     // Fail in the foreground, where the user can see it, if another daemon
@@ -285,23 +298,31 @@ fn start(cli: &Cli, log_file: Option<PathBuf>) -> Result<(), String> {
         }
     }
 
-    let log_file = log_file.unwrap_or_else(|| cli.pid_file.with_extension("log"));
+    let (pid_file, is_private): (PathBuf, bool) = match &cli.pid_file {
+        Some(path) => (path.clone(), false),
+        None => (
+            process::new_pid_file().map_err(|err| err.to_string())?,
+            true,
+        ),
+    };
+    let log_file = log_file.unwrap_or_else(|| pid_file.with_extension("log"));
     println!(
         "Starting rxh in the background (pid file {}, log {})",
-        cli.pid_file.display(),
+        pid_file.display(),
         log_file.display()
     );
-    let ready = process::daemonize(&cli.pid_file, &log_file).map_err(|err| err.to_string())?;
+    let ready =
+        process::daemonize(&pid_file, &log_file, is_private).map_err(|err| err.to_string())?;
 
-    run_background(cli, Some(ready))
+    run_background(cli, &pid_file, Some(ready))
 }
 
 /// [`run`] in the daemon `rxh start` made, which removes its PID file on the
 /// way out unless a new process took over (hot binary upgrade).
-fn run_background(cli: &Cli, ready: Option<fs::File>) -> Result<(), String> {
+fn run_background(cli: &Cli, pid_file: &Path, ready: Option<fs::File>) -> Result<(), String> {
     let outcome = run(cli, ready);
     if !rxh_server::handed_over() {
-        let _ = fs::remove_file(&cli.pid_file);
+        let _ = fs::remove_file(pid_file);
     }
     outcome
 }

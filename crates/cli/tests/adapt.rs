@@ -159,7 +159,7 @@ async fn converted_nginx_configuration_is_served() {
     assert!(output.status.success(), "{stderr}");
     assert_eq!(
         stderr,
-        "rxh: not converted: line 8: location ~ \\.php$ (regex and named locations)\n"
+        "rxh: not converted: line 8: fastcgi_pass: answered with a plain 403\n"
     );
 
     let _daemon = run(dir, &format!("{toml}\n[admin]\nenabled = false\n"));
@@ -169,6 +169,119 @@ async fn converted_nginx_configuration_is_served() {
         Some("static")
     );
     wait_for_body(tcp, "/", "tcp").await;
+}
+
+/// The status of a `GET`, with the headers given.
+async fn status(address: SocketAddr, path: &str, headers: &[(&str, &str)]) -> u16 {
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::task::spawn(connection);
+    let mut request = hyper::Request::get(path).header("host", "localhost");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Empty::<Bytes>::new()).unwrap();
+    sender
+        .send_request(request)
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// `bob:secret`.
+const HASH: &str = "$2b$12$zYwRNQ5yfu2.vbYGui6GVecaGz/UhVjY0P8f9vhSMmGZ0KATk8rUm";
+const BOB: (&str, &str) = ("authorization", "Basic Ym9iOnNlY3JldA==");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn converted_caddyfile_keeps_its_access_control() {
+    let web = backend("web").await;
+    let admin = backend("admin").await;
+    let listen = free_address();
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let caddyfile = format!(
+        "{{\n\tadmin off\n}}\nhttp://{listen} {{\n\thandle {{\n\t\treverse_proxy {web}\n\t}}\n\
+         \thandle @admin {{\n\t\tbasic_auth {{\n\t\t\tbob {HASH}\n\t\t}}\n\
+         \t\treverse_proxy {admin}\n\t}}\n\t@admin path /1/*\n\
+         \thandle /3/* {{\n\t\trespond 403\n\t}}\n}}\n"
+    );
+    fs::write(dir.join("Caddyfile"), &caddyfile).unwrap();
+
+    let output = adapt(dir, &["Caddyfile"]);
+    let (toml, stderr) = stdout_and_stderr(&output);
+    assert!(output.status.success(), "{stderr}");
+    let _daemon = run(dir, &toml);
+    wait_for_body(listen, "/", "web").await;
+    assert_eq!(status(listen, "/1/x", &[]).await, 401);
+    assert_eq!(status(listen, "/%31/x", &[]).await, 401);
+    assert_eq!(status(listen, "/1/x", &[BOB]).await, 200);
+    assert_eq!(status(listen, "/3/x", &[]).await, 403);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn converted_nginx_configuration_keeps_its_access_control() {
+    let web = backend("web").await;
+    let listen = free_address();
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    fs::write(dir.join("users"), format!("bob:{HASH}\n")).unwrap();
+    fs::write(
+        dir.join("nginx.conf"),
+        format!(
+            "server {{\n  listen {listen};\n  location / {{ proxy_pass http://{web}; }}\n\
+             location /far/ {{ allow 192.0.2.0/24; deny all; proxy_pass http://{web}; }}\n\
+             location /near/ {{ allow 127.0.0.0/8; deny all; proxy_pass http://{web}; }}\n\
+             location /gone/ {{ return 403; }}\n  location ~ /\\.ht {{ deny all; }}\n\
+             location /staff/ {{ auth_basic Staff; auth_basic_user_file users; \
+             proxy_pass http://{web}; }}\n}}\n"
+        ),
+    )
+    .unwrap();
+
+    let output = adapt(dir, &["nginx.conf"]);
+    let (toml, stderr) = stdout_and_stderr(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr, "");
+    let _daemon = run(dir, &format!("{toml}\n[admin]\nenabled = false\n"));
+    wait_for_body(listen, "/", "web").await;
+    for (path, expected) in [
+        ("/far/", 403),
+        ("/near/", 200),
+        ("/gone/x", 403),
+        ("/a/.htpasswd", 403),
+        ("/staff/", 401),
+    ] {
+        assert_eq!(status(listen, path, &[]).await, expected, "{path}");
+    }
+    assert_eq!(status(listen, "/staff/", &[BOB]).await, 200);
+}
+
+#[test]
+fn lost_access_control_fails_unless_accepted() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    fs::write(
+        dir.join("Caddyfile"),
+        ":80 {\n\tauthorize with policy\n\treverse_proxy :3000\n}\n",
+    )
+    .unwrap();
+
+    let output = adapt(dir, &["Caddyfile"]);
+    let (toml, stderr) = stdout_and_stderr(&output);
+    assert!(!output.status.success());
+    assert!(stderr.contains("line 2: access control: directive authorize"));
+    assert!(stderr.contains("--allow-open"), "{stderr}");
+    assert!(toml.contains("# Not converted: line 2: access control"));
+    assert!(!toml.contains("forward"), "{toml}");
+
+    let output = adapt(dir, &["--allow-open", "Caddyfile"]);
+    let (toml, stderr) = stdout_and_stderr(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("directive authorize"), "still reported");
+    assert!(toml.contains("forward = \"127.0.0.1:3000\""), "{toml}");
 }
 
 #[test]
@@ -189,7 +302,7 @@ fn adapter_flag_overrides_the_file_name() {
     );
     assert!(stderr.contains("directive listen"), "{stderr}");
     assert!(
-        stderr.ends_with("rxh: nothing could be converted\n"),
+        stderr.contains("rxh: access control could not be converted"),
         "{stderr}"
     );
 

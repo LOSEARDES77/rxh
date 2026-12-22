@@ -3,6 +3,7 @@
 
 mod caddyfile;
 mod directive;
+mod guard;
 mod nginx;
 mod output;
 
@@ -17,19 +18,32 @@ pub(crate) struct Adapted {
     pub warnings: Vec<String>,
     /// No server could be converted.
     pub is_empty: bool,
+    /// Access control was lost, and nobody accepted that.
+    pub is_unsafe: bool,
 }
 
-/// Converts `text`, read from `source`, with `adapter`.
-pub(crate) fn adapt(text: &str, adapter: Adapter, source: &str) -> Result<Adapted, String> {
-    let mut out = output::Output::default();
+/// Converts `text`, read from `source`, with `adapter`. Requests whose access
+/// control has no equivalent are refused, or left open with `allow_open`.
+pub(crate) fn adapt(
+    text: &str,
+    adapter: Adapter,
+    source: &str,
+    allow_open: bool,
+) -> Result<Adapted, String> {
+    let mut out = output::Output {
+        allow_open,
+        ..output::Output::default()
+    };
     match adapter {
         Adapter::Caddyfile => caddyfile::convert(text, &mut out)?,
-        Adapter::Nginx => nginx::convert(text, &mut out)?,
+        Adapter::Nginx => nginx::convert(text, Path::new(source), &mut out)?,
     }
+    out.sort_servers();
     out.warnings.sort_by_key(|(line, _)| *line);
     Ok(Adapted {
         toml: out.to_toml(source),
         is_empty: out.servers.is_empty(),
+        is_unsafe: out.is_unsafe,
         warnings: out
             .warnings
             .iter()
@@ -72,7 +86,7 @@ mod tests {
 
     /// The converted document, checked by RXH's own parser, and the warnings.
     fn convert(text: &str, adapter: Adapter) -> (Table, Vec<String>) {
-        let adapted: Adapted = adapt(text, adapter, "test").unwrap();
+        let adapted: Adapted = adapt(text, adapter, "test", /* allow_open= */ false).unwrap();
         let expanded = placeholder::expand(&adapted.toml, |lookup| match lookup {
             Lookup::Env(name) => Ok(format!("{}.test:80", name.to_ascii_lowercase())),
             Lookup::File(path) => Err(format!("{path} is not read in tests")),
@@ -158,7 +172,7 @@ mod tests {
             [
                 value("{ path = [\"/old\"], redirect = { to = \"/new\", status = 301 } }"),
                 value(
-                    "{ uri = \"/static\", serve = { root = \"/srv/static\", browse = true }, \
+                    "{ path = [\"/static/*\"], uri = \"/static\", serve = { root = \"/srv/static\", browse = true }, \
                      encode = [\"gzip\"] }"
                 ),
                 value(
@@ -254,9 +268,14 @@ mod tests {
 
     #[test]
     fn caddyfile_syntax_errors_are_errors() {
-        let err = adapt("a.com {\n\treverse_proxy :1\n", Adapter::Caddyfile, "x")
-            .err()
-            .unwrap();
+        let err = adapt(
+            "a.com {\n\treverse_proxy :1\n",
+            Adapter::Caddyfile,
+            "x",
+            false,
+        )
+        .err()
+        .unwrap();
         assert!(err.contains("line 1"), "{err}");
     }
 
@@ -337,7 +356,7 @@ mod tests {
                      response = {{ headers = {{ set = {{ X-Api = \"v2\" }} }} }} }}"
                 )),
                 value(&format!(
-                    "{{ uri = \"/files\", serve = {{ root = \"/srv/files/\", browse = true, \
+                    "{{ path = \"/files/*\", uri = \"/files\", serve = {{ root = \"/srv/files/\", browse = true, \
                      index = [\"index.html\"] }}, {common} }}"
                 )),
                 value(&format!(
@@ -395,9 +414,9 @@ mod tests {
         let (document, warnings) = convert(text, Adapter::Nginx);
         for (line, text) in [
             (1, "include"),
-            (4, "regex and named locations"),
+            (4, "fastcgi_pass: answered with a plain 403"),
             (5, "with variables"),
-            (6, "return 200"),
+            (6, "return 200 ok: answered with a plain 403"),
             (7, "URI /app/ of proxy_pass"),
             (7, "variable $remote_addr"),
         ] {
@@ -406,12 +425,493 @@ mod tests {
         let [server] = servers(&document) else {
             panic!("one server expected");
         };
-        assert_eq!(routes(server), [value("{ forward = \"127.0.0.1:3000\" }")]);
+        // nginx would not have sent those requests to another location.
+        assert_eq!(
+            routes(server),
+            [
+                denied("path = \"*.php\""),
+                denied("path = \"/x*\""),
+                denied("path = \"/y*\""),
+                value("{ forward = \"127.0.0.1:3000\" }")
+            ]
+        );
+    }
+
+    const HASH: &str = "$2b$12$gy7i8SeTmMJhASGF0qP8AOC5Z4MtS8GfD3Vm9DlcQNsqkF2qdwBtO";
+
+    /// The route that answers `403` to the requests of `matchers`.
+    fn denied(matchers: &str) -> Value {
+        let comma = if matchers.is_empty() { "" } else { ", " };
+        value(&format!(
+            "{{ {matchers}{comma}ip_deny = [\"0.0.0.0/0\", \"::/0\"], redirect = \"/\" }}"
+        ))
+    }
+
+    /// The routes of the only server of `text`, and whether the conversion
+    /// counts as unsafe.
+    fn converted(text: &str, adapter: Adapter, allow_open: bool) -> (Vec<Value>, bool) {
+        let adapted: Adapted = adapt(text, adapter, "test", allow_open).unwrap();
+        if let Err(err) = Config::from_toml(&adapted.toml) {
+            panic!("{err}\n{}", adapted.toml);
+        }
+        let document: Table = adapted.toml.parse().unwrap();
+        let [server] = servers(&document) else {
+            panic!("one server expected: {}", adapted.toml);
+        };
+        (routes(server).to_vec(), adapted.is_unsafe)
+    }
+
+    fn caddy(body: &str) -> (Vec<Value>, bool) {
+        converted(&format!(":80 {{\n{body}\n}}\n"), Adapter::Caddyfile, false)
+    }
+
+    fn nginx(body: &str) -> (Vec<Value>, bool) {
+        converted(
+            &format!("server {{\nlisten 80;\n{body}\n}}\n"),
+            Adapter::Nginx,
+            false,
+        )
+    }
+
+    /// Paths without letters, so that the difference in case does not count.
+    #[test]
+    fn caddyfile_catch_all_handle_goes_last() {
+        for matcher in ["@admin path /1/*", "@admin {\npath /1/*\nmethod GET\n}"] {
+            let (routes, is_unsafe) = caddy(&format!(
+                "handle {{\nreverse_proxy :1\n}}\nhandle @admin {{\nbasic_auth {{\nbob {HASH}\n}}\n\
+                 reverse_proxy :2\n}}\n{matcher}"
+            ));
+            assert!(!is_unsafe);
+            assert_eq!(routes.len(), 2);
+            assert_eq!(routes[0]["forward"].as_str(), Some("127.0.0.1:2"));
+            assert!(routes[0].get("basic_auth").is_some());
+            assert_eq!(routes[1], value("{ forward = \"127.0.0.1:1\" }"));
+        }
+    }
+
+    #[test]
+    fn caddyfile_route_keeps_its_order() {
+        let (routes, _) = caddy("route {\nreverse_proxy /1/* :1\nredir * /login\n}");
+        assert_eq!(
+            routes,
+            [
+                value("{ path = [\"/1/*\"], forward = \"127.0.0.1:1\" }"),
+                value("{ redirect = \"/login\" }"),
+            ]
+        );
+        // The password comes after the first proxy, as written.
+        let (routes, _) = caddy(&format!(
+            "route {{\nreverse_proxy /1/* :1\nbasic_auth {{\nbob {HASH}\n}}\nreverse_proxy :2\n}}"
+        ));
+        assert!(routes[0].get("basic_auth").is_none());
+        assert!(routes[1].get("basic_auth").is_some());
+    }
+
+    #[test]
+    fn caddyfile_guards_follow_the_requests_they_match() {
+        let auth = format!("basic_auth /1/* {{\nbob {HASH}\n}}");
+        let users = format!("basic_auth = {{ users = {{ bob = \"{HASH}\" }} }}");
+        // A guard with a path covers the part of each route it matches.
+        let (routes, is_unsafe) = caddy(&format!(
+            "{auth}\nreverse_proxy /1/2/* :1\nreverse_proxy /3/* :3\nreverse_proxy :2"
+        ));
+        assert!(!is_unsafe);
+        assert_eq!(
+            routes,
+            [
+                value(&format!(
+                    "{{ path = [\"/1/2/*\"], forward = \"127.0.0.1:1\", {users} }}"
+                )),
+                value("{ path = [\"/3/*\"], forward = \"127.0.0.1:3\" }"),
+                value(&format!(
+                    "{{ path = [\"/1/*\"], forward = \"127.0.0.1:2\", {users} }}"
+                )),
+                value("{ forward = \"127.0.0.1:2\" }"),
+            ]
+        );
+        // One in a `handle` without an action covers what runs after it.
+        let (routes, _) = caddy(&format!(
+            "handle /1/* {{\nbasic_auth {{\nbob {HASH}\n}}\n}}\nreverse_proxy :2"
+        ));
+        assert_eq!(
+            routes,
+            [
+                value(&format!(
+                    "{{ path = [\"/1/*\"], forward = \"127.0.0.1:2\", {users} }}"
+                )),
+                value("{ forward = \"127.0.0.1:2\" }"),
+            ]
+        );
+        // Inside `handle_path`, paths have no prefix in Caddy.
+        let (routes, _) = caddy(&format!("handle_path /9/* {{\n{auth}\nfile_server\n}}"));
+        assert_eq!(routes[0]["path"], value("[\"/9/1/*\"]"));
+        assert!(routes[0].get("basic_auth").is_some());
+        assert!(routes[1].get("basic_auth").is_none());
+    }
+
+    #[test]
+    fn caddyfile_forward_auth_and_refused_requests() {
+        let (routes, is_unsafe) = caddy(
+            "forward_auth auth:9091 {\nuri /verify?rd=1\ncopy_headers Remote-User {\nRemote-Groups\n}\n}\n\
+             @outside not remote_ip 10.0.0.0/8 private_ranges\n\
+             @bad remote_ip 192.0.2.0/24\nrespond @bad 403\nrespond /1/* 403\n\
+             respond @outside 403\nreverse_proxy :1",
+        );
+        assert!(!is_unsafe);
+        assert_eq!(routes[0], denied("remote_ip = [\"192.0.2.0/24\"]"));
+        assert_eq!(routes[1], denied("path = [\"/1/*\"]"));
+        assert_eq!(
+            routes[2]["forward_auth"],
+            value(
+                "{ url = \"http://auth:9091/verify?rd=1\", copy_headers = [\"Remote-User\", \
+                 \"Remote-Groups\"] }"
+            )
+        );
+        assert_eq!(routes[2]["ip_allow"].as_array().unwrap().len(), 8);
+        assert_eq!(routes.len(), 3);
+
+        // A refused `handle` does not let its requests reach the next one.
+        let (routes, _) = caddy("handle /1/* {\nrespond 403\n}\nhandle {\nreverse_proxy :1\n}");
+        assert_eq!(routes[0], denied("path = [\"/1/*\"]"));
+        let (routes, _) = caddy(
+            "@in remote_ip 10.0.0.1\nhandle /1/* {\nreverse_proxy @in :2\n}\nhandle {\nreverse_proxy :1\n}",
+        );
+        assert_eq!(routes[1], denied("path = [\"/1/*\"]"));
+    }
+
+    #[test]
+    fn caddyfile_access_control_without_an_equivalent_is_refused() {
+        for body in [
+            "@x expression {http.auth.user.id}\nrespond @x 403\nreverse_proxy :1",
+            "@x path_regexp ^/1\nhandle @x {\nbasic_auth {\nbob HASH\n}\n}\nreverse_proxy :1",
+            "forward_auth unix//run/auth.sock {\nuri /\n}\nreverse_proxy :1",
+            "forward_auth auth:1 {\nuri /\ncopy_headers A>B\n}\nreverse_proxy :1",
+            "authorize with policy\nreverse_proxy :1",
+            // Clients from elsewhere would get to the second one.
+            "@out not remote_ip 10.0.0.0/8\nreverse_proxy @out :2\nreverse_proxy :1",
+            "@out expression `!remote_ip('10.0.0.0/8')`\nhandle @out {\nreverse_proxy :2\n}\n\
+             reverse_proxy :1",
+            "import sso\nreverse_proxy :1",
+            "basic_auth {\nbob HASH\n}\nbasic_auth /1/* {\neve HASH\n}\nreverse_proxy /1/* :1",
+        ] {
+            let body = body.replace("HASH", HASH);
+            let (routes, is_unsafe) = caddy(&body);
+            assert!(is_unsafe, "{body}");
+            assert!(
+                routes.iter().all(|route| route.get("ip_deny").is_some()),
+                "{body}: {routes:?}"
+            );
+
+            // With the risk accepted, the route is there, and no error.
+            let text = format!(":80 {{\n{body}\n}}\n");
+            let (routes, is_unsafe) = converted(&text, Adapter::Caddyfile, true);
+            assert!(!is_unsafe, "{body}");
+            assert!(routes.iter().any(|route| route.get("forward").is_some()));
+        }
+    }
+
+    #[test]
+    fn caddyfile_path_with_another_case_is_reported() {
+        let body = |path: &str| format!("respond {path} 403\nreverse_proxy :1");
+        assert!(!caddy(&body("/1/*")).1);
+        assert!(caddy(&body("/admin/*")).1, "/ADMIN/ is open in rxh");
+        // Nothing to get to: the rest asks for the same.
+        let same =
+            format!("basic_auth {{\nbob {HASH}\n}}\nreverse_proxy /a/* :1\nreverse_proxy :2");
+        assert!(!caddy(&same).1);
+    }
+
+    #[test]
+    fn caddyfile_removed_request_headers_stay_removed() {
+        for matcher in ["", "/1/* "] {
+            let (routes, _) = caddy(&format!(
+                "request_header {matcher}-Remote-User\nreverse_proxy :1"
+            ));
+            assert_eq!(
+                routes[0]["request"]["headers"]["remove"],
+                value("[\"Remote-User\"]"),
+                "{matcher:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn caddyfile_php_sources_are_not_served() {
+        let (routes, _) = caddy("root * /srv\nphp_fastcgi unix//run/php.sock\nfile_server");
+        assert_eq!(routes[0], denied("path = [\"*.php\", \"*.php/*\"]"));
+        assert!(routes[1].get("serve").is_some());
+    }
+
+    #[test]
+    fn caddyfile_client_certificates_bind_and_site_order() {
+        let site = |tls: &str| {
+            format!(
+                "*.example.com {{\ntls /c /k\nreverse_proxy :1\n}}\nadmin.example.com {{\nbind 127.0.0.1 ::1\n\
+                 tls {{\n{tls}\n}}\nreverse_proxy :2\n}}\n"
+            )
+        };
+        let text = site("protocols tls1.3\nclient_auth {\ntrust_pool file /ca.pem\n}");
+        let (document, warnings) = convert(&text, Adapter::Caddyfile);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let [admin, wildcard] = servers(&document) else {
+            panic!("two servers expected");
+        };
+        assert_eq!(wildcard["host"].as_str(), Some("*.example.com"));
+        assert_eq!(admin["listen"], value("[\"127.0.0.1:443\", \"[::1]:443\"]"));
+        assert_eq!(
+            admin["client_auth"],
+            value("{ mode = \"require_and_verify\", ca = [\"/ca.pem\"] }")
+        );
+        assert_eq!(admin["tls_options"], value("{ min_version = \"1.3\" }"));
+
+        // Without the check of the certificate there is no site.
+        let text = site("client_auth {\nverifier leaf file /a.pem\n}");
+        let adapted = adapt(&text, Adapter::Caddyfile, "test", false).unwrap();
+        assert!(adapted.is_unsafe);
+        assert!(
+            !adapted.toml.contains("admin.example.com"),
+            "{}",
+            adapted.toml
+        );
+    }
+
+    #[test]
+    fn caddyfile_nested_routes_that_multiply_are_an_error() {
+        let mut body = String::from("reverse_proxy :1\n");
+        for index in 0..30 {
+            body =
+                format!("@{index} header X-{index} 1\nroute @{index} {{\nencode gzip\n}}\n{body}");
+        }
+        let text = format!(":80 {{\n{body}}}\n");
+        let err = adapt(&text, Adapter::Caddyfile, "x", false).err().unwrap();
+        assert!(err.contains("too many"), "{err}");
+    }
+
+    #[test]
+    fn nginx_addresses_and_fixed_answers() {
+        let (routes, is_unsafe) = nginx(
+            "location /a/ { allow 10.0.0.0/8; deny all; proxy_pass http://h:1; }\n\
+             location /b/ { deny 10.0.0.1; allow 10.0.0.0/8; deny all; proxy_pass http://h:1; }\n\
+             location /c/ { deny 192.0.2.1; proxy_pass http://h:1; }\n\
+             location /d/ { deny all; }\nlocation /e/ { return 403; }\n\
+             location /f/ { internal; proxy_pass http://h:1; }\n\
+             location ~ /\\.ht { deny all; }\n\
+             location / { proxy_pass http://h:2; }",
+        );
+        assert!(!is_unsafe);
+        let forward = "forward = \"h:1\"";
+        assert_eq!(
+            routes,
+            [
+                denied("path = \"*/.ht*\""),
+                value(&format!(
+                    "{{ path = \"/a/*\", {forward}, ip_allow = [\"10.0.0.0/8\"] }}"
+                )),
+                value(&format!(
+                    "{{ path = \"/b/*\", {forward}, ip_allow = [\"10.0.0.0/8\"], \
+                     ip_deny = [\"10.0.0.1\"] }}"
+                )),
+                value(&format!(
+                    "{{ path = \"/c/*\", {forward}, ip_deny = [\"192.0.2.1\"] }}"
+                )),
+                denied("path = \"/d/*\""),
+                denied("path = \"/e/*\""),
+                denied("path = \"/f/*\""),
+                value("{ forward = \"h:2\" }"),
+            ]
+        );
+        // A `return` of the server answers before any location.
+        let (routes, _) = nginx("return 403;\nlocation / { proxy_pass http://h:1; }");
+        assert_eq!(routes, [denied("")]);
+    }
+
+    #[test]
+    fn nginx_order_of_prefixes_and_regular_expressions() {
+        let (routes, _) = nginx(
+            "location ^~ /a/ { proxy_pass http://h:1; }\n\
+             location /a/b/ { proxy_pass http://h:2; }\n\
+             location ~ \\.(php|inc)$ { deny all; }\n\
+             location / { proxy_pass http://h:3; }",
+        );
+        assert_eq!(
+            routes,
+            [
+                denied("path = [\"/a/b/*.php\", \"/a/b/*.inc\"]"),
+                value("{ path = \"/a/b/*\", forward = \"h:2\" }"),
+                value("{ path = \"/a/*\", forward = \"h:1\" }"),
+                denied("path = [\"*.php\", \"*.inc\"]"),
+                value("{ forward = \"h:3\" }"),
+            ]
+        );
+    }
+
+    #[test]
+    fn nginx_servers_go_by_name() {
+        let server = |line: &str, port: u16| {
+            format!(
+                "server {{ listen 443 ssl; {line} ssl_certificate /c; ssl_certificate_key /k;\n\
+                 location / {{ proxy_pass http://h:{port}; }} }}\n"
+            )
+        };
+        let text = server("server_name *.a.test;", 1)
+            + &server("server_name _; return 444;", 2)
+            + &server("server_name .b.a.test;", 3);
+        let (document, _) = convert(&text, Adapter::Nginx);
+        let order: Vec<(&str, &str)> = servers(&document)
+            .iter()
+            .map(|server| {
+                (
+                    server["host"].as_str().unwrap(),
+                    routes(server)[0]["forward"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("b.a.test", "h:3"),
+                ("*.b.a.test", "h:3"),
+                ("*.a.test", "h:1")
+            ]
+        );
+
+        // It would answer to every name instead of a few.
+        let text = server("server_name ~^admin;", 1) + &server("server_name b.test;", 2);
+        let adapted = adapt(&text, Adapter::Nginx, "test", false).unwrap();
+        assert!(adapted.is_unsafe);
+        assert!(!adapted.toml.contains("h:1"), "{}", adapted.toml);
+    }
+
+    #[test]
+    fn nginx_passwords_come_from_the_user_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nginx.conf");
+        let text = "server { listen 80; auth_basic Staff; auth_basic_user_file users;\n\
+                    location / { proxy_pass http://h:1; }\n\
+                    location /open/ { auth_basic off; proxy_pass http://h:2; } }";
+        let run = || adapt(text, Adapter::Nginx, path.to_str().unwrap(), false).unwrap();
+
+        std::fs::write(
+            directory.path().join("users"),
+            format!("# staff\nbob:{HASH}:note\neve:$apr1$x$y\n"),
+        )
+        .unwrap();
+        let adapted = run();
+        assert!(!adapted.is_unsafe, "{:?}", adapted.warnings);
+        assert!(has_warning(&adapted.warnings, 2, "user eve of users"));
+        let document: Table = adapted.toml.parse().unwrap();
+        let [open, all] = routes(&servers(&document)[0]) else {
+            panic!("two routes expected");
+        };
+        assert!(open.get("basic_auth").is_none());
+        assert_eq!(
+            all["basic_auth"],
+            value(&format!(
+                "{{ realm = \"Staff\", users = {{ bob = \"{HASH}\" }} }}"
+            ))
+        );
+
+        // No password rxh can check: nobody gets in.
+        std::fs::write(directory.path().join("users"), "eve:$apr1$x$y\n").unwrap();
+        let adapted = run();
+        assert!(adapted.is_unsafe);
+        let document: Table = adapted.toml.parse().unwrap();
+        assert_eq!(routes(&servers(&document)[0])[1], denied(""));
+    }
+
+    #[test]
+    fn nginx_access_control_without_an_equivalent_is_refused() {
+        for body in [
+            "auth_request /auth;\nlocation / { proxy_pass http://h:1; }",
+            "location / { auth_request /auth; proxy_pass http://h:1; }",
+            "location / { if ($http_x = 1) { return 403; } proxy_pass http://h:1; }",
+            "location / { limit_except GET { deny all; } proxy_pass http://h:1; }",
+            "include snippets/sso.conf;\nlocation / { proxy_pass http://h:1; }",
+            "location ~ ^/a[0-9]+ { deny all; }\nlocation / { proxy_pass http://h:1; }",
+            "set_real_ip_from 10.0.0.1;\nlocation / { deny 1.2.3.4; proxy_pass http://h:1; }",
+        ] {
+            let (routes, is_unsafe) = nginx(body);
+            assert!(is_unsafe, "{body}");
+            assert_eq!(routes, [denied("")], "{body}");
+            let text = format!("server {{ listen 80;\n{body}\n}}");
+            let (routes, is_unsafe) = converted(&text, Adapter::Nginx, true);
+            assert!(!is_unsafe, "{body}");
+            assert!(routes.iter().any(|route| route.get("forward").is_some()));
+        }
+        // The spelling in the file is still refused.
+        let (routes, is_unsafe) =
+            nginx("location ~* \\.bak$ { deny all; }\nlocation / { proxy_pass http://h:1; }");
+        assert!(is_unsafe);
+        assert_eq!(routes[0], denied("path = \"*.bak\""));
+    }
+
+    #[test]
+    fn nginx_client_certificates_tls_versions_and_streams() {
+        let text = "http { ssl_protocols TLSv1.3; ssl_client_certificate /ca.pem;\n\
+                    server { listen 443 ssl; server_name a.test; ssl_certificate /c; \
+                    ssl_certificate_key /k; ssl_verify_client on;\n\
+                    location / { proxy_pass http://h:1; } } }\n\
+                    stream { deny 192.0.2.1; server { listen 1000; proxy_pass h:2; }\n\
+                    server { listen 1001; allow 10.0.0.0/8; deny all; proxy_pass unix:/run/s; } }";
+        let (document, warnings) = convert(text, Adapter::Nginx);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let [web, first, second] = servers(&document) else {
+            panic!("three servers expected");
+        };
+        assert_eq!(
+            web["client_auth"],
+            value("{ mode = \"require_and_verify\", ca = \"/ca.pem\" }")
+        );
+        assert_eq!(web["tls_options"], value("{ min_version = \"1.3\" }"));
+        assert_eq!(first["ip_deny"], value("[\"192.0.2.1\"]"));
+        assert_eq!(second["ip_allow"], value("[\"10.0.0.0/8\"]"));
+        assert!(second.get("ip_deny").is_none());
+        assert_eq!(second["forward"].as_str(), Some("unix//run/s"));
+
+        // Both versions: what rxh accepts anyway.
+        let both = text.replace("TLSv1.3;", "TLSv1.2 TLSv1.3;");
+        let (document, warnings) = convert(&both, Adapter::Nginx);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(servers(&document)[0].get("tls_options").is_none());
+
+        // The CA is missing: the server is left out.
+        let text = text.replace("ssl_client_certificate /ca.pem;", "");
+        let adapted = adapt(&text, Adapter::Nginx, "test", false).unwrap();
+        assert!(adapted.is_unsafe);
+        assert!(!adapted.toml.contains("a.test"), "{}", adapted.toml);
+    }
+
+    #[test]
+    fn nginx_unix_sockets_and_lost_directives() {
+        let text = "server {\nlisten 80;\nroot /srv;\n\
+                    location /g/ { proxy_pass http://unix:/run/app.sock; }\n\
+                    location /h/ { proxy_pass http://unix:/run/app.sock:/api/; }\n\
+                    location / { try_files $uri /index.html; }\n\
+                    location /s/ { try_files $uri $uri/ =404; }\n\
+                    ssl_protocols TLSv1.2;\nssl_ciphers HIGH;\nproxy_redirect off;\n\
+                    http2 off;\nproxy_redirect http://a/ /;\ncharset utf-8;\n}\n";
+        let (document, warnings) = convert(text, Adapter::Nginx);
+        let server = &servers(&document)[0];
+        for route in &routes(server)[..2] {
+            assert_eq!(route["forward"].as_str(), Some("unix//run/app.sock"));
+        }
+        for (line, text) in [
+            (5, "URI /api/ of proxy_pass"),
+            (6, "try_files $uri /index.html"),
+            (8, "ssl_protocols without TLSv1.3"),
+            (9, "directive ssl_ciphers"),
+            (11, "directive http2"),
+            (12, "directive proxy_redirect"),
+            (13, "directive charset"),
+        ] {
+            assert!(has_warning(&warnings, line, text), "{text}: {warnings:?}");
+        }
+        assert_eq!(warnings.len(), 7, "{warnings:?}");
     }
 
     #[test]
     fn nginx_syntax_errors_are_errors() {
-        let err = adapt("server { listen 80;", Adapter::Nginx, "x")
+        let err = adapt("server { listen 80;", Adapter::Nginx, "x", false)
             .err()
             .unwrap();
         assert!(err.contains("not closed"), "{err}");

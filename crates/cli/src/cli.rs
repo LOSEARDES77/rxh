@@ -42,14 +42,11 @@ pub(crate) struct Cli {
 
     /// PID file of a daemon started with `rxh start`, which locks it while it
     /// runs and removes it on exit. `stop`, `reload` and `upgrade` use it
-    /// without the admin API, and refuse a file no daemon holds.
-    #[arg(
-        long,
-        global = true,
-        value_name = "FILE",
-        default_value = "/tmp/rxh/rxh.pid"
-    )]
-    pub(crate) pid_file: PathBuf,
+    /// without the admin API, and refuse a file no daemon holds. Defaults to
+    /// `/run/rxh/rxh.pid` for root and `$XDG_RUNTIME_DIR/rxh/rxh.pid` for
+    /// other users (`/tmp/rxh-UID/rxh.pid` without a session).
+    #[arg(long, global = true, value_name = "FILE")]
+    pub(crate) pid_file: Option<PathBuf>,
 
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
@@ -124,7 +121,9 @@ pub(crate) enum Command {
 
     /// Convert a Caddyfile or an nginx configuration into RXH TOML, printed
     /// on standard output. What has no RXH equivalent is left out, listed
-    /// on standard error and as comments at the top of the output.
+    /// on standard error and as comments at the top of the output. When that
+    /// is access control, the requests it protects are refused with 403 and
+    /// the command fails.
     Adapt {
         /// File to convert.
         #[arg(value_name = "FILE")]
@@ -134,6 +133,11 @@ pub(crate) enum Command {
         /// `nginx*`), else nginx when a line ends with `;`.
         #[arg(long, value_enum)]
         adapter: Option<Adapter>,
+
+        /// Leave open the requests whose access control cannot be
+        /// converted, and succeed.
+        #[arg(long)]
+        allow_open: bool,
     },
 
     /// Print the JSON schema of the configuration file, for completion and

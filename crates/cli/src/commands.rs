@@ -196,12 +196,13 @@ async fn stop(cli: &Cli, client: &AdminClient) -> Result<(), String> {
             Ok(())
         }
         Err(ClientError::Unreachable(_)) => {
-            let pid = process::signal(&cli.pid_file, DaemonSignal::Terminate).map_err(|err| {
-                format!(
-                    "no daemon on {} and no usable PID file: {err}",
-                    client.address()
-                )
-            })?;
+            let pid = process::signal_daemon(cli.pid_file.as_deref(), DaemonSignal::Terminate)
+                .map_err(|err| {
+                    format!(
+                        "no daemon on {} and no usable PID file: {err}",
+                        client.address()
+                    )
+                })?;
             println!("Sent SIGTERM to {pid}");
             Ok(())
         }
@@ -216,12 +217,13 @@ async fn reload(cli: &Cli, client: &AdminClient) -> Result<(), String> {
             Ok(())
         }
         Err(ClientError::Unreachable(_)) => {
-            let pid = process::signal(&cli.pid_file, DaemonSignal::Reload).map_err(|err| {
-                format!(
-                    "no daemon on {} and no usable PID file: {err}",
-                    client.address()
-                )
-            })?;
+            let pid = process::signal_daemon(cli.pid_file.as_deref(), DaemonSignal::Reload)
+                .map_err(|err| {
+                    format!(
+                        "no daemon on {} and no usable PID file: {err}",
+                        client.address()
+                    )
+                })?;
             println!("Sent SIGHUP to {pid}");
             Ok(())
         }
@@ -235,12 +237,13 @@ async fn upgrade(cli: &Cli, client: &AdminClient) -> Result<(), String> {
     let old = match client.get("/status").await {
         Ok(status) => status["pid"].clone(),
         Err(ClientError::Unreachable(_)) => {
-            let pid = process::signal(&cli.pid_file, DaemonSignal::Upgrade).map_err(|err| {
-                format!(
-                    "no daemon on {} and no usable PID file: {err}",
-                    client.address()
-                )
-            })?;
+            let pid = process::signal_daemon(cli.pid_file.as_deref(), DaemonSignal::Upgrade)
+                .map_err(|err| {
+                    format!(
+                        "no daemon on {} and no usable PID file: {err}",
+                        client.address()
+                    )
+                })?;
             println!("Sent SIGUSR2 to {pid}");
             return Ok(());
         }

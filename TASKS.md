@@ -303,7 +303,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
   add a metric.
 - **Done when:** a new client is served with the limit filled by idle ones.
 
-### [ ] T20. `rxh start` as root trusts `/tmp/rxh` `[run]` for the symlink, `[code]` for the attack
+### [x] T20. `rxh start` as root trusts `/tmp/rxh` `[run]` for the symlink, `[code]` for the attack
 
 - **Problem:** the default PID file is `/tmp/rxh/rxh.pid`, with the log next to
   it. Another local user can create `/tmp/rxh` first and put a symlink there: the
@@ -314,7 +314,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
   Create the directory `0700`, refuse one owned by somebody else, and open the
   files with `O_NOFOLLOW`. Keep finding a daemon started with the old path.
 
-### [ ] T21. `rxh adapt` puts the catch-all before the protected route `[run]`
+### [x] T21. `rxh adapt` puts the catch-all before the protected route `[run]`
 
 - **Problem:** in a Caddyfile with `handle { A }` and then
   `handle @admin { basic_auth ... }`, the output has the catch-all first, so
@@ -324,7 +324,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
 - **Do:** sort blocks without a matcher last, count named matchers as specific,
   and do not sort inside `route`.
 
-### [ ] T22. `rxh adapt` drops access control and exits 0 `[run]`
+### [x] T22. `rxh adapt` drops access control and exits 0 `[run]`
 
 - **Problem:** these are dropped with only a generic "not converted" line, and the
   route stays open. Caddy: `basic_auth` with a path, `forward_auth`,
@@ -458,12 +458,12 @@ in this order:
       `200`, and streamed ones log `null`. `duration_ms` stops at the headers.
       Write the line when the body ends, with the real count and whether it was
       cut.
-- [ ] **T46. `rxh adapt` for nginx loses directives silently.** `[run]` for
+- [x] **T46. `rxh adapt` for nginx loses directives silently.** `[run]` for
       `ssl_protocols`, `[audit]` for the rest. `ssl_protocols TLSv1.3` still allows
       1.2; `try_files` is ignored, which breaks single-page apps. `IGNORED` in
       `adapt/nginx.rs:16`. Map the first to `tls_options.min_version`, warn about
       the others.
-- [ ] **T47. `proxy_pass http://unix:/run/app.sock` becomes `forward = "unix:"`.**
+- [x] **T47. `proxy_pass http://unix:/run/app.sock` becomes `forward = "unix:"`.**
       `[audit]` `adapt/nginx.rs:572`. Produce `unix//run/app.sock`.
 - [ ] **T48. A hung HTTP/2 connection is reused forever.** `[audit]`
       `transport.rs:182`. 15 requests in a row got `504` though a new connection
@@ -564,6 +564,11 @@ in this order:
 - [ ] **T89. `try_files` for single-page apps:** serve the file if it exists, else
       `/index.html`.
 - [ ] **T90. Regular expressions in `path`,** with captures for `rewrite`.
+- [ ] **T93. Case-insensitive paths.** `[run]` Caddy ignores the case of paths and RXH
+      does not: after `rxh adapt`, `/ADMIN/x` gets past a rule for `/admin/*`. The
+      command reports it and exits 1 for most Caddyfiles that protect a path. Add
+      an option to the matcher, use it in the adapter, and drop the failure. Same
+      for nginx `location ~*`.
 - [ ] **T91. JSON for every log line.** With `format = "json"`, dial errors, health
       changes and most daemon messages are still plain text on stderr. Add levels.
 - [ ] **T92. Limit password guessing in `basic_auth`.** 200 wrong passwords cost 3s

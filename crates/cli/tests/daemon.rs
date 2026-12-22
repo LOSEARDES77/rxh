@@ -1032,6 +1032,87 @@ async fn start_reload_and_stop_through_the_pid_file() {
     assert!(log.contains("Main => Shutting down"), "{log}");
 }
 
+/// Without `--pid-file`, the files go to a directory of this user alone, and
+/// what somebody planted there is not followed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn start_and_stop_with_the_default_pid_file() {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let session = dir.join("session");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&session)
+        .expect("session directory");
+    let uid = std::fs::metadata(&session).expect("metadata").uid();
+    if uid == 0 || Path::new("/tmp/rxh/rxh.pid").exists() {
+        // Root uses /run, and a daemon of the old version would be found.
+        eprintln!("skipped: the default directory is not the one of this test");
+        return;
+    }
+    let upstream = backend("backend-1").await;
+    let web = free_address();
+    std::fs::write(
+        dir.join("rxh.toml"),
+        format!(
+            "[admin]\nenabled = false\n[[server]]\nlisten = \"{web}\"\nforward = \"{upstream}\"\n"
+        ),
+    )
+    .expect("write");
+    let cli = |args: &[&str]| {
+        Command::new(RXH)
+            .current_dir(dir)
+            .env("XDG_RUNTIME_DIR", &session)
+            .env_remove("RXH_ADMIN")
+            .args(["--config", "rxh.toml"])
+            .args(args)
+            .output()
+            .expect("rxh runs")
+    };
+    let private = session.join("rxh");
+
+    // The log would go wherever the link says.
+    std::fs::create_dir(&private).expect("directory");
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).expect("mode");
+    symlink(dir.join("victim"), private.join("rxh.log")).expect("link");
+    let stderr = assert_failure(&cli(&["start"]));
+    assert!(stderr.contains("rxh.log"), "{stderr}");
+    assert!(!dir.join("victim").exists());
+
+    // Anyone could have written these.
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o777)).expect("mode");
+    let stderr = assert_failure(&cli(&["start"]));
+    assert!(stderr.contains("is not trusted"), "{stderr}");
+    std::fs::remove_dir_all(&private).expect("remove");
+
+    assert_success(&cli(&["start"]));
+    let pid: u32 = std::fs::read_to_string(private.join("rxh.pid"))
+        .expect("PID file")
+        .trim()
+        .parse()
+        .expect("numeric PID");
+    let _guard = Background(Some(pid));
+    let mode = std::fs::metadata(&private).expect("directory").mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(private.join("rxh.log").exists());
+    let stderr = assert_failure(&cli(&["start"]));
+    assert!(stderr.contains("is rxh already running?"), "{stderr}");
+    wait_for_body(web, "backend-1").await;
+
+    let stopped = assert_success(&cli(&["stop"]));
+    assert_eq!(stopped.trim(), format!("Sent SIGTERM to {pid}"));
+    for _ in 0..250 {
+        if !is_alive(pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!is_alive(pid), "daemon exited on SIGTERM");
+    assert!(!private.join("rxh.pid").exists());
+}
+
 #[test]
 fn start_refuses_a_busy_admin_address() {
     let squatter = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2433,7 +2514,8 @@ async fn top_shows_live_rates_per_pool() {
 
     let broken_row = row("broken");
     assert!(rate(&broken_row[2]) > 0.0, "{table}");
-    assert_eq!(broken_row[3], "100.0", "{table}");
+    // Every request fails, but a frame can count one that has no answer yet.
+    assert!(rate(&broken_row[3]) > 90.0, "{table}");
 
     // An idle pool has no rates to show; its dead backend has no active
     // health check, so it still counts as healthy.

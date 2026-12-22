@@ -5,7 +5,10 @@ use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use crate::pid_file::Directories;
 
 /// Signal sent to a daemon found through its PID file.
 #[derive(Debug, Clone, Copy)]
@@ -13,6 +16,47 @@ pub(crate) enum DaemonSignal {
     Terminate,
     Reload,
     Upgrade,
+}
+
+/// The PID file for a daemon to start without `--pid-file`. Fails if a daemon
+/// of this user holds one, also where older versions put it.
+#[cfg(unix)]
+pub(crate) fn new_pid_file() -> io::Result<PathBuf> {
+    let directories = Directories::system();
+    if let Ok(path) = directories.find() {
+        return Err(io::Error::other(format!(
+            "{} is locked, is rxh already running?",
+            path.display()
+        )));
+    }
+    directories.create()
+}
+
+/// The PID file of the running daemon: the one named, or the one found.
+#[cfg(unix)]
+pub(crate) fn running_pid_file(named: Option<&Path>) -> io::Result<PathBuf> {
+    match named {
+        Some(path) => Ok(path.to_owned()),
+        None => Directories::system().find(),
+    }
+}
+
+/// `rxh start` only exists on Unix.
+#[cfg(not(unix))]
+pub(crate) fn new_pid_file() -> io::Result<PathBuf> {
+    Ok(PathBuf::from("rxh.pid"))
+}
+
+/// `rxh start` only exists on Unix.
+#[cfg(not(unix))]
+pub(crate) fn running_pid_file(named: Option<&Path>) -> io::Result<PathBuf> {
+    Ok(named.unwrap_or(Path::new("rxh.pid")).to_owned())
+}
+
+/// Sends `signal` to the daemon of the PID file `named`, or of the default
+/// one, see [`signal`].
+pub(crate) fn signal_daemon(named: Option<&Path>, signal: DaemonSignal) -> io::Result<i32> {
+    self::signal(&running_pid_file(named)?, signal)
 }
 
 /// Forks into the background, writing the PID file and redirecting output to
@@ -26,11 +70,19 @@ pub(crate) enum DaemonSignal {
 ///
 /// The foreground process waits for that byte and exits with success. If
 /// the daemon exits first it returns the error the daemon logged.
+///
+/// With `is_private`, the PID file is in the default directory: neither it
+/// nor a log next to it may be a symbolic link.
 #[cfg(unix)]
-pub(crate) fn daemonize(pid_file: &Path, log_file: &Path) -> io::Result<fs::File> {
+pub(crate) fn daemonize(
+    pid_file: &Path,
+    log_file: &Path,
+    is_private: bool,
+) -> io::Result<fs::File> {
     use std::fs::TryLockError;
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::process;
 
     for path in [pid_file, log_file] {
@@ -41,15 +93,29 @@ pub(crate) fn daemonize(pid_file: &Path, log_file: &Path) -> io::Result<fs::File
         }
     }
 
+    let flags = |path: &Path| {
+        if is_private && path.parent() == pid_file.parent() {
+            libc::O_NOFOLLOW
+        } else {
+            0
+        }
+    };
+    let failed = |path: &Path, err: io::Error| {
+        io::Error::new(err.kind(), format!("cannot open {}: {err}", path.display()))
+    };
     let log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_file)?;
+        .custom_flags(flags(log_file))
+        .open(log_file)
+        .map_err(|err| failed(log_file, err))?;
     let mut pid = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(pid_file)?;
+        .custom_flags(flags(pid_file))
+        .open(pid_file)
+        .map_err(|err| failed(pid_file, err))?;
     pid.try_lock().map_err(|err| match err {
         TryLockError::WouldBlock => io::Error::other(format!(
             "{} is locked, is rxh already running?",
@@ -192,7 +258,11 @@ fn fork() -> io::Result<Option<libc::pid_t>> {
 
 /// Background mode needs `fork`, which only exists on Unix.
 #[cfg(not(unix))]
-pub(crate) fn daemonize(_pid_file: &Path, _log_file: &Path) -> io::Result<fs::File> {
+pub(crate) fn daemonize(
+    _pid_file: &Path,
+    _log_file: &Path,
+    _is_private: bool,
+) -> io::Result<fs::File> {
     Err(io::Error::other(
         "`rxh start` is only supported on unix, use `rxh run` with a service manager",
     ))

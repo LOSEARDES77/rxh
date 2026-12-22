@@ -187,6 +187,13 @@
 
 ### Fixed
 
+- `rxh adapt` puts `handle` blocks without a matcher last, keeps the order of
+  `route` blocks, and orders servers by name.
+- `rxh adapt` answers `403` for what it cannot convert (FastCGI, fixed pages)
+  instead of sending it to the next route.
+- `rxh adapt` maps `ssl_protocols TLSv1.3` to `tls_options.min_version`, converts
+  `proxy_pass http://unix:/path`, and reports `try_files`, `ssl_ciphers`,
+  `charset`, `http2 off` and `proxy_redirect`.
 - A reload with a `udp` server, or onto a busy port, no longer stops all traffic
   until open connections end. UDP sockets are handed to the new configuration,
   and a busy port fails the reload at once.
@@ -242,6 +249,15 @@
 
 ### Security
 
+- `rxh adapt` no longer prints a configuration more open than its source without
+  failing. It converts `basic_auth` with a matcher, `forward_auth`,
+  `respond 403`, `client_auth` and `bind` from Caddy, and `allow`, `deny`,
+  `auth_basic`, `ssl_verify_client`, `return 403` and `internal` from nginx.
+  Requests whose access control has no equivalent get `403` and the command
+  fails, unless `--allow-open` is given.
+- `rxh start` keeps its PID file and log in `/run/rxh` (root) or
+  `$XDG_RUNTIME_DIR/rxh`, in a directory only its user can write to, instead of
+  `/tmp/rxh`. A daemon started by an older version is still found.
 - `https://` backends without a `tls` table were sent plain text, credentials
   included, and their certificate was not checked. They now always get TLS: in
   named and inline pools, `tcp` servers, mirrors, health checks, backends added
