@@ -7646,6 +7646,7 @@ mod tests {
             cipher_suites: vec![String::from("TLS_AES_256_GCM_SHA384")],
             curves: vec![String::from("x25519"), String::from("secp384r1")],
             ocsp_stapling: false,
+            strict_sni: false,
         };
         assert_eq!(config.servers[0].tls_options, Some(expected.clone()));
         // Round trip through serialization, as `rxh config show` does.
