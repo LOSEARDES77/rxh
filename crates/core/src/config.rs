@@ -4522,6 +4522,12 @@ pub struct TlsOptions {
     /// handshakes.
     #[serde(default = "default::true_value")]
     pub ocsp_stapling: bool,
+
+    /// Rejects TLS handshakes whose SNI name matches no `host` of the
+    /// listener, instead of falling back to the default certificate.
+    /// Useful when unrecognized names must not receive any response.
+    #[serde(default)]
+    pub strict_sni: bool,
 }
 
 impl Default for TlsOptions {
@@ -4531,6 +4537,7 @@ impl Default for TlsOptions {
             cipher_suites: Vec::new(),
             curves: Vec::new(),
             ocsp_stapling: true,
+            strict_sni: false,
         }
     }
 }
@@ -4636,6 +4643,22 @@ pub struct Acme {
     /// The `[acme.dns]` table: the DNS provider of `challenge = "dns-01"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<AcmeDns>,
+
+    /// External Account Binding key ID, required by some CAs (e.g. ZeroSSL,
+    /// DigiCert). Pair with `eab_hmac_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eab_kid: Option<String>,
+
+    /// External Account Binding HMAC key (base64url-encoded), paired with
+    /// `eab_kid`. Used only when registering a new ACME account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eab_hmac_key: Option<String>,
+
+    /// Honor the CA's ACME Renewal Information (ARI) suggested window, if
+    /// the CA advertises the `renewalInfo` endpoint. Requests early renewal
+    /// whenever the CA recommends it. Enabled by default.
+    #[serde(default = "default::true_value")]
+    pub ari: bool,
 }
 
 /// The `challenge` key of `[acme]`.
@@ -4879,6 +4902,9 @@ impl Default for Acme {
             http_port: default::acme_http_port(),
             challenge: AcmeChallenge::default(),
             dns: None,
+            eab_kid: None,
+            eab_hmac_key: None,
+            ari: true,
         }
     }
 }
@@ -4910,6 +4936,19 @@ impl Acme {
                 ));
             }
             None => {}
+        }
+        match (&self.eab_kid, &self.eab_hmac_key) {
+            (Some(_), None) => {
+                return Err(String::from(
+                    "eab_kid requires eab_hmac_key to be set too",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(String::from(
+                    "eab_hmac_key requires eab_kid to be set too",
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }

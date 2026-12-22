@@ -85,6 +85,11 @@ pub(crate) enum Command {
         json: bool,
     },
 
+    /// Check whether the daemon is running and ready to serve. Exits 0 when
+    /// `GET /healthz` answers 200, 1 otherwise. Designed for container
+    /// `HEALTHCHECK` instructions.
+    Health,
+
     /// Live requests per second, error rate, latency, requests in flight
     /// and healthy backends of every pool, refreshed from `GET /metrics`.
     /// Errors are failed connections plus 5xx responses; latency is the

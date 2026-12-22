@@ -59,8 +59,8 @@ use hyper::service::service_fn;
 use hyper::{Method, StatusCode};
 use hyper_util::rt::TokioIo;
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
-    NewOrder, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationStatus, CertificateIdentifier, ChallengeType,
+    ExternalAccountKey, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use rxh_core::config::{self, AcmeChallenge, AcmeDns, Config, Protocol, Tls};
 use tokio::net::{TcpListener, TcpSocket};
@@ -452,6 +452,32 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     written
 }
 
+/// Decodes a base64url string (with or without padding) into bytes, or
+/// returns `None` for invalid input.
+fn decode_base64url(text: &str) -> Option<Vec<u8>> {
+    let trimmed = text.trim_end_matches('=');
+    let mut bytes = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let (mut buffer, mut bits) = (0u32, 0);
+    for byte in trimmed.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62, // base64url uses - instead of +
+            b'_' => 63, // base64url uses _ instead of /
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+        }
+    }
+    // A lone leftover character carries no whole byte.
+    (trimmed.len() % 4 != 1).then_some(bytes)
+}
+
 /// Expiry of the first certificate of a PEM chain.
 fn not_after(cert_pem: &[u8]) -> Option<SystemTime> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem).ok()?;
@@ -626,7 +652,11 @@ impl Manager {
                     cert.as_ref().map(|(cert, _)| cert.as_slice()),
                     now,
                     self.settings.renew_before,
-                );
+                )
+                // ARI: check the CA's suggested renewal window when the cert
+                // is not yet due by renew_before but ARI is enabled.
+                || (self.settings.ari && cert.is_some()
+                    && self.ari_window_started(cert.as_ref().map(|(c, _)| c.as_slice())).await);
             if !needed {
                 continue;
             }
@@ -774,6 +804,45 @@ impl Manager {
         }
     }
 
+    /// True when the CA's ARI suggested renewal window for `cert_pem` has
+    /// already started. Returns `false` on any error (CA does not support ARI,
+    /// network failure, parse error), so the normal `renew_before` logic still
+    /// applies.
+    async fn ari_window_started(&self, cert_pem: Option<&[u8]>) -> bool {
+        let Some(pem_bytes) = cert_pem else {
+            return false;
+        };
+        // Parse the PEM into a DER certificate.
+        let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(pem_bytes) else {
+            return false;
+        };
+        let der = rustls_pki_types::CertificateDer::from(pem.contents);
+        let Ok(cert_id) = CertificateIdentifier::try_from(&der) else {
+            return false; // certificate has no AKI extension
+        };
+        let Ok(account) = self.account().await else {
+            return false;
+        };
+        match tokio::time::timeout(Duration::from_secs(10), account.renewal_info(&cert_id)).await {
+            Ok(Ok((info, _retry_after))) => {
+                let window = &info.suggested_window;
+                // Check whether the suggested window start has arrived.
+                let now_ts = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let start_ts = window.start.unix_timestamp();
+                if start_ts <= now_ts {
+                    println!("ACME => ARI suggests renewing this certificate (window started)");
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false, // CA does not support ARI or request timed out
+        }
+    }
+
     /// Loads the stored account for the CA, or registers a new one (agreeing
     /// to the CA's terms of service) and stores it.
     async fn account(&self) -> Result<Account, String> {
@@ -809,8 +878,19 @@ impl Manager {
             terms_of_service_agreed: true,
             only_return_existing: false,
         };
+
+        // Build the External Account Binding key when both EAB fields are set.
+        let eab = match (&self.settings.eab_kid, &self.settings.eab_hmac_key) {
+            (Some(kid), Some(hmac_key_b64)) => {
+                let key_bytes = decode_base64url(hmac_key_b64)
+                    .ok_or_else(|| String::from("eab_hmac_key is not valid base64url"))?;
+                Some(ExternalAccountKey::new(kid.clone(), &key_bytes))
+            }
+            _ => None,
+        };
+
         let (account, credentials) = builder()?
-            .create(&new_account, self.settings.ca.clone(), None)
+            .create(&new_account, self.settings.ca.clone(), eab.as_ref())
             .await
             .map_err(|err| err.to_string())?;
         let json = serde_json::to_vec(&credentials).map_err(|err| err.to_string())?;

@@ -12,6 +12,7 @@
         }
       ],
       "default": {
+        "ari": true,
         "ca": "https://acme-v02.api.letsencrypt.org/directory",
         "challenge": "http-01",
         "http_port": 80,
@@ -184,6 +185,11 @@
       "description": "The `[acme]` table: where `tls = \"auto\"` certificates come from and where\nthey are kept.",
       "type": "object",
       "properties": {
+        "ari": {
+          "description": "Honor the CA's ACME Renewal Information (ARI) suggested window, if\nthe CA advertises the `renewalInfo` endpoint. Requests early renewal\nwhenever the CA recommends it. Enabled by default.",
+          "type": "boolean",
+          "default": true
+        },
         "ca": {
           "description": "Directory URL of the certificate authority.",
           "type": "string",
@@ -214,6 +220,20 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "eab_hmac_key": {
+          "description": "External Account Binding HMAC key (base64url-encoded), paired with\n`eab_kid`. Used only when registering a new ACME account.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "eab_kid": {
+          "description": "External Account Binding key ID, required by some CAs (e.g. ZeroSSL,\nDigiCert). Pair with `eab_hmac_key`.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "email": {
@@ -2980,6 +3000,11 @@
           "description": "Fetches OCSP responses for the certificates and staples them to the\nhandshakes.",
           "type": "boolean",
           "default": true
+        },
+        "strict_sni": {
+          "description": "Rejects TLS handshakes whose SNI name matches no `host` of the\nlistener, instead of falling back to the default certificate.\nUseful when unrecognized names must not receive any response.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false

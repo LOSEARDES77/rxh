@@ -30,7 +30,8 @@ use crate::stream;
 
 /// Picks a certificate by SNI. Exact host names beat wildcards; a client
 /// without SNI, or with a name that matches nothing, gets the default (first)
-/// certificate, except for names passed to [`CertResolver::reserve`].
+/// certificate, except for names passed to [`CertResolver::reserve`] and
+/// when the resolver is built with [`CertResolver::set_strict`].
 ///
 /// Certificates can be added or replaced while the listener runs, see
 /// [`CertResolver::set`]. Certificates loaded from files are read again
@@ -42,6 +43,9 @@ pub struct CertResolver {
     certificates: RwLock<Arc<Certificates>>,
     /// When a failed handshake was last logged, by server name.
     failures_logged: Mutex<HashMap<String, Instant>>,
+    /// When true, unrecognized names are rejected instead of getting the
+    /// default certificate.
+    strict: std::sync::atomic::AtomicBool,
 }
 
 /// Time between two checks of the certificate files for changes.
@@ -119,7 +123,14 @@ impl CertResolver {
             provider,
             certificates: RwLock::default(),
             failures_logged: Mutex::default(),
+            strict: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Makes the resolver reject handshakes whose SNI matches no known host
+    /// instead of serving the default certificate.
+    pub fn set_strict(&self, strict: bool) {
+        self.strict.store(strict, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn provider(&self) -> &CryptoProvider {
@@ -372,6 +383,11 @@ impl CertResolver {
                 .iter()
                 .any(|reserved| HostPattern::new(reserved).is_ok_and(|host| host.matches(name)))
         {
+            return None;
+        }
+        // In strict mode, unrecognized names are rejected rather than getting
+        // the default certificate.
+        if self.strict.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         certificates.default.clone()
@@ -635,6 +651,9 @@ pub(crate) fn acceptor(
         }
     };
     let resolver = Arc::new(CertResolver::new(provider));
+    if options.strict_sni {
+        resolver.set_strict(true);
+    }
 
     for server in servers {
         match &server.tls {
@@ -936,6 +955,31 @@ mod tests {
         assert!(resolver.reload_files(false)[0].1.is_ok());
         assert!(resolver.select(Some("b.test")).is_some());
         assert_eq!(names(&resolver), [[String::from("three.test")]]);
+    }
+
+    #[test]
+    fn strict_sni_rejects_unrecognized_names_but_serves_known_ones() {
+        let resolver = CertResolver::new(Arc::clone(ServerConfig::builder().crypto_provider()));
+        let cert = rcgen::generate_simple_self_signed(vec![String::from("known.test")]).unwrap();
+        let key = resolver
+            .certified_key(
+                cert.cert.pem().as_bytes(),
+                cert.signing_key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+        resolver.set(&[String::from("known.test")], key).unwrap();
+
+        // Before strict mode: unrecognized names get the default certificate.
+        assert!(resolver.select(Some("unknown.test")).is_some());
+        assert!(resolver.select(None).is_some());
+
+        resolver.set_strict(true);
+
+        // Known name still works.
+        assert!(resolver.select(Some("known.test")).is_some());
+        // Unrecognized name and absent SNI are now rejected.
+        assert!(resolver.select(Some("unknown.test")).is_none());
+        assert!(resolver.select(None).is_none());
     }
 
     #[test]

@@ -171,6 +171,7 @@ pub(crate) async fn execute(cli: &Cli, command: Command) -> Result<(), String> {
         Command::Reload => reload(cli, &client).await,
         Command::Upgrade => upgrade(cli, &client).await,
         Command::Status { json } => status(&client, json).await,
+        Command::Health => health(&client).await,
         Command::Top { interval, count } => crate::top::run(&client, interval, count).await,
         Command::Validate | Command::Policies => unreachable!("handled above"),
         Command::Cert(CertCommand::List { json }) => cert_list(&client, json).await,
@@ -271,6 +272,17 @@ async fn upgrade(cli: &Cli, client: &AdminClient) -> Result<(), String> {
     Err(format!(
         "the new process did not take over, {old} keeps serving: see its log"
     ))
+}
+
+async fn health(client: &AdminClient) -> Result<(), String> {
+    match client.get_text("/healthz").await {
+        Ok(_) => {
+            println!("ok");
+            Ok(())
+        }
+        Err(ClientError::Unreachable(_)) => Err("daemon is not running".to_string()),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 async fn status(client: &AdminClient, raw: bool) -> Result<(), String> {
