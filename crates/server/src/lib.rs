@@ -42,6 +42,7 @@ mod master;
 mod metrics;
 mod ocsp;
 mod oidc;
+mod packet_info;
 mod per_core;
 mod proxy_protocol;
 mod registry;

@@ -235,8 +235,8 @@ impl Registry {
     }
 
     /// Seeds the DNS driven pools with the members of the same pools in
-    /// `previous` and keeps the drain and maintenance states of the members,
-    /// see [`Pool::inherit_dynamic`] and [`Pool::inherit_states`].
+    /// `previous` and keeps the health, counters and operator states of the
+    /// members, see [`Pool::inherit_dynamic`] and [`Pool::inherit_states`].
     pub(crate) fn inherit(&self, previous: &Registry) {
         for (name, group) in &self.groups {
             if let Some(old) = previous.groups.get(name) {

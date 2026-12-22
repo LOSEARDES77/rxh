@@ -723,6 +723,16 @@ impl Config {
                          supported for udp servers, datagrams are sent unencrypted"
                     ));
                 }
+                if group.health.as_ref().is_some_and(|health| {
+                    let connects = health.uri.is_none() && !health.grpc;
+                    connects && health.port.is_none() && health.upstream.is_none()
+                }) {
+                    return invalid(format!(
+                        "{label}: the health check of the pool is a TCP connection to the \
+                         port of its udp backends; set health.port to a TCP port of theirs \
+                         (the same number if they listen there too, like DNS servers)"
+                    ));
+                }
             }
 
             if server.protocol == Protocol::Udp && server.tls.is_some() {
@@ -4186,7 +4196,7 @@ impl FromStr for Policy {
 
 /// Active health checks. With `uri` set the check is an HTTP request,
 /// otherwise it is a plain TCP connect.
-#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveHealth {
     /// Path and query requested by HTTP checks (Caddy `health_uri`).
@@ -7409,6 +7419,34 @@ mod tests {
         }
         udp("\"10.0.0.1:53\"", "").unwrap();
         udp("\"@dns\"", "[upstream.dns]\nbackends = [\"10.0.0.1:53\"]").unwrap();
+    }
+
+    #[test]
+    fn udp_servers_need_a_tcp_port_for_connect_checks() {
+        let pool = |health: &str| {
+            format!("[upstream.dns]\nbackends = [\"10.0.0.1:53\"]\nhealth = {{ {health} }}\n")
+        };
+        let server = |protocol: &str, forward: &str| {
+            format!(
+                "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"{protocol}\"\n\
+                 forward = {forward}\n"
+            )
+        };
+        let udp = server("udp", "\"@dns\"");
+        let inline = "{ backends = [\"10.0.0.1:53\"], health = { interval = \"1s\" } }";
+        for text in [pool("interval = \"1s\"") + &udp, server("udp", inline)] {
+            let err = Config::from_toml(&text).unwrap_err().to_string();
+            assert!(err.contains("set health.port"), "{err}");
+        }
+        for health in [
+            "port = 53",
+            "upstream = \"10.0.0.9:80\"",
+            "uri = \"/up\"",
+            "grpc = true",
+        ] {
+            Config::from_toml(&(pool(health) + &udp)).expect(health);
+        }
+        Config::from_toml(&(pool("") + &server("tcp", "\"@dns\""))).expect("a tcp server");
     }
 
     #[test]

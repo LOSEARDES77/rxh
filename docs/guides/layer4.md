@@ -66,8 +66,9 @@ ip_allow = ["10.0.0.0/8"]      # only the private network
 ## Balancing UDP
 
 `protocol = "udp"` keeps one session per client address: datagrams of a
-client go to the same backend, and the replies come back through RXH. A
-session ends after `udp_idle_timeout` without traffic.
+client go to the same backend, and the replies come back through RXH, from
+the address the client used. A session ends after `udp_idle_timeout` without
+traffic, and moves when its backend is unhealthy or removed.
 
 ```toml
 [[server]]

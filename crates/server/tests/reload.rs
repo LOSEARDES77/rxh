@@ -241,3 +241,68 @@ async fn udp_servers_come_go_and_move_between_overlapping_addresses() {
         assert!(thief.bind(&v4.into()).is_err(), "{runtime}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_keeps_the_health_and_counters_of_unchanged_backends() {
+    let (bad, good) = (util::status_backend(503).await, util::backend("good").await);
+    for runtime in RUNTIMES {
+        let (admin, passive, breaker) = (free_address(), free_address(), free_address());
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("rxh.toml");
+        let config = |fail_duration: &str| {
+            let pool = |name: &str, listen: SocketAddr, options: &str| {
+                format!(
+                    "[upstream.{name}]\npolicy = \"first\"\nbackends = [\"{bad}\", \"{good}\"]\n\
+                     {options}\n[[server]]\nlisten = \"{listen}\"\nforward = \"@{name}\"\n"
+                )
+            };
+            format!(
+                "runtime = \"{runtime}\"\n[admin]\nlisten = \"{admin}\"\n{}{}",
+                pool(
+                    "passive",
+                    passive,
+                    &format!(
+                        "passive = {{ fail_duration = \"{fail_duration}\", \
+                         unhealthy_status = [\"5xx\"] }}"
+                    )
+                ),
+                pool(
+                    "breaker",
+                    breaker,
+                    "circuit_breaker = { error_ratio = 0.5, min_requests = 1, \
+                     open_duration = \"1h\" }"
+                )
+            )
+        };
+        fs::write(&path, config("1h")).expect("write");
+        let _daemon = start(&path, admin).await;
+        // The first request takes the first backend out.
+        for address in [passive, breaker] {
+            assert_eq!(util::get(address, "/").await.0, 503);
+            assert_eq!(body_of(address).await, "good");
+        }
+
+        let (status, json) = reload(&path, admin, &config("1h")).await;
+
+        assert_eq!(status, StatusCode::OK, "{runtime}: {json}");
+        for (name, address) in [("passive", passive), ("breaker", breaker)] {
+            assert_eq!(body_of(address).await, "good", "{runtime}: {name}");
+            let (_, pool) = get(admin, &format!("/pools/{name}")).await;
+            let [first, second] = [&pool["upstreams"][0], &pool["upstreams"][1]];
+            assert_eq!(first["healthy"], false, "{runtime}: {pool}");
+            assert_eq!(first["total_requests"], 1, "{runtime}: {pool}");
+            assert_eq!(second["total_requests"], 2, "{runtime}: {pool}");
+        }
+
+        // Another way to judge the backends: they start afresh in that pool,
+        // and stay as they were in the other one.
+        let (status, json) = reload(&path, admin, &config("2h")).await;
+        assert_eq!(status, StatusCode::OK, "{runtime}: {json}");
+        let healthy = async |name: &str| {
+            let (_, pool) = get(admin, &format!("/pools/{name}")).await;
+            pool["upstreams"][0]["healthy"].clone()
+        };
+        assert_eq!(healthy("passive").await, true, "{runtime}");
+        assert_eq!(healthy("breaker").await, false, "{runtime}");
+    }
+}

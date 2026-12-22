@@ -37,8 +37,10 @@ use crate::l4match::{self, Detected, L4Matcher, Rewind};
 use crate::log::{ListenerLog, Logger};
 use crate::master::Listeners;
 use crate::ocsp;
+use crate::packet_info;
 use crate::proxy_protocol;
 use crate::registry::Registry;
+use crate::stream;
 use crate::systemd;
 use crate::tcp;
 use crate::timeout::{Stamp, Unsent, Watched};
@@ -792,6 +794,7 @@ fn bind_udp_or_reuse(address: SocketAddr, previous: Option<&Listeners>) -> io::R
     } else {
         std::net::UdpSocket::bind(address).map_err(|err| listen_error(address, err))?
     };
+    packet_info::enable(&socket)?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket)
 }
@@ -930,6 +933,7 @@ async fn accept_loop(
             .expect("the semaphore is never closed");
 
         let _ = stream.set_nodelay(true);
+        stream::keep_alive(&stream);
         let local = stream.local_addr().unwrap_or(peer);
         connections.spawn(handle_connection(
             stream,

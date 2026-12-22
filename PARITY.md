@@ -78,7 +78,7 @@ Caddy references: [`reverse_proxy`](https://caddyserver.com/docs/caddyfile/direc
 | `health_request_body` | `request_body` | ✅ | `{env.NAME}` and `{file.PATH}` are replaced when the configuration loads, like in every string value. |
 | `health_headers` | `headers` | ✅ | |
 | `health_follow_redirects` | `follow_redirects` | 🟡 | Follows the path of `Location` on the same target. |
-| TCP connect checks | `health` without `uri` | ➕ | For TCP/UDP pools and non-HTTP backends. |
+| TCP connect checks | `health` without `uri` | ➕ | For TCP/UDP pools and non-HTTP backends. UDP pools need `port`. |
 | `healthy` / `unhealthy` events | log lines, `hooks` (`command`, `webhook`) | ✅ | Per pool. Command gets `RXH_*` variables, webhook a JSON `POST`. Active checks only. |
 
 ## Passive health checks
@@ -145,9 +145,9 @@ Caddy references: [`reverse_proxy`](https://caddyserver.com/docs/caddyfile/direc
 
 | caddy-l4 | RXH | Status | Notes |
 |---|---|---|---|
-| TCP proxy | `protocol = "tcp"` | ✅ | |
+| TCP proxy | `protocol = "tcp"` | ✅ | Half-close, resets passed on, keepalive always on. |
 | Server timeouts | `read_header_timeout`, `read_body_timeout`, `send_timeout`, `idle_timeout`, `stream_timeout` | ✅ | `read_body_timeout` and `send_timeout` default to 60s and measure time without progress, like Nginx `client_body_timeout` and `send_timeout`; Caddy's `read_body` and `write` limit the total time. `read_header_timeout` defaults to 30s and also bounds the TLS handshake (10s when unset) and the first request of a connection, HTTP/2 included; the others are unset by default. `idle_timeout` also closes idle `tcp` connections. |
-| UDP proxy | `protocol = "udp"` | ✅ | Per client sessions, `udp_idle_timeout`. Reloads and upgrades keep the socket; sessions start again. |
+| UDP proxy | `protocol = "udp"` | ✅ | Per client sessions, `udp_idle_timeout`. Reloads and upgrades keep the socket; sessions start again. Answers from the address the client used on wildcard listeners (Linux); sessions move off lost backends. |
 | TLS termination | `tls` on a `tcp` server | ✅ | |
 | PROXY protocol to upstreams | `proxy_protocol = "v1"` or `"v2"` | ✅ | Before the TLS handshake of TLS backends. |
 | Load balancing and health checks | same pools as HTTP | ✅ | Active TCP checks, passive dial failures. |
@@ -162,7 +162,7 @@ Caddy references: [`reverse_proxy`](https://caddyserver.com/docs/caddyfile/direc
 | `caddy run` | `rxh run` (or plain `rxh`) | ✅ | `runtime = "per_core"` runs one single-threaded runtime per CPU with `SO_REUSEPORT` listeners instead of the shared work-stealing one (Caddy has the Go scheduler only). |
 | `caddy start` | `rxh start` | ✅ | Unix only, PID file and log file, in `/run/rxh` or `$XDG_RUNTIME_DIR/rxh` by default. The PID file is locked: a second `rxh start` with the same file fails. |
 | `caddy stop` | `rxh stop` | ✅ | Admin API, falls back to the PID file. |
-| `caddy reload` | `rxh reload`, `SIGHUP` | ✅ | Zero downtime: sockets that stay are handed over (TCP and UDP), new ones are bound first; an invalid file or a busy port keeps the running config. |
+| `caddy reload` | `rxh reload`, `SIGHUP` | ✅ | Zero downtime: sockets that stay are handed over (TCP and UDP), new ones are bound first; an invalid file or a busy port keeps the running config. Health and counters are kept for unchanged backends. |
 | `caddy upgrade` | `rxh upgrade`, `SIGUSR2`, `POST /upgrade` | 🟡 | Linux only. Replaces the running process with the binary on disk without closing a listening socket, like Nginx's `USR2`: the new process inherits the TCP, UDP and admin sockets, reports when it serves, and the old one drains and exits (Caddy restarts through its service manager, closing the sockets). A new process that fails leaves the old one running. Does not download the binary (install it first). Starts from the configuration file: runtime only state (admin API changes, drain states, counters, rate limit and sticky tables) is not carried over; with `[cluster]` the new process gets the rate limit tokens the peers take from then on. The `[cluster]` UDP port is bound with `SO_REUSEPORT`, so both processes hold it while they overlap. |
 | `caddy validate` | `rxh validate` | ✅ | Also warns about deprecated keys and values, with their replacement ([migration](docs/migration.md)). Also reports missing files, routes that never match or are hidden, and unused pools; `--skip-files`. |
 | `caddy fmt` | `rxh fmt [--check] [FILE...]` | ✅ | Rewrites in place by default (Caddy prints unless `--overwrite`); `--check` lists unformatted files and fails, like `caddy fmt --diff` in CI but without the diff. Whitespace only, comments kept; arrays and inline tables kept as written. |

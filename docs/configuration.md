@@ -3224,12 +3224,12 @@ without either, a TCP connect.
 
 | Key | Default | Description |
 |---|---|---|
-| `uri` | | Path and query to request. |
+| `uri` | | Path and query to request. Over HTTP/1.1, or over HTTP/2 to the backends of an `h2c` pool. A check sent elsewhere with `port` or `upstream` uses HTTP/1.1, or HTTP/2 if both ends agree on it in the TLS handshake. |
 | `grpc` | `false` | Call `grpc.health.v1.Health/Check` over HTTP/2 (TLS when the pool uses it, which then needs `h2c = true`). The backend passes while it answers `SERVING`; `NOT_SERVING`, an error status such as `UNIMPLEMENTED` or no gRPC answer fail it. `headers` are sent as metadata. Cannot be combined with `uri` or `body`. |
 | `grpc_service` | | Service name of gRPC checks. Unset asks for the server as a whole. |
-| `port` | backend port | Check this port on the backend host. |
+| `port` | backend port | Check this port on the backend host. A pool that a `udp` server uses needs it (or `upstream`, `uri` or `grpc`): the plain check is a TCP connection. |
 | `upstream` | | Check this fixed `host:port` for every backend. |
-| `interval` | `"30s"` | Time between checks, above `0s`. |
+| `interval` | `"30s"` | Time between the checks of a backend, above `0s`. Each backend has its own schedule: one that hangs is checked again once its check timed out, and delays no other one. |
 | `timeout` | `"5s"` | Limit for one check, above `0s`. |
 | `passes` | `1` | Consecutive passes to mark a backend healthy. |
 | `fails` | `1` | Consecutive failures to mark a backend unhealthy. |
@@ -3238,8 +3238,22 @@ without either, a TCP connect.
 | `body` | | Regular expression the body must match. |
 | `headers` | `{}` | Extra request headers, for example `{ Host = "api.internal" }`. |
 | `request_body` | | Request body. |
-| `follow_redirects` | `false` | Follow redirects instead of failing on them. |
+| `follow_redirects` | `false` | Follow redirects instead of failing on them. A `Location` can be relative; a host in it is ignored, the check stays on the backend. |
 | `hooks` | | Command and webhook for health events. Table, see below. |
+
+The backends of a DNS service that listens on UDP and TCP, checked with a
+TCP connection:
+
+```toml
+[upstream.dns]
+backends = ["10.0.0.1:53", "10.0.0.2:53"]
+health = { port = 53, interval = "5s" }
+
+[[server]]
+listen = "0.0.0.0:53"
+protocol = "udp"
+forward = "@dns"
+```
 
 #### `[upstream.NAME.health.hooks]`: health event hooks
 
@@ -3538,7 +3552,7 @@ socket, except that `http` servers listing the same address share one socket
 | `read_header_timeout` | `"30s"` (TLS handshake `"10s"`) | Time a client has to send the request headers; slower clients are disconnected (http only). It also bounds the TLS handshake (`http` and `tcp` servers with `tls`) and the time to the first complete request head of a connection, HTTP/2 included, so clients that connect and send nothing are closed too. When unset, request heads get 30 seconds and TLS handshakes 10 seconds. On a listener shared by several http servers, this, `send_timeout` and `idle_timeout` come from the first server. |
 | `read_body_timeout` | `"60s"` | Longest time a client may send nothing of a request body rxh waits for: the client gets `408 Request Timeout`, the backend connection is closed and the backend counts no failure (http only, HTTP/1.1, HTTP/2 and HTTP/3). It is not a limit on the whole upload: every piece received starts it again, and time spent waiting for a slow backend does not count. It is suspended while a response is on its way to the client, so both directions of a stream can stay open, and does not apply to upgraded connections (WebSockets) nor to gRPC calls over HTTP/2 or HTTP/3 to `h2c` pools. `0` is rejected. Example: `read_body_timeout = "20s"`. |
 | `send_timeout` | `"60s"` | Longest time a client may take nothing of a response that is ready for it, like Nginx `send_timeout`: the connection is closed, or only the stream reset over HTTP/2 and HTTP/3 (http only). It is not a limit on the whole response: slow downloads that keep moving and event streams with nothing to send go on. Upgraded connections (WebSockets) have none. See [Clients that stop reading](#clients-that-stop-reading). `0` is rejected. Example: `send_timeout = "2m"`. |
-| `idle_timeout` | `"5m"` (http), unset (tcp) | Keep-alive HTTP connections without traffic and without requests in flight for this long are closed, HTTP/1 and HTTP/2 alike; for HTTP/3, connections without requests in flight, see [HTTP/3](#http3). For `tcp`, a connection with no traffic in either direction for this long is closed; unset, it never is. |
+| `idle_timeout` | `"5m"` (http), unset (tcp) | Keep-alive HTTP connections without traffic and without requests in flight for this long are closed, HTTP/1 and HTTP/2 alike; for HTTP/3, connections without requests in flight, see [HTTP/3](#http3). For `tcp`, a connection with no traffic in either direction for this long is closed; unset, it stays open while both ends are there, see [How `tcp` connections end](#how-tcp-connections-end). |
 | `stream_timeout` | unset | Maximum lifetime of upgraded HTTP tunnels (WebSockets) and of `tcp` connections. |
 | `stream_close_delay` | unset | Upgraded HTTP tunnels (WebSockets) are closed this long after the listener stops, on a reload that replaces it or on shutdown; `"0s"` closes them at once, like Caddy's default. Spreading the reconnects of many clients over the delay avoids a thundering herd. Unset keeps tunnels open across reloads until either side ends them. `rxh stop` and `rxh upgrade` wait for the delay, for `grace_period` at most if that is set; with neither key, tunnels end with the process. Example: `stream_close_delay = "5m"` (http only). |
 | `udp_idle_timeout` | `"60s"` | Idle time after which a UDP client session ends (udp only), above `0s`. |
@@ -3556,7 +3570,7 @@ backends without upstream TLS. Bytes read ahead for `match` or
 `proxy_protocol_in` are forwarded first. Every other case (TLS termination,
 TLS to the backends, `unix/` backends, other operating systems) copies
 through a buffer, with the same behaviour: timeouts, byte counts in the
-access log and half-closed connections work alike. There is no key to set:
+access log, half-closed connections and resets work alike. There is no key to set:
 
 ```toml
 # Spliced on Linux: plain TCP on both sides.
@@ -3565,6 +3579,38 @@ listen = "0.0.0.0:5432"
 protocol = "tcp"
 forward = "10.0.0.5:5432"
 ```
+
+### How `tcp` connections end
+
+- Each direction ends on its own: a client or a backend that is done sending
+  can still receive.
+- When one side is gone, what it had sent still reaches the other. A backend
+  that answers and closes in the middle of an upload gets its answer through:
+  the rest of the upload is read away until the client has it.
+- The other side then sees the same ending. End of file stays end of file, and
+  a reset becomes a reset, so a truncated response does not look complete. On
+  systems other than Linux, and with `unix//` backends, whose sockets have no
+  reset to send, a reset can arrive as an end of file.
+- A client that keeps sending after that is cut after 30 seconds, and one that
+  takes nothing of what is left for it after 10.
+- Every TCP connection, to clients and to backends, has the keepalive of the
+  kernel on: after a minute without traffic it is probed every 15 seconds, and
+  a peer that vanished without closing is dropped after about three minutes.
+  A peer that is there but silent stays connected; use `idle_timeout` to close
+  those.
+
+### How `udp` sessions work
+
+- Each client address gets a session with one backend until `udp_idle_timeout`
+  passes without a datagram. On a wildcard address (`0.0.0.0`, `[::]`) a client
+  has one session per address of the machine it sends to, and on Linux the
+  answers leave from that address.
+- A session leaves a backend that is unhealthy, removed or in `maintenance`: the
+  next datagram of the client opens one with another backend. A backend that
+  only drains keeps its sessions.
+- The name of a backend is resolved when a session opens, within
+  `dial_timeout`. Only that client waits: up to 16 of its datagrams (64 KB) are
+  kept meanwhile and sent in order.
 
 ### Clients that stop reading
 
@@ -4953,6 +4999,17 @@ drains. Open connections never delay the new configuration.
 If the new file is invalid or one of its addresses cannot be bound (a port
 another process uses), the reload fails at once and nothing changes: the
 running configuration keeps serving, with the backends added or removed live.
+
+Backends keep their state across a reload: active and passive health, circuit
+breaker, slow start, counters (the Prometheus ones included), requests in
+flight and the `drain` or `maintenance` state. This takes the same address and
+weight in the pool of the same name, and a pool that judges its backends as
+before: a change of `health`, `passive`, `circuit_breaker`, `slow_start`,
+`max_connections`, `tls`, `h2c`, `dial_timeout`, `response_header_timeout`,
+`read_timeout`, `write_timeout` or of the `cookie` secret starts its backends
+afresh, healthy and with counters at 0, with only the `drain` or `maintenance`
+state kept. Other changes, such as `policy` or `retries`, do not. A restart and
+`rxh upgrade` start everything afresh.
 
 The sessions of `udp` servers do not outlive a reload, even when nothing
 changed for their server. The next datagram of a client opens a new session

@@ -263,7 +263,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
   counting a failure.
 - **Done when:** tests with GET and POST against a backend that sends `GOAWAY`.
 
-### [ ] T16. UDP replies leave from the wrong address `[run]`
+### [x] T16. UDP replies leave from the wrong address `[run]`
 
 - **Problem:** with `listen = "0.0.0.0:PORT"`, a request to `127.0.0.2` is answered
   from `127.0.0.1`. Connected clients (DNS, WireGuard, games) drop the reply. It
@@ -393,7 +393,7 @@ in this order:
       `<script src="app.js">` asks for `/files/app.js`. `files.rs`, `transfer`.
       Answer `308` to the path with `/`, keep the query, and never produce a
       `//host` location.
-- [ ] **T31. Reload forgets health and counters.** `[run]` `Registry::inherit`
+- [x] **T31. Reload forgets health and counters.** `[run]` `Registry::inherit`
       copies the drain state but not passive failures or counters. An ejected
       backend comes back on every reload, and Prometheus counters restart. Check
       the circuit breaker and active health too. Carry them over for unchanged
@@ -404,29 +404,29 @@ in this order:
 - [x] **T33. The backend's HTTP version leaks to the client.** `[run]` A backend
       that answers `HTTP/1.0` makes RXH answer `HTTP/1.0` to an HTTP/1.1 client,
       losing chunked encoding. Set the version in `prepare_response`, after `Via`.
-- [ ] **T34. UDP sessions stay on dead backends.** `[run]` for unhealthy, `[audit]`
+- [x] **T34. UDP sessions stay on dead backends.** `[run]` for unhealthy, `[audit]`
       for removed. `udp.rs:92` reuses the session without checking. Move the
       session unless the backend is only draining. `[code]` `udp.rs:114` resolves
       DNS inside the receive loop and can stall every client: fix it here.
 - [x] **T35. `read_timeout` cuts active uploads.** `[run]` `timeout.rs:91` and
       `tcp.rs:123` ignore progress in the other direction. Do with T06.
-- [ ] **T36. Early TCP answers are lost.** `[run]` When the backend answers and
+- [x] **T36. Early TCP answers are lost.** `[run]` When the backend answers and
       closes during an upload, the client got 0 bytes in about 4 of 10 tries, and
       long responses were cut but ended as if complete. `tcp.rs:120`: `try_join!`
       cancels the other direction. Drain it, and pass a reset on as a reset.
 - [x] **T37. Clients that stop reading are never cut.** `[run]` No write limit
       towards the client (`server.rs:1173`). Add a `send_timeout` key.
-- [ ] **T38. No TCP keepalive.** `[run]` No socket sets `SO_KEEPALIVE`, and `tcp`
+- [x] **T38. No TCP keepalive.** `[run]` No socket sets `SO_KEEPALIVE`, and `tcp`
       servers have no `idle_timeout` by default, so vanished clients hold
       connections forever `[code]`. Enable it on accepted and dialed sockets.
-- [ ] **T39. Health checks.** Four problems in `health.rs`, one agent:
-  - [ ] `[run]` `:140` `health.uri` on an `h2c` pool speaks HTTP/1.1, so an
+- [x] **T39. Health checks.** Four problems in `health.rs`, one agent:
+  - [x] `[run]` `:140` `health.uri` on an `h2c` pool speaks HTTP/1.1, so an
         HTTP/2-only backend is always down.
-  - [ ] `[run]` `:49` One hung backend delays the checks of the whole pool (4s
+  - [x] `[run]` `:49` One hung backend delays the checks of the whole pool (4s
         between checks instead of 0.3s).
-  - [ ] `[run]` `:106` `health` without `uri` on a UDP pool tries TCP and takes the
+  - [x] `[run]` `:106` `health` without `uri` on a UDP pool tries TCP and takes the
         service down. Reject it in validation, or require `port`.
-  - [ ] `[run]` `:177` A relative `Location` fails with `follow_redirects`.
+  - [x] `[run]` `:177` A relative `Location` fails with `follow_redirects`.
 - [x] **T40. `rxh validate` accepts configurations that cannot work.** `[run]` All
       of these say `OK`:
   - errors: certificate or key file missing, `uri = "api"` without `/` (never

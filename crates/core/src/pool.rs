@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
@@ -388,8 +388,9 @@ pub struct Upstream {
     ramp: Option<Ramp>,
     /// Requests in flight allowed at once, `0` for no limit.
     max_connections: usize,
-    /// Wakes the queue of the pool when this backend can take a request.
-    released: Arc<Notify>,
+    /// Wake the queues of its pool when this backend can take a request:
+    /// after a reload also that of the pool in the new configuration.
+    released: RwLock<Vec<Weak<Notify>>>,
     /// [`BackendState`] as its discriminant.
     state: AtomicU8,
 }
@@ -428,7 +429,7 @@ impl Upstream {
             breaker: breaker.map(Breaker::new),
             ramp: slow_start.map(Ramp::new),
             max_connections,
-            released,
+            released: RwLock::new(vec![Arc::downgrade(&released)]),
             state: AtomicU8::new(BackendState::Ready as u8),
         }
     }
@@ -485,7 +486,7 @@ impl Upstream {
         let before = BackendState::from_u8(self.state.swap(state as u8, Ordering::Relaxed));
         if state == BackendState::Ready && before != BackendState::Ready {
             self.start_ramp();
-            self.released.notify_waiters();
+            self.wake_queues(Notify::notify_waiters);
         }
     }
 
@@ -505,6 +506,17 @@ impl Upstream {
     /// False when slow start turns away this request.
     fn ramp_admits(&self) -> bool {
         self.ramp.as_ref().is_none_or(Ramp::admits)
+    }
+
+    fn wake_queues(&self, wake: impl Fn(&Notify)) {
+        // Requests only wait for backends with a limit.
+        if self.max_connections == 0 {
+            return;
+        }
+        let queues = self.released.read().unwrap_or_else(PoisonError::into_inner);
+        for queue in queues.iter().filter_map(Weak::upgrade) {
+            wake(&queue);
+        }
     }
 
     fn at_max_connections(&self) -> bool {
@@ -721,7 +733,7 @@ impl Upstream {
             if !healthy && streak >= passes {
                 self.checked_healthy.store(true, Ordering::Relaxed);
                 self.start_ramp();
-                self.released.notify_waiters();
+                self.wake_queues(Notify::notify_waiters);
                 return Some(true);
             }
         } else {
@@ -793,9 +805,7 @@ impl RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
-        if self.0.max_connections > 0 {
-            self.0.released.notify_one();
-        }
+        self.0.wake_queues(Notify::notify_one);
     }
 }
 
@@ -1117,14 +1127,7 @@ impl Pool {
         if same(self).is_none() || same(self) != same(previous) {
             return;
         }
-        // Passive and breaker settings and cookie values are baked into each member: share
-        // the old ones only when they still apply, otherwise rebuild them.
-        let cookie_secret = |pool: &Pool| pool.settings.cookie_secret().map(str::to_owned);
-        let reusable = self.settings.passive == previous.settings.passive
-            && self.settings.circuit_breaker == previous.settings.circuit_breaker
-            && self.settings.slow_start == previous.settings.slow_start
-            && cookie_secret(self) == cookie_secret(previous);
-
+        let reusable = self.judges_like(previous);
         let mut guard = self.members.write().unwrap_or_else(PoisonError::into_inner);
         let mut upstreams = guard.upstreams.clone();
         let https = self.dynamic_https(&upstreams);
@@ -1134,7 +1137,7 @@ impl Pool {
                 continue;
             }
             if reusable && address == upstream.address {
-                upstreams.push(Arc::clone(upstream));
+                upstreams.push(self.share(upstream));
             } else {
                 let mut rebuilt = self.make_upstream(Backend {
                     address,
@@ -1147,18 +1150,86 @@ impl Pool {
         *guard = Arc::new(Members::new(upstreams, self.settings.hash_type));
     }
 
-    /// Copies the operator state of the members of `previous`, the same pool
-    /// in the generation being replaced, to the members with the same
-    /// address, so a reload does not put drained backends back to work.
+    /// Whether the members of `previous` are judged by the same settings as
+    /// those of this pool: what they are built with, how they are checked and
+    /// how they are connected to. Only then their health and counters mean the
+    /// same here. The other settings decide where requests go, not how a
+    /// backend does.
+    fn judges_like(&self, previous: &Pool) -> bool {
+        let (new, old) = (&self.settings, &previous.settings);
+        new.cookie_secret() == old.cookie_secret()
+            && new.max_connections == old.max_connections
+            && new.slow_start == old.slow_start
+            && new.health == old.health
+            && new.passive == old.passive
+            && new.circuit_breaker == old.circuit_breaker
+            && new.tls == old.tls
+            && new.h2c == old.h2c
+            && new.dial_timeout == old.dial_timeout
+            && new.response_header_timeout == old.response_header_timeout
+            && new.read_timeout == old.read_timeout
+            && new.write_timeout == old.write_timeout
+    }
+
+    /// Takes over the members of `previous`, the same pool in the generation
+    /// being replaced, so a reload does not put failing or drained backends
+    /// back to work nor start their counters again.
+    ///
+    /// A member with the same address and weight, in a pool that judges it
+    /// by the same settings, stays the same [`Upstream`]: both generations
+    /// share its active and passive health, circuit breaker, slow start,
+    /// counters, requests in flight and operator state while the old one
+    /// drains. One that changed starts afresh and only keeps the operator
+    /// state.
     pub fn inherit_states(&self, previous: &Pool) {
-        let members = self.members();
-        for old in &previous.members().upstreams {
-            if let Some(upstream) = members.upstreams.iter().find(|u| u.address == old.address) {
-                upstream
-                    .state
-                    .store(old.state.load(Ordering::Relaxed), Ordering::Relaxed);
+        let same = self.judges_like(previous);
+        let old_members = previous.members();
+        let mut guard = self.members.write().unwrap_or_else(PoisonError::into_inner);
+        let mut upstreams = guard.upstreams.clone();
+        for new in &mut upstreams {
+            let old = old_members
+                .upstreams
+                .iter()
+                .find(|old| old.address == new.address);
+            let Some(old) = old else {
+                continue;
+            };
+            if same && old.weight == new.weight && old.dynamic == new.dynamic {
+                *new = self.share(old);
+            } else {
+                new.state.store(old.state() as u8, Ordering::Relaxed);
             }
         }
+        *guard = Arc::new(Members::new(upstreams, self.settings.hash_type));
+    }
+
+    /// `upstream`, a member of the pool this one replaces, as a member of
+    /// this one too.
+    fn share(&self, upstream: &Arc<Upstream>) -> Arc<Upstream> {
+        let queue = Arc::downgrade(&self.released);
+        let mut queues = upstream
+            .released
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        queues.retain(|other| other.strong_count() > 0 && !other.ptr_eq(&queue));
+        queues.push(queue);
+        Arc::clone(upstream)
+    }
+
+    /// Whether sessions already open to `upstream` may stay there: it is
+    /// still a member and healthy, and at most draining. A backend that is
+    /// full keeps its sessions, they are what fills it.
+    #[must_use]
+    pub fn keeps_sessions(&self, upstream: &Upstream) -> bool {
+        let members = self.members();
+        // By address: a DNS refresh that changes a weight replaces the member.
+        let member = members
+            .upstreams
+            .iter()
+            .find(|member| member.address == upstream.address);
+        member.is_some_and(|member| {
+            member.state() != BackendState::Maintenance && member.is_healthy()
+        })
     }
 
     /// Sets the operator state of the member at `address`. Returns false if it
@@ -2574,6 +2645,85 @@ mod tests {
         new.inherit_states(&old);
         assert_eq!(new.upstreams()[0].state(), BackendState::Drain);
         assert_eq!(new.upstreams()[1].state(), BackendState::Ready);
+    }
+
+    #[test]
+    fn reload_keeps_the_state_of_unchanged_members_only() {
+        let config = |text: &str| -> UpstreamGroup { toml::from_str(text).unwrap() };
+        let base = "backends = [\"a:1\", \"b:1\"]\nqueue_size = 5\n";
+        let judged = "passive = { fail_duration = \"1h\" }\n\
+                      circuit_breaker = { error_ratio = 0.5, min_requests = 1 }\n\
+                      health = { interval = \"1m\" }\nmax_connections = 2\n";
+        let old = Pool::new("t", &config(&format!("{base}{judged}"))).unwrap();
+        let ejected = Arc::clone(&old.upstreams()[0]);
+        let in_flight = ejected.start_request();
+        ejected.record_failure();
+        ejected.record_check(false, 1, 1);
+        old.set_state("b:1", BackendState::Drain);
+        let reloaded = |text: &str| {
+            let new = Pool::new("t", &config(text)).unwrap();
+            new.inherit_states(&old);
+            new
+        };
+
+        // Where requests go is not how a backend does.
+        for extra in ["", "policy = \"least_conn\"\nretries = 3\n"] {
+            let new = reloaded(&format!("{base}{judged}{extra}"));
+            let [a, b] = &new.upstreams()[..] else {
+                panic!("two members");
+            };
+            assert!(!a.is_healthy());
+            assert_eq!(a.circuit(), Some(CircuitState::Open));
+            assert_eq!(
+                (a.total_requests(), a.total_failures(), a.fails()),
+                (1, 1, 1)
+            );
+            assert_eq!(a.active_requests(), 1);
+            assert_eq!(b.state(), BackendState::Drain);
+        }
+
+        // Another weight, health check, limit or way to connect: afresh, but
+        // for what the operator set.
+        for text in [
+            format!("{judged}backends = [{{ address = \"a:1\", weight = 2 }}, \"b:1\"]\n"),
+            format!("{base}{}", judged.replace("1m", "2m")),
+            format!("{base}{}", judged.replace("1h", "2h")),
+            format!("{base}{}", judged.replace("0.5", "0.6")),
+            format!("{base}{}", judged.replace("= 2", "= 3")),
+            format!("{base}{judged}dial_timeout = \"1s\"\n"),
+            format!("{base}{judged}tls = {{ insecure_skip_verify = true }}\n"),
+            base.to_owned(),
+        ] {
+            let new = reloaded(&text);
+            let [a, b] = &new.upstreams()[..] else {
+                panic!("two members");
+            };
+            assert!(a.is_healthy(), "{text}");
+            assert_eq!((a.total_requests(), a.active_requests()), (0, 0), "{text}");
+            assert_eq!(b.state(), BackendState::Drain, "{text}");
+        }
+        drop(in_flight);
+    }
+
+    #[tokio::test]
+    async fn requests_of_the_old_generation_make_room_in_the_queue_of_the_new_one() {
+        let mut settings = group(Policy::RoundRobin, &[("a:1", 1)]);
+        settings.max_connections = 1;
+        settings.queue_size = 1;
+        let old = Pool::new("t", &settings).unwrap();
+        let (_, guard) = old.try_acquire(&context()).unwrap();
+        let new = Pool::new("t", &settings).unwrap();
+        new.inherit_states(&old);
+        assert!(new.try_acquire(&context()).is_none(), "the backend is full");
+
+        let context = context();
+        let mut queued = std::pin::pin!(new.acquire(&context));
+        let short = Duration::from_millis(20);
+        assert!(tokio::time::timeout(short, &mut queued).await.is_err());
+        drop(guard);
+        let long = Duration::from_secs(5);
+        let acquired = tokio::time::timeout(long, queued).await;
+        assert!(acquired.expect("the release wakes the queue").is_some());
     }
 
     #[test]

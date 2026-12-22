@@ -264,8 +264,9 @@ impl Cluster {
         }
         drop(limiters);
 
-        // Keyed by the backend itself: a reload makes new ones, which start
-        // counting from zero. The weak reference keeps the address from being
+        // Keyed by the backend itself: a reload makes new ones of those that
+        // changed, which start counting from zero, and shares the others
+        // between both configurations. The weak reference keeps the address from being
         // reused by another backend.
         let mut counted = HashMap::new();
         for registry in self.registries() {
@@ -273,6 +274,9 @@ impl Cluster {
                 for upstream in group.pool.upstreams() {
                     let total = upstream.passive_failures();
                     let identity = Arc::as_ptr(&upstream) as usize;
+                    if counted.contains_key(&identity) {
+                        continue;
+                    }
                     let before = sent.get(&identity).map_or(0, |(_, total)| *total);
                     if total > before {
                         items.push(Item::Failures {
@@ -310,13 +314,16 @@ impl Cluster {
                     upstream,
                     count,
                 } => {
+                    let mut told: Vec<Arc<Upstream>> = Vec::new();
                     for registry in &registries {
                         let Some(group) = registry.get(&pool) else {
                             continue;
                         };
                         for member in group.pool.upstreams() {
-                            if member.address() == upstream {
+                            let known = told.iter().any(|other| Arc::ptr_eq(other, &member));
+                            if member.address() == upstream && !known {
                                 member.record_peer_failures(count);
+                                told.push(member);
                             }
                         }
                     }
@@ -647,6 +654,24 @@ mod tests {
 
         // What came from a peer is not sent back to it.
         assert!(b.collect(&mut HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_backend_two_generations_share_counts_once() {
+        let a = cluster(SECRET);
+        let (_limiter, old) = instance(&a);
+        let (_other, new) = instance(&a);
+        new.inherit(&old);
+        let upstream = &new.get("web").expect("pool").pool.upstreams()[0];
+        upstream.record_failure();
+
+        let items = a.collect(&mut HashMap::new());
+        let [Item::Failures { count: 1, .. }] = &items[..] else {
+            panic!("one failure, told once: {items:?}");
+        };
+        let before = upstream.fails();
+        a.apply(items);
+        assert_eq!(upstream.fails(), before + 1);
     }
 
     #[test]

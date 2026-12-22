@@ -119,6 +119,13 @@
 
 ### Changed
 
+- A reload keeps the health, circuit breaker, slow start and counters of the
+  backends that did not change.
+- TCP keepalive is on for client and backend connections (after 60 seconds, then
+  every 15), so peers that vanished do not hold them forever.
+- A pool with `health` used by a `udp` server is rejected unless the check has a
+  `port`, `upstream`, `uri` or `grpc`: it connected over TCP to the UDP port and
+  took healthy backends out.
 - `rxh validate` fails on files with a part that can never work, which it
   accepted before. The daemon still loads them.
 - The CLI refuses to send a token to another machine without encryption.
@@ -216,6 +223,14 @@
 
 ### Fixed
 
+- `udp` servers on `0.0.0.0` or `[::]` answer from the address the client used
+  (Linux).
+- UDP sessions leave a backend that is unhealthy, removed or in maintenance, and
+  a slow DNS answer no longer stalls the other clients.
+- `tcp` servers deliver an answer the backend sent during an upload before it
+  closed, and pass a reset on as a reset.
+- Health checks with `uri` speak HTTP/2 to `h2c` pools and follow relative
+  redirects, and a backend that hangs no longer delays the checks of the others.
 - The admin API saves the file a symbolic link points to now, not the one it
   pointed to when the daemon started.
 - `rxh stop` works with a broken configuration file, through the PID file.

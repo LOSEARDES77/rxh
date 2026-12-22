@@ -172,6 +172,10 @@ impl<S: tcp::Client> tcp::Client for Unsent<S> {
     fn has_replay(&self) -> bool {
         self.inner.has_replay()
     }
+
+    fn transport(&self) -> Option<&TcpStream> {
+        self.inner.transport()
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Unsent<S> {
@@ -238,7 +242,7 @@ impl<S: tcp::Client> AsyncWrite for Unsent<S> {
 
 /// Bytes written to `socket` that the peer has not acknowledged yet.
 #[cfg(target_os = "linux")]
-fn unacknowledged(socket: &TcpStream) -> Option<usize> {
+pub(crate) fn unacknowledged(socket: &TcpStream) -> Option<usize> {
     use std::os::fd::AsRawFd;
 
     let mut bytes: libc::c_int = 0;
@@ -250,7 +254,7 @@ fn unacknowledged(socket: &TcpStream) -> Option<usize> {
 
 /// Unknown: only room in the socket counts as progress.
 #[cfg(not(target_os = "linux"))]
-fn unacknowledged(_socket: &TcpStream) -> Option<usize> {
+pub(crate) fn unacknowledged(_socket: &TcpStream) -> Option<usize> {
     None
 }
 
@@ -334,11 +338,6 @@ pub(crate) struct Watched<S> {
 impl<S> Watched<S> {
     pub(crate) fn new(inner: S, stamp: Arc<Stamp>) -> Self {
         Self { inner, stamp }
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn get_ref(&self) -> &S {
-        &self.inner
     }
 }
 

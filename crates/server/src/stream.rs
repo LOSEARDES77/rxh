@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use rxh_core::address::BackendAddress;
 use rxh_core::config::{UpstreamGroup, UpstreamTls};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -30,6 +31,22 @@ use tokio_rustls::rustls::{
 
 use crate::admin_guard::{self, AdminGuard};
 use crate::timeout::Timed;
+
+/// Has the kernel probe `stream` after a minute of silence, so that a peer
+/// that vanished without closing (power loss, a NAT entry that expired) does
+/// not hold the connection forever: it fails after about three minutes.
+pub(crate) fn keep_alive(stream: &TcpStream) {
+    let probes = TcpKeepalive::new().with_time(Duration::from_secs(60));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_vendor = "apple",
+        windows
+    ))]
+    let probes = probes.with_interval(Duration::from_secs(15));
+    // The connection works without them.
+    let _ = SockRef::from(stream).set_tcp_keepalive(&probes);
+}
 
 /// Transport under TLS, or used as is.
 #[derive(Debug)]
@@ -51,6 +68,27 @@ pub(crate) enum UpstreamStream {
 
     /// TLS over TCP or a unix socket.
     Tls(Box<TlsStream<Raw>>),
+}
+
+impl UpstreamStream {
+    /// The TCP socket under this connection, unless it is a unix one.
+    pub(crate) fn transport(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Tcp(stream) => Some(stream),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+            Self::Tls(stream) => match stream.get_ref().0 {
+                Raw::Tcp(stream) => Some(stream),
+                #[cfg(unix)]
+                Raw::Unix(_) => None,
+            },
+        }
+    }
+
+    /// Whether both ends agreed on HTTP/2 in the TLS handshake.
+    pub(crate) fn negotiated_http2(&self) -> bool {
+        matches!(self, Self::Tls(stream) if stream.get_ref().1.alpn_protocol() == Some(b"h2"))
+    }
 }
 
 macro_rules! delegate {
@@ -249,6 +287,7 @@ impl Dialer {
                     .connect_tcp(host.trim_matches(['[', ']']), port)
                     .await?;
                 stream.set_nodelay(true)?;
+                keep_alive(&stream);
                 (Raw::Tcp(stream), host)
             }
             #[cfg(unix)]

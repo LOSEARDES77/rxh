@@ -244,7 +244,7 @@ A release people can run without reading the source.
       (`read_body_timeout`, `send_timeout`), ACME orders that survive reloads,
       restarts and a storage that cannot be written, placeholders in header
       rules, access lines with what was really sent, a stricter `rxh validate`,
-      the CLI over HTTPS.
+      the CLI over HTTPS, reloads that keep the health of the backends.
 
 ## Near future plans
 
