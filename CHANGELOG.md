@@ -4,6 +4,12 @@
 
 ### Added
 
+- `read_body_timeout` (server, `60s`): a client that sends nothing more of a
+  request body for this long gets `408`, over HTTP/1.1, HTTP/2 and HTTP/3. The
+  backend connection is closed and no backend failure is counted.
+- `send_timeout` (server, `60s`): a client that takes nothing of a response for
+  this long is cut (only its stream over HTTP/2 and HTTP/3). Slow downloads that
+  keep moving, idle event streams and WebSockets are not affected.
 - `rxh health`: exits 0 when the daemon answers `GET /healthz` with 200,
   exits 1 otherwise. The container images run it as their `HEALTHCHECK`.
 - `GET /acme` and the Certificates tab of the dashboard: state, last error
@@ -102,6 +108,7 @@
 
 ### Changed
 
+- Errors of client connections are logged with their cause.
 - A path with `..`, `%2F` or a backslash that could belong to more than one
   route gets `400`. So does a `..` segment on routes with `forward_auth` or in a
   rewritten path. `X-Forwarded-Uri` sent to `forward_auth` carries the
@@ -187,6 +194,14 @@
 
 ### Fixed
 
+- A stalled upload or a client that stopped reading held its connections
+  forever, and `rxh stop` with them.
+- `redirect` and `handle_response` redirects with `{path}` or `{uri}` could lead
+  to another site (`GET //evil.example/`): slashes and backslashes from the
+  request at the start of `Location` become one `/`.
+- `udp` servers accepted `https://` backends and pools with a `tls` table and
+  sent the datagrams unencrypted. Both are now configuration errors, and such
+  backends cannot be added live.
 - A `SIGTERM`, `SIGHUP` or `SIGUSR2` that arrives as soon as the daemon starts to
   serve is handled. It killed the process at once, connections included, most
   often with `runtime = "per_core"`.

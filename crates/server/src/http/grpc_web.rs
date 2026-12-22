@@ -20,6 +20,16 @@ use crate::http::body::{Body, BodyError};
 
 const GRPC: &str = "application/grpc";
 const GRPC_WEB: &str = "application/grpc-web";
+
+/// Whether `headers` are of a gRPC call. Not of a gRPC-Web one: its request
+/// is a single message.
+pub(crate) fn is_grpc(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix(GRPC))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['+', ';']))
+}
 const TEXT: &str = "-text";
 
 /// Body encoding of a gRPC-Web exchange.

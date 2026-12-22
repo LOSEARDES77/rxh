@@ -12,11 +12,12 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use hyper::header::HeaderValue;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use rxh_core::config::{Action, Config, ConfigError, Pattern, Protocol, ProxyProtocol};
 use rxh_core::net::{self, IpNet};
@@ -29,6 +30,7 @@ use crate::acme;
 use crate::error::Error;
 use crate::geoip::CountryLists;
 use crate::http::headers;
+use crate::http::sending::StreamExecutor;
 use crate::http::service::{Activity, Route, Service, Site};
 use crate::http3;
 use crate::l4match::{self, Detected, L4Matcher, Rewind};
@@ -39,7 +41,7 @@ use crate::proxy_protocol;
 use crate::registry::Registry;
 use crate::systemd;
 use crate::tcp;
-use crate::timeout::{Stamp, Watched};
+use crate::timeout::{Stamp, Unsent, Watched};
 use crate::tls::{self, CertResolver};
 use crate::tracer::Tracer;
 use crate::udp::{self, UdpSettings};
@@ -114,6 +116,8 @@ pub(crate) struct ConnectionContext {
     pub(crate) log: ListenerLog,
     pub(crate) read_header_timeout: Option<Duration>,
     pub(crate) idle_timeout: Option<Duration>,
+    /// Longest time a client may take nothing of an HTTP response.
+    pub(crate) send_timeout: Duration,
     /// Read a PROXY header first, from peers in `trusted_proxies` (any peer
     /// if empty).
     proxy_protocol_in: bool,
@@ -457,6 +461,7 @@ impl Server {
                     },
                     read_header_timeout: server.read_header_timeout,
                     idle_timeout: Some(server.http_idle_timeout()),
+                    send_timeout: server.response_send_timeout(),
                     proxy_protocol_in: server.proxy_protocol_in,
                     trusted_proxies: server.trusted_proxies.clone(),
                     ip_allow,
@@ -1014,7 +1019,11 @@ async fn handle_connection(
             return;
         }
     }
-    let stream = Rewind::new(buffer, stream);
+    // An upgraded connection outlives `serve` and is no response.
+    let http = Arc::new(AtomicBool::new(true));
+    let send_timeout =
+        matches!(context.handler, Handler::Http { .. }).then_some(context.send_timeout);
+    let stream = Unsent::new(Rewind::new(buffer, stream), send_timeout, Arc::clone(&http));
 
     match &context.tls {
         Some(acceptor) => {
@@ -1055,6 +1064,7 @@ async fn handle_connection(
         }
         None => serve(stream, peer, local, &context, stop, None, None, places).await,
     }
+    http.store(false, Ordering::Relaxed);
 }
 
 /// Answers plain HTTP sent to the TLS listener of an `http` server with `400`
@@ -1160,7 +1170,12 @@ async fn serve<S>(
                 .unwrap_or(DEFAULT_READ_HEADER_TIMEOUT);
 
             let result = if *http2 {
-                let mut builder = auto::Builder::new(TokioExecutor::new());
+                let executor = StreamExecutor {
+                    limit: context.send_timeout,
+                    log_name: Arc::clone(&context.log.log_name),
+                    peer,
+                };
+                let mut builder = auto::Builder::new(executor);
                 let mut http1 = builder.http1();
                 http1.preserve_header_case(true).timer(TokioTimer::new());
                 if let Some(timeout) = context.read_header_timeout {
@@ -1173,6 +1188,7 @@ async fn serve<S>(
                     &activity,
                     first_request,
                     idle,
+                    context.send_timeout,
                 )
                 .await
             } else {
@@ -1182,7 +1198,15 @@ async fn serve<S>(
                     builder.header_read_timeout(timeout);
                 }
                 let connection = builder.serve_connection(io, service).with_upgrades();
-                drive_http(connection, stop, &activity, first_request, idle).await
+                drive_http(
+                    connection,
+                    stop,
+                    &activity,
+                    first_request,
+                    idle,
+                    context.send_timeout,
+                )
+                .await
             };
 
             if let Err(err) = result {
@@ -1234,29 +1258,33 @@ where
 /// connection is closed after its current request; connections that never
 /// sent a request are left open until they send one (within `first_request`),
 /// so clients that connected right before the shutdown still get an answer.
+/// After that, a connection that only waits for the client to take the end of
+/// a response is dropped once nothing moved for `send_timeout`.
 async fn drive_http<C, E>(
     connection: C,
     mut stop: watch::Receiver<bool>,
     activity: &Activity,
     first_request: Duration,
     idle: Option<(Duration, Arc<Stamp>)>,
+    send_timeout: Duration,
 ) -> Result<(), String>
 where
     C: GracefulConnection<Output = Result<(), E>>,
-    E: std::fmt::Display,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut connection = std::pin::pin!(connection);
 
-    let idle = async {
-        match &idle {
-            Some((limit, stamp)) => stamp.idle_for(*limit, || activity.in_flight() > 0).await,
-            None => std::future::pending().await,
+    let quiet = async |limit: Option<Duration>| match &idle {
+        Some((idle, stamp)) => {
+            let limit = limit.unwrap_or(*idle);
+            stamp.idle_for(limit, || activity.in_flight() > 0).await;
         }
+        None => std::future::pending().await,
     };
 
     tokio::select! {
-        result = connection.as_mut() => return result.map_err(|err| err.to_string()),
-        () = idle => return Ok(()),
+        result = connection.as_mut() => return result.map_err(describe),
+        () = quiet(None) => return Ok(()),
         () = async {
             if tokio::time::timeout(first_request, activity.first_request()).await.is_ok() {
                 std::future::pending::<()>().await;
@@ -1269,7 +1297,19 @@ where
     }
 
     connection.as_mut().begin_graceful_shutdown();
-    connection.await.map_err(|err| err.to_string())
+    tokio::select! {
+        result = connection => result.map_err(describe),
+        () = quiet(Some(send_timeout)) => Ok(()),
+    }
+}
+
+/// `err` with its cause, which hyper leaves out of its own message.
+fn describe(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> String {
+    let err = err.into();
+    match err.source() {
+        Some(cause) => format!("{err}: {cause}"),
+        None => err.to_string(),
+    }
 }
 
 #[cfg(test)]

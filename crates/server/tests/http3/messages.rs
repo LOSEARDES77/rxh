@@ -481,3 +481,51 @@ async fn malformed_and_reset_uploads_leave_the_backend_in_rotation() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(proxy.get("/").await.status, StatusCode::OK);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_upload_is_a_408_and_no_backend_failure() {
+    let (backend, _) = util::echo_backend().await;
+    let proxy = Proxy::start(|site| {
+        format!(
+            "[upstream.api]\nbackends = [\"{backend}\"]\n\
+             passive = {{ fail_duration = \"1m\", max_fails = 1 }}\n\
+             [[server]]\nlisten = \"{}\"\nforward = \"@api\"\ntls = {}\n\
+             read_body_timeout = \"400ms\"\n",
+            site.listen, site.tls
+        )
+    })
+    .await;
+    let mut client = proxy.connect("localhost").await;
+    let request = Request::post("https://localhost/").body(()).unwrap();
+    let mut upload = client.open(request).await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(4), upload.status())
+        .await
+        .expect("answered within 4s")
+        .unwrap();
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(proxy.get("/").await.status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_that_takes_nothing_gets_its_stream_reset() {
+    // More than the client and the proxy buffer.
+    const SIZE: usize = 50_000_000;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = listener.local_addr().unwrap();
+    let (closed, mut cut) = mpsc::channel(1);
+    tokio::task::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 4096]).await;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let failed = stream.write_all(&vec![0; SIZE]).await.is_err();
+        let _ = closed.send(failed).await;
+    });
+    let proxy = Proxy::start(|site| forwarding(site, backend, "send_timeout = \"400ms\"")).await;
+    let mut client = proxy.connect("localhost").await;
+    let request = Request::get("https://localhost/").body(()).unwrap();
+    let mut response = client.open(request).await.unwrap();
+    assert_eq!(response.status().await.unwrap(), StatusCode::OK);
+    let failed = tokio::time::timeout(Duration::from_secs(5), cut.recv()).await;
+    assert_eq!(failed.expect("cut within 5s"), Some(true));
+}

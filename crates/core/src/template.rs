@@ -25,6 +25,9 @@ pub struct Template {
     parts: Vec<Part>,
 }
 
+/// What browsers take for a slash at the start of a location.
+const SLASHES: [char; 2] = ['/', '\\'];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
     Text(String),
@@ -110,7 +113,29 @@ impl Template {
     /// port) for `uri`. Response placeholders are left empty.
     #[must_use]
     pub fn render(&self, host: &str, uri: &Uri) -> String {
-        self.fill(host, uri, None)
+        self.fill(host, uri, None).0
+    }
+
+    /// Same as [`Template::render`], or [`Template::render_response`] with
+    /// the status and headers of a `response`, for a `Location` header.
+    ///
+    /// Browsers follow a location that starts with two slashes, or
+    /// backslashes, to the host after them. Only the text of the template
+    /// or an upstream header can name a host that way: slashes that come
+    /// together because of the request become one.
+    #[must_use]
+    pub fn render_location(
+        &self,
+        host: &str,
+        uri: &Uri,
+        response: Option<(u16, &HeaderMap)>,
+    ) -> String {
+        let (text, names_host) = self.fill(host, uri, response);
+        let rest = text.trim_start_matches(SLASHES);
+        if names_host || (text.len() - rest.len() < 2 && !text.starts_with('\\')) {
+            return text;
+        }
+        format!("/{rest}")
     }
 
     /// Same as [`Template::render`], with `{status}` and `{header.NAME}`
@@ -123,12 +148,16 @@ impl Template {
         status: u16,
         headers: &HeaderMap,
     ) -> String {
-        self.fill(host, uri, Some((status, headers)))
+        self.fill(host, uri, Some((status, headers))).0
     }
 
-    fn fill(&self, host: &str, uri: &Uri, response: Option<(u16, &HeaderMap)>) -> String {
+    /// The text, and whether it starts with two slashes that come from the
+    /// template itself or from an upstream header.
+    fn fill(&self, host: &str, uri: &Uri, response: Option<(u16, &HeaderMap)>) -> (String, bool) {
         let mut text = String::new();
+        let mut names_host = false;
         for part in &self.parts {
+            let first = text.is_empty();
             match part {
                 Part::Text(literal) => text.push_str(literal),
                 Part::Host => text.push_str(matcher::strip_port(host)),
@@ -150,8 +179,11 @@ impl Template {
                     text.push_str(value.unwrap_or_default());
                 }
             }
+            if first && matches!(part, Part::Text(_) | Part::Header(_)) {
+                names_host = text.len() - text.trim_start_matches(SLASHES).len() >= 2;
+            }
         }
-        text
+        (text, names_host)
     }
 }
 
@@ -209,6 +241,35 @@ mod tests {
     fn invalid_templates_are_rejected() {
         for text in ["", "/a b", "/a\r\nx: y", "/{nope}", "/{path", "/{}"] {
             assert!(text.parse::<Template>().is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_location_names_a_host_only_on_purpose() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-to", "//cdn.test/a".parse().unwrap());
+        for (template, uri, expected) in [
+            ("{path}", "//evil.test", "/evil.test"),
+            ("{path}", "/\\evil.test", "/evil.test"),
+            ("{uri}", "/\\/evil.test?q", "/evil.test?q"),
+            // Slashes that only come together with the text around them.
+            ("/{path}", "/evil.test", "/evil.test"),
+            ("/{query}", "/x?/evil.test", "/evil.test"),
+            ("{path}/index", "/", "/index"),
+            ("{header.x-none}{path}", "//evil.test", "/evil.test"),
+            // Written in the template or sent by the backend.
+            ("//cdn.test{path}", "/a", "//cdn.test/a"),
+            ("{header.x-to}", "/", "//cdn.test/a"),
+            ("https://{host}{uri}", "//a", "https://b.test//a"),
+            // Nothing to change.
+            ("{path}", "/a//b", "/a//b"),
+            ("{path}", "/%2fevil.test/%5C", "/%2fevil.test/%5C"),
+            ("a{path}", "/b", "a/b"),
+        ] {
+            let parsed = Template::for_response(template).unwrap();
+            let location =
+                parsed.render_location("b.test", &uri.parse().unwrap(), Some((200, &headers)));
+            assert_eq!(location, expected, "{template} {uri}");
         }
     }
 }

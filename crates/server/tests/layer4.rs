@@ -612,3 +612,19 @@ async fn tcp_upstream_read_timeout_closes_the_connection() {
         .expect("the proxy gives up on the silent backend");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
 }
+
+#[tokio::test]
+async fn udp_pools_refuse_encrypted_backends_added_live() {
+    let echo = util::udp_echo("e:").await;
+    let (_, registry) = util::spawn_with_registry(&format!(
+        "[upstream.dns]\nbackends = [\"{echo}\"]\n\
+         [[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"udp\"\nforward = \"@dns\"\n\
+         [[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"udp\"\nforward = \"{echo}\"\n"
+    ));
+    for name in ["dns", "server[1]#0"] {
+        let pool = &registry.get(name).expect("the pool").pool;
+        let backend = rxh_server::config::Backend::new("https://127.0.0.1:1");
+        let err = pool.add(backend).expect_err("refused").to_string();
+        assert!(err.contains("used by udp servers"), "{name}: {err}");
+    }
+}

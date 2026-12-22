@@ -859,7 +859,7 @@ pub struct Pool {
     https: bool,
     members: RwLock<Arc<Members>>,
     cursor: AtomicUsize,
-    allow_unix: bool,
+    udp: bool,
     /// Requests waiting in [`Pool::acquire`].
     queued: AtomicUsize,
     released: Arc<Notify>,
@@ -883,7 +883,7 @@ impl Pool {
             https,
             members: RwLock::new(Arc::default()),
             cursor: AtomicUsize::new(0),
-            allow_unix: true,
+            udp: false,
             queued: AtomicUsize::new(0),
             released: Arc::default(),
             retrying: Arc::default(),
@@ -905,10 +905,11 @@ impl Pool {
         Ok(pool)
     }
 
-    /// Makes [`Pool::add`] refuse `unix//` backends, for pools that serve UDP.
+    /// Makes [`Pool::add`] refuse `unix//` and `https://` backends, for pools
+    /// that serve UDP.
     #[must_use]
-    pub fn without_unix(mut self) -> Self {
-        self.allow_unix = false;
+    pub fn for_udp(mut self) -> Self {
+        self.udp = true;
         self
     }
 
@@ -1008,9 +1009,15 @@ impl Pool {
         };
         for backend in &expanded {
             let address = &backend.address;
-            if !self.allow_unix && address.starts_with("unix/") {
+            if self.udp && address.starts_with("unix/") {
                 return Err(PoolError::InvalidAddress(format!(
                     "{address}: unix// backends are not supported in pools used by udp servers"
+                )));
+            }
+            if self.udp && is_https(address) {
+                return Err(PoolError::InvalidAddress(format!(
+                    "{address}: https:// backends are not supported in pools used by udp \
+                     servers, datagrams are sent unencrypted"
                 )));
             }
             if pool_https.is_some_and(|https| https != is_https(address)) {
@@ -2925,6 +2932,19 @@ mod tests {
             let err = pool.add(Backend::new("https://a")).unwrap_err().to_string();
             assert!(err.contains(message), "{err}");
             assert!(pool.add(Backend::new("a:1")).is_ok());
+        }
+    }
+
+    #[test]
+    fn udp_pools_take_no_encrypted_backends() {
+        for backends in [&[("10.0.0.1:53", 1)][..], &[]] {
+            let settings = group(Policy::RoundRobin, backends);
+            let pool = Pool::new("dns", &settings).unwrap().for_udp();
+            for address in ["https://10.0.0.2:53", "unix//run/dns.sock"] {
+                let err = pool.add(Backend::new(address)).unwrap_err().to_string();
+                assert!(err.contains("used by udp servers"), "{err}");
+            }
+            pool.add(Backend::new("10.0.0.2:53")).unwrap();
         }
     }
 }

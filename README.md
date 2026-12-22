@@ -78,7 +78,8 @@ pool web (least_conn)
   to another backend.
 - **Timeouts**: upstream `dial_timeout`, `response_header_timeout`,
   `read_timeout` and `write_timeout`; listener `read_header_timeout` (also
-  bounding TLS handshakes and silent clients), `idle_timeout` and
+  bounding TLS handshakes and silent clients), `read_body_timeout`,
+  `send_timeout`, `idle_timeout` and
   `stream_timeout`.
 - **Observability**: Prometheus `/metrics` on the admin API (requests,
   latency histogram, layer 4 connections, per upstream counters and health),

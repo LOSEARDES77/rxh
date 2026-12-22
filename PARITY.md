@@ -146,7 +146,7 @@ Caddy references: [`reverse_proxy`](https://caddyserver.com/docs/caddyfile/direc
 | caddy-l4 | RXH | Status | Notes |
 |---|---|---|---|
 | TCP proxy | `protocol = "tcp"` | ✅ | |
-| Server timeouts | `read_header_timeout`, `idle_timeout`, `stream_timeout` | ✅ | `read_header_timeout` defaults to 30s and also bounds the TLS handshake (10s when unset) and the first request of a connection, HTTP/2 included; the others are unset by default. `idle_timeout` also closes idle `tcp` connections. |
+| Server timeouts | `read_header_timeout`, `read_body_timeout`, `send_timeout`, `idle_timeout`, `stream_timeout` | ✅ | `read_body_timeout` and `send_timeout` default to 60s and measure time without progress, like Nginx `client_body_timeout` and `send_timeout`; Caddy's `read_body` and `write` limit the total time. `read_header_timeout` defaults to 30s and also bounds the TLS handshake (10s when unset) and the first request of a connection, HTTP/2 included; the others are unset by default. `idle_timeout` also closes idle `tcp` connections. |
 | UDP proxy | `protocol = "udp"` | ✅ | Per client sessions, `udp_idle_timeout`. Reloads and upgrades keep the socket; sessions start again. |
 | TLS termination | `tls` on a `tcp` server | ✅ | |
 | PROXY protocol to upstreams | `proxy_protocol = "v1"` or `"v2"` | ✅ | Before the TLS handshake of TLS backends. |

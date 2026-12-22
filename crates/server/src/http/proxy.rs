@@ -27,7 +27,7 @@ use rxh_core::pool::{RequestGuard, RetryPermit, SelectContext, Selection, Upstre
 use tokio::sync::watch;
 
 use crate::http::body::BodyError;
-use crate::http::body::{self, Body, Guarded, Upload};
+use crate::http::body::{self, Body, Guarded, Pace, Paced, Upload};
 use crate::http::cache::{self, Cache, Lookup};
 use crate::http::grpc_web;
 use crate::http::headers::{self, Forwarding};
@@ -84,7 +84,19 @@ pub(crate) async fn forward(
 
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
 
-    let (mut parts, incoming) = request.into_parts();
+    let (mut parts, mut incoming) = request.into_parts();
+    // A gRPC client may keep its stream open without sending anything for as
+    // long as it likes, before any answer. Only a backend that speaks HTTP/2
+    // can take such a call, so elsewhere the content type changes nothing.
+    let endless = h2c
+        && matches!(parts.version, Version::HTTP_2 | Version::HTTP_3)
+        && grpc_web::is_grpc(&parts.headers);
+    let mut pace = None;
+    if !endless && !hyper::body::Body::is_end_stream(&incoming) {
+        let (paced, state) = Paced::new(incoming, site.read_body_timeout);
+        incoming = paced.boxed();
+        pace = Some(state);
+    }
     // An upgrade the proxy will not carry out (HTTP/2, HTTP/3) must not be
     // asked of the backend.
     if upgrade {
@@ -161,10 +173,17 @@ pub(crate) async fn forward(
 
     // Set when the request body turns out to be larger than `max_body_size`.
     let too_large: Option<Arc<AtomicBool>> = route.max_body_size.map(|_| Arc::default());
-    let was_too_large = || {
-        too_large
+    // Answer to a request whose body the proxy itself gave up on.
+    let refusal = || {
+        if too_large
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Some(response::payload_too_large());
+        }
+        pace.as_ref()
+            .is_some_and(|pace| pace.stalled())
+            .then(response::request_timeout)
     };
     let mut outgoing = match (route.max_body_size, &too_large) {
         _ if client_upgrade.is_some() => body::empty(),
@@ -188,7 +207,7 @@ pub(crate) async fn forward(
     if settings.request_buffers > 0 && client_upgrade.is_none() {
         outgoing = match body::buffer(outgoing, settings.request_buffers).await {
             Ok(buffered) => buffered,
-            Err(err) => return unreadable_body(site, &err, was_too_large()),
+            Err(err) => return unreadable_body(site, &err, refusal()),
         };
     }
     if let Some(mirrored) = mirrored {
@@ -204,7 +223,7 @@ pub(crate) async fn forward(
         if !copies.is_empty() {
             let bytes: Bytes = match outgoing.collect().await {
                 Ok(collected) => collected.to_bytes(),
-                Err(err) => return unreadable_body(site, &err, was_too_large()),
+                Err(err) => return unreadable_body(site, &err, refusal()),
             };
             outgoing = body::full(bytes.clone());
             for mirror in copies {
@@ -383,11 +402,9 @@ pub(crate) async fn forward(
                 return response::bad_gateway();
             }
             // The backend is not to blame for a request cut short by the limit.
-            Err(SendError::Failed(_)) if was_too_large() => {
-                return response::payload_too_large();
-            }
+            Err(SendError::Failed(_)) if let Some(response) = refusal() => return response,
             Err(SendError::Failed(err)) if client_failed(upload.as_deref()) => {
-                return unreadable_body(site, &err, /* too_large= */ false);
+                return unreadable_body(site, &err, /* refusal= */ None);
             }
             // `read_timeout` passed while the backend waited for the client.
             Err(SendError::Failed(err))
@@ -398,7 +415,7 @@ pub(crate) async fn forward(
                     "{} => the client sent nothing more of the request body within read_timeout",
                     site.log_name
                 );
-                return response::plain(StatusCode::REQUEST_TIMEOUT, "HTTP 408 REQUEST TIMEOUT");
+                return response::request_timeout();
             }
             Err(SendError::Refused(err)) => {
                 eprintln!(
@@ -492,7 +509,7 @@ pub(crate) async fn forward(
         client_response = match body::buffer(body, settings.response_buffers).await {
             Ok(buffered) => Response::from_parts(parts, buffered),
             Err(err) if client_failed(upload.as_deref()) => {
-                return unreadable_body(site, &err, was_too_large());
+                return unreadable_body(site, &err, refusal());
             }
             Err(err) => {
                 selection.upstream.record_failure();
@@ -535,7 +552,8 @@ pub(crate) async fn forward(
         &selection.upstream,
         upstream_elapsed,
     );
-    client_response.map(|body| Guarded::new(body, (guard, permit, retry_permit)).boxed())
+    let suspended = pace.map(Pace::suspend);
+    client_response.map(|body| Guarded::new(body, (guard, permit, retry_permit, suspended)).boxed())
 }
 
 /// One request sent to one backend.
@@ -699,10 +717,15 @@ fn client_failed(upload: Option<&Upload>) -> bool {
     upload.is_some_and(Upload::failed)
 }
 
-/// Answer to a request whose body could not be read.
-fn unreadable_body(site: &Site, err: &dyn std::error::Error, too_large: bool) -> BoxResponse {
-    if too_large {
-        return response::payload_too_large();
+/// Answer to a request whose body could not be read: `refusal` if the proxy
+/// gave up on it, else `400`.
+fn unreadable_body(
+    site: &Site,
+    err: &dyn std::error::Error,
+    refusal: Option<BoxResponse>,
+) -> BoxResponse {
+    if let Some(response) = refusal {
+        return response;
     }
     eprintln!(
         "{} => reading the request body failed: {err}",

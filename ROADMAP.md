@@ -238,7 +238,10 @@ A release people can run without reading the source.
       every `https://` backend, normalized path matching, response cache by
       RFC 9111, client errors that no longer count against backends, reloads
       that never wait for open connections, tunnels drained on stop and
-      upgrade, provider pools that do not merge tenants.
+      upgrade, provider pools that do not merge tenants, access control kept by
+      `rxh adapt`, hosts and secrets protected between users, a bounded admin
+      API, limits for clients that stop sending or reading
+      (`read_body_timeout`, `send_timeout`).
 
 ## Near future plans
 

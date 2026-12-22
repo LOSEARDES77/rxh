@@ -86,7 +86,7 @@ impl Registry {
         let runtimes = per_core::count(config.runtime);
         let guard = AdminGuard::new(&config.admin);
 
-        // Pools that serve UDP servers cannot have unix socket members.
+        // Pools that serve UDP servers cannot have unix socket or TLS members.
         let mut udp_pools = BTreeSet::new();
         for (server_index, server) in config.servers.iter().enumerate() {
             if server.protocol != Protocol::Udp {
@@ -109,7 +109,7 @@ impl Registry {
             let pool =
                 Pool::new(name.clone(), group).map_err(|err| invalid(format!("{name}: {err}")))?;
             Ok(if udp_pools.contains(name) {
-                pool.without_unix()
+                pool.for_udp()
             } else {
                 pool
             })

@@ -331,3 +331,31 @@ async fn daemon_starts_the_https_redirect_of_its_configuration_file() {
     );
     daemon.abort();
 }
+
+#[tokio::test]
+async fn redirect_to_the_request_path_never_leaves_the_site() {
+    let backend = util::backend("found").await;
+    for (template, path, expected) in [
+        ("{path}x", "//evil.test/", "/evil.test/x"),
+        ("{uri}", "//evil.test/?a=//b", "/evil.test/?a=//b"),
+        ("{uri}", "/\\evil.test/", "/evil.test/"),
+        ("{path}", "/%2Fevil.test/%5C", "/%2Fevil.test/%5C"),
+        ("{uri}", "/a//b?c=d", "/a//b?c=d"),
+        ("//cdn.test{path}", "/a", "//cdn.test/a"),
+    ] {
+        // As the action of a route, and for a backend response.
+        for action in [
+            format!("redirect = '{template}'"),
+            format!(
+                "forward = \"{backend}\"\n\
+                 handle_response = [{{ status = 200, redirect = '{template}' }}]"
+            ),
+        ] {
+            let server =
+                util::spawn(&format!("[[server]]\nlisten = \"127.0.0.1:0\"\n{action}\n"))[0];
+            let (status, headers, _) = util::get(server, path).await;
+            assert_eq!(status, StatusCode::FOUND, "{action}");
+            assert_eq!(location(&headers), expected, "{action} {path}");
+        }
+    }
+}

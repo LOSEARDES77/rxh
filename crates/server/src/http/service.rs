@@ -43,6 +43,7 @@ use crate::http::proxy;
 use crate::http::rate_limit::RateLimiter;
 use crate::http::response::{self, BoxResponse};
 use crate::http::response_handler::ResponseHandler;
+use crate::http::sending;
 use crate::log::{self, Logger};
 use crate::metrics;
 use crate::registry::{Registry, Split};
@@ -98,6 +99,9 @@ pub(crate) struct Site {
 
     /// PROXY protocol header sent on new connections to backends.
     pub(crate) proxy_protocol: Option<config::ProxyProtocol>,
+
+    /// Longest time without progress of a request body.
+    pub(crate) read_body_timeout: Duration,
 
     /// Maximum lifetime of upgraded tunnels.
     pub(crate) stream_timeout: Option<Duration>,
@@ -323,6 +327,7 @@ impl Site {
                         .expect("validation checked client_auth.header")
                 }),
             proxy_protocol: server.proxy_protocol,
+            read_body_timeout: server.body_timeout(),
             stream_timeout: server.stream_timeout,
             stream_close: server
                 .stream_close_delay
@@ -554,7 +559,7 @@ impl Service {
         if let Some(alt_svc) = alt_svc {
             response.headers_mut().entry(ALT_SVC).or_insert(alt_svc);
         }
-        response.map(|body| Guarded::new(body, in_flight).boxed())
+        sending::observed(response.map(|body| Guarded::new(body, in_flight).boxed()))
     }
 
     /// Checks a request against the `basic_auth` and the `forward_auth` of
@@ -657,7 +662,7 @@ impl Service {
         let host = input.host().unwrap_or("");
         let span_host = sampled.then(|| host.to_owned());
         let location = match route.map(|route| &route.action) {
-            Some(RouteAction::Redirect { to, .. }) => to.render(host, &uri),
+            Some(RouteAction::Redirect { to, .. }) => to.render_location(host, &uri, None),
             _ => String::new(),
         };
         let rewrite = route.and_then(|route| route.rewrite.as_ref());

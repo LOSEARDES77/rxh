@@ -24,6 +24,7 @@ use tokio_rustls::rustls::pki_types::CertificateDer;
 use super::listener::{self, Listener, Phase};
 use crate::http::body::{self, Body, BodyError};
 use crate::http::response::{self, BoxResponse};
+use crate::http::sending::PIECE;
 use crate::http::service::{Activity, Service};
 use crate::server::{self, PerIpSlot};
 use crate::tls;
@@ -192,7 +193,8 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
                         reject(resolver);
                     } else {
                         accepted.add(id);
-                        requests.spawn(serve_request(resolver, service.clone()));
+                        let service = service.clone();
+                        requests.spawn(serve_request(resolver, service, context.send_timeout));
                     }
                 }
                 // The client sent GOAWAY: answer what it already asked for.
@@ -373,8 +375,9 @@ impl Drop for ResponseStream {
     }
 }
 
-/// Answers the request of one stream with `service`.
-async fn serve_request(resolver: Resolver, service: Service) {
+/// Answers the request of one stream with `service`. A client that takes
+/// nothing of the response for `send_timeout` gets the stream reset.
+async fn serve_request(resolver: Resolver, service: Service, send_timeout: Duration) {
     // A stream reset before its head is complete has nothing to answer.
     let Ok((request, stream)) = resolver.resolve_request().await else {
         return;
@@ -390,7 +393,7 @@ async fn serve_request(resolver: Resolver, service: Service) {
     // read a wrong one as the end of this request inside the next one.
     let Ok(declared) = content_length(&parts.headers) else {
         let bad_request = response::plain(StatusCode::BAD_REQUEST, "Bad Request");
-        let _ = send_response(send, bad_request).await;
+        let _ = send_response(send, bad_request, send_timeout).await;
         return;
     };
     if let Some(length) = declared {
@@ -402,6 +405,8 @@ async fn serve_request(resolver: Resolver, service: Service) {
     let (reset_sender, reset) = oneshot::channel();
     let (malformed_sender, mut malformed) = oneshot::channel();
     let body = request_body(receive, declared, reset_sender, malformed_sender).await;
+    let log_name = Arc::clone(&service.log_name);
+    let peer = service.peer;
     let response = tokio::select! {
         // `respond` first: it counts the request on its first poll.
         biased;
@@ -422,8 +427,13 @@ async fn serve_request(resolver: Resolver, service: Service) {
         send.finished = true;
         return;
     }
-    // An error means the client reset the stream: it wants no answer.
-    let _ = send_response(send, response).await;
+    // Any other error means the client reset the stream: it wants no answer.
+    if let Err(SendFailure::Stalled) = send_response(send, response, send_timeout).await {
+        eprintln!(
+            "{log_name} => {peer}: the client took nothing of a response for {send_timeout:?}, \
+             resetting its stream"
+        );
+    }
 }
 
 /// Reads a request body from its stream: data frames, then trailers.
@@ -675,33 +685,61 @@ impl hyper::body::Body for Received {
 
 /// Sends `response` on `send`: head, data, trailers, end. A body that fails
 /// leaves the response unfinished, so the stream is reset and the client
-/// cannot take a cut body for a whole one.
-async fn send_response(mut send: ResponseStream, response: BoxResponse) -> Result<(), StreamError> {
+/// cannot take a cut body for a whole one. So does a client that takes
+/// nothing for `limit`.
+async fn send_response(
+    mut send: ResponseStream,
+    response: BoxResponse,
+    limit: Duration,
+) -> Result<(), SendFailure> {
     let stream = &mut send.stream;
     let (mut parts, mut body) = response.into_parts();
     for name in &CONNECTION_FIELDS {
         parts.headers.remove(name);
     }
-    stream
-        .send_response(Response::from_parts(parts, ()))
-        .await?;
+    within(limit, stream.send_response(Response::from_parts(parts, ()))).await?;
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
             return Ok(());
         };
         match frame.into_data() {
-            Ok(data) => stream.send_data(data).await?,
+            // In pieces, so that a slow client shows its progress.
+            Ok(mut data) => {
+                while !data.is_empty() {
+                    let piece = data.split_to(data.len().min(PIECE));
+                    within(limit, stream.send_data(piece)).await?;
+                }
+            }
             Err(frame) => {
                 if let Ok(trailers) = frame.into_trailers() {
-                    stream.send_trailers(trailers).await?;
+                    within(limit, stream.send_trailers(trailers)).await?;
                 }
             }
         }
     }
-    let finished = stream.finish().await;
+    let finished = within(limit, stream.finish()).await;
     // Resetting now could discard what was sent and not yet acknowledged.
-    send.finished = true;
+    send.finished = !matches!(finished, Err(SendFailure::Stalled));
     finished
+}
+
+/// Why a response was not sent whole.
+enum SendFailure {
+    /// The client took nothing for `send_timeout`.
+    Stalled,
+    /// The stream or its connection is gone.
+    Closed,
+}
+
+/// Runs one write of a response, for `limit` at most.
+async fn within(
+    limit: Duration,
+    write: impl Future<Output = Result<(), StreamError>>,
+) -> Result<(), SendFailure> {
+    match tokio::time::timeout(limit, write).await {
+        Ok(written) => written.map_err(|_| SendFailure::Closed),
+        Err(_) => Err(SendFailure::Stalled),
+    }
 }
 
 #[cfg(test)]

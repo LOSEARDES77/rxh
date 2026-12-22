@@ -13,5 +13,6 @@ pub(crate) mod proxy;
 pub(crate) mod rate_limit;
 pub(crate) mod response;
 pub(crate) mod response_handler;
+pub(crate) mod sending;
 pub(crate) mod service;
 pub(crate) mod transport;

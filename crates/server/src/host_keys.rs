@@ -199,6 +199,8 @@ pub(crate) const DENIED: &[&str] = &[
     "match_timeout",
     "idle_timeout",
     "read_header_timeout",
+    "read_body_timeout",
+    "send_timeout",
     "stream_timeout",
     "stream_close_delay",
     "udp_idle_timeout",

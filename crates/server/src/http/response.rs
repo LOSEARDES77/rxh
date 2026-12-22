@@ -57,6 +57,11 @@ pub(crate) fn redirect(status: StatusCode, location: &str) -> BoxResponse {
     response
 }
 
+/// `408 Request Timeout`: the client stopped sending the request body.
+pub(crate) fn request_timeout() -> BoxResponse {
+    plain(StatusCode::REQUEST_TIMEOUT, "HTTP 408 REQUEST TIMEOUT")
+}
+
 /// `404 Not Found`.
 pub(crate) fn not_found() -> BoxResponse {
     plain(StatusCode::NOT_FOUND, "HTTP 404 NOT FOUND")

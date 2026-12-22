@@ -359,7 +359,7 @@ in this order:
 - **Where:** `crates/server/src/daemon.rs:559`.
 - **Do:** wait for the first listing, with a limit, before reporting ready.
 
-### [ ] T25. A stalled upload holds its connections forever `[run]`
+### [x] T25. A stalled upload holds its connections forever `[run]`
 
 - **Problem:** since the fix of T06, `response_header_timeout` does not run while
   RXH waits for the client. A client that sends part of a body and stops is never
@@ -369,7 +369,7 @@ in this order:
 - **Do:** limit the time without progress of a request body, 60s by default.
   Answer `408` and count no backend failure. Do with T37.
 
-### [ ] T26. `redirect = "{path}..."` can lead to another site `[run]`
+### [x] T26. `redirect = "{path}..."` can lead to another site `[run]`
 
 - **Problem:** `GET //evil.com/` on a route with `redirect = "{path}x"` answers
   `Location: //evil.com/x`, which browsers follow to `evil.com`. The same applies
@@ -377,7 +377,7 @@ in this order:
 - **Do:** never start a `Location` built from the request path with more than one
   slash, or with a backslash. Check `handle_response` redirects too.
 
-### [ ] T27. A `udp` server accepts `https://` backends and sends plain text `[run]`
+### [x] T27. A `udp` server accepts `https://` backends and sends plain text `[run]`
 
 - **Problem:** `protocol = "udp"` with `forward = "https://host:port"` validates,
   and datagrams go out unencrypted.
@@ -414,7 +414,7 @@ in this order:
       closes during an upload, the client got 0 bytes in about 4 of 10 tries, and
       long responses were cut but ended as if complete. `tcp.rs:120`: `try_join!`
       cancels the other direction. Drain it, and pass a reset on as a reset.
-- [ ] **T37. Clients that stop reading are never cut.** `[run]` No write limit
+- [x] **T37. Clients that stop reading are never cut.** `[run]` No write limit
       towards the client (`server.rs:1173`). Add a `send_timeout` key.
 - [ ] **T38. No TCP keepalive.** `[run]` No socket sets `SO_KEEPALIVE`, and `tcp`
       servers have no `idle_timeout` by default, so vanished clients hold

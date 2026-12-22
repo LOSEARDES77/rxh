@@ -112,7 +112,11 @@ impl ResponseHandler {
                 }
                 Some(served)
             }
-            Action::Redirect { to, status } => Some(response::redirect(*status, &render(to))),
+            Action::Redirect { to, status } => {
+                let answer = (upstream.status().as_u16(), upstream.headers());
+                let location = to.render_location(host, request.uri(), Some(answer));
+                Some(response::redirect(*status, &location))
+            }
         }
     }
 }

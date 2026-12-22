@@ -62,6 +62,8 @@ export const layout: Record<
         keys: [
           "idle_timeout",
           "read_header_timeout",
+          "read_body_timeout",
+          "send_timeout",
           "match_timeout",
           "stream_timeout",
           "udp_idle_timeout",

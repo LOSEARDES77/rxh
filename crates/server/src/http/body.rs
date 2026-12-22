@@ -29,6 +29,10 @@ pub(crate) enum BodyError {
 
     /// The request body is larger than `request.max_body_size`.
     TooLarge,
+
+    /// The client sent nothing more of the request body for
+    /// `read_body_timeout`.
+    Stalled,
 }
 
 impl fmt::Display for BodyError {
@@ -37,6 +41,9 @@ impl fmt::Display for BodyError {
             Self::Hyper(err) => err.fmt(f),
             Self::Io(err) => err.fmt(f),
             Self::TooLarge => f.write_str("request body over max_body_size"),
+            Self::Stalled => {
+                f.write_str("the client sent nothing more of it within read_body_timeout")
+            }
         }
     }
 }
@@ -258,6 +265,100 @@ impl<G: Unpin> hyper::body::Body for Guarded<G> {
             self.guard = None;
         }
         poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Request body that fails once its reader waited for the client for
+/// `limit` without getting anything. Time in which nobody reads it, because
+/// the backend is slow, does not count.
+pub(crate) struct Paced {
+    inner: Body,
+    limit: Duration,
+    /// Runs while the reader waits.
+    timer: Option<Pin<Box<Sleep>>>,
+    pace: Arc<Pace>,
+}
+
+/// State of a [`Paced`] body.
+#[derive(Debug, Default)]
+pub(crate) struct Pace {
+    stalled: AtomicBool,
+    /// Set while a response is on its way to the client.
+    answering: AtomicBool,
+}
+
+impl Pace {
+    /// True once the body failed because the client stopped sending it.
+    pub(crate) fn stalled(&self) -> bool {
+        self.stalled.load(Ordering::Acquire)
+    }
+
+    /// Suspends the limit until the returned guard is dropped, with the
+    /// response: both directions of a stream can be open, and the client may
+    /// wait for the backend before it sends more.
+    pub(crate) fn suspend(self: Arc<Self>) -> Suspended {
+        self.answering.store(true, Ordering::Release);
+        Suspended(self)
+    }
+}
+
+/// Keeps the limit of a [`Paced`] body suspended.
+pub(crate) struct Suspended(Arc<Pace>);
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        self.0.answering.store(false, Ordering::Release);
+    }
+}
+
+impl Paced {
+    pub(crate) fn new(inner: Body, limit: Duration) -> (Self, Arc<Pace>) {
+        let pace = Arc::<Pace>::default();
+        let body = Self {
+            inner,
+            limit,
+            timer: None,
+            pace: Arc::clone(&pace),
+        };
+        (body, pace)
+    }
+}
+
+impl hyper::body::Body for Paced {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_frame(context);
+        if poll.is_ready() {
+            this.timer = None;
+            return poll;
+        }
+        let limit = this.limit;
+        let timer = this
+            .timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        while timer.as_mut().poll(context).is_ready() {
+            if !this.pace.answering.load(Ordering::Acquire) {
+                this.timer = None;
+                this.pace.stalled.store(true, Ordering::Release);
+                return Poll::Ready(Some(Err(BodyError::Stalled)));
+            }
+            timer.as_mut().reset(tokio::time::Instant::now() + limit);
+        }
+        Poll::Pending
     }
 
     fn is_end_stream(&self) -> bool {

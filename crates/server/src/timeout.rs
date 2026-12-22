@@ -1,17 +1,21 @@
 //! Stream wrappers behind the timeout options: per operation limits for
-//! upstream sockets ([`Timed`]) and shared activity tracking for idle
-//! client connections ([`Watched`]).
+//! upstream sockets ([`Timed`]), the limit of what a client may leave unread
+//! ([`Unsent`]) and shared activity tracking for idle client connections
+//! ([`Watched`]).
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::{Sleep, sleep};
+
+use crate::tcp;
 
 /// Fails an operation that stays pending longer than `limit` without progress.
 #[derive(Debug, Default)]
@@ -124,6 +128,130 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
+}
+
+/// Client socket whose writes fail with `TimedOut` once the peer took nothing
+/// for `limit` while something waits to be written. It wraps the socket
+/// itself, below TLS, to see every byte that moves.
+#[derive(Debug)]
+pub(crate) struct Unsent<S> {
+    inner: S,
+    limit: Option<Duration>,
+    /// Cleared when the connection stops carrying HTTP responses.
+    active: Arc<AtomicBool>,
+    blocked: Option<Blocked>,
+}
+
+/// A write that waits for room in the socket.
+#[derive(Debug)]
+struct Blocked {
+    /// Bytes the peer had not acknowledged at `since`.
+    queued: Option<usize>,
+    /// Last time the peer acknowledged something.
+    since: Instant,
+    check: Pin<Box<Sleep>>,
+}
+
+impl<S> Unsent<S> {
+    /// No limit applies while `active` is false.
+    pub(crate) fn new(inner: S, limit: Option<Duration>, active: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            limit,
+            active,
+            blocked: None,
+        }
+    }
+}
+
+impl<S: tcp::Client> tcp::Client for Unsent<S> {
+    fn socket(&self) -> Option<&TcpStream> {
+        self.inner.socket()
+    }
+
+    fn has_replay(&self) -> bool {
+        self.inner.has_replay()
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Unsent<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tcp::Client> AsyncWrite for Unsent<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        let limit = this
+            .limit
+            .filter(|_| result.is_pending() && this.active.load(Ordering::Relaxed));
+        let Some(limit) = limit else {
+            this.blocked = None;
+            return result;
+        };
+        // The socket only reports room once a good part of its buffer is
+        // free, which takes a slow client longer than `limit`: what it
+        // acknowledged meanwhile is asked of the kernel.
+        let queued = || this.inner.socket().and_then(unacknowledged);
+        let interval = (limit / 4).min(Duration::from_secs(5));
+        let blocked = this.blocked.get_or_insert_with(|| Blocked {
+            queued: queued(),
+            since: Instant::now(),
+            check: Box::pin(sleep(interval)),
+        });
+        while blocked.check.as_mut().poll(cx).is_ready() {
+            let now = queued();
+            if now != blocked.queued {
+                blocked.queued = now;
+                blocked.since = Instant::now();
+            }
+            let left = limit.saturating_sub(blocked.since.elapsed());
+            if left.is_zero() {
+                this.blocked = None;
+                let message = format!("the client took nothing of a response for {limit:?}");
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, message)));
+            }
+            let next = tokio::time::Instant::now() + left.min(interval);
+            blocked.check.as_mut().reset(next);
+        }
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Bytes written to `socket` that the peer has not acknowledged yet.
+#[cfg(target_os = "linux")]
+fn unacknowledged(socket: &TcpStream) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: the descriptor is open while `socket` is borrowed, and
+    // `TIOCOUTQ` (`SIOCOUTQ` on sockets) writes one `c_int` to the pointer.
+    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+    (result == 0).then(|| usize::try_from(bytes).ok()).flatten()
+}
+
+/// Unknown: only room in the socket counts as progress.
+#[cfg(not(target_os = "linux"))]
+fn unacknowledged(_socket: &TcpStream) -> Option<usize> {
+    None
 }
 
 /// Time of the last byte moved in either direction, and the bytes moved.

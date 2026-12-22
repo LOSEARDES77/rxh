@@ -2757,6 +2757,17 @@
             }
           ]
         },
+        "read_body_timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "read_header_timeout": {
           "anyOf": [
             {
@@ -2820,6 +2831,17 @@
               "type": "null"
             }
           ]
+        },
+        "send_timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "serve": {
           "anyOf": [

@@ -1310,7 +1310,7 @@ match[0].forward.health.hooks"}`, with the path of the key. The keys of a
 | `forward.health.hooks`, `forward.health.upstream`, `forward.health.follow_redirects`, `forward.dynamic`, `forward_auth`, `mirror` | No: programs, and requests to somewhere else than the forward targets. |
 | `basic_auth`, `forward.secret`, `forward.fallback.secret` | No: credentials. |
 | `trusted_proxies`, `client_auth`, `proxy_protocol`, `proxy_protocol_in` | No: who is trusted. |
-| `protocol`, `http2`, `http3`, `https_redirect`, `tls_options`, `max_connections`, `max_connections_per_ip`, `match_timeout`, `idle_timeout`, `read_header_timeout`, `stream_timeout`, `stream_close_delay`, `udp_idle_timeout` | No: sockets, and what every server of a shared listener gets. |
+| `protocol`, `http2`, `http3`, `https_redirect`, `tls_options`, `max_connections`, `max_connections_per_ip`, `match_timeout`, `idle_timeout`, `read_header_timeout`, `read_body_timeout`, `send_timeout`, `stream_timeout`, `stream_close_delay`, `udp_idle_timeout` | No: sockets, and what every server of a shared listener gets. |
 | inline `forward` pool: `keepalive`, `keepalive_idle_conns_per_host`, `http2_conns_per_host`, `max_conns_per_host`, `max_connections`, `queue_size`, `request_buffers`, `response_buffers` | No: memory and connections of the daemon. |
 
 - The first server that matches a request answers it, so a user cannot use
@@ -3461,14 +3461,18 @@ socket, except that `http` servers listing the same address share one socket
 | `proxy_protocol` | | `"v1"` or `"v2"`: send a PROXY protocol header with the client address on every new connection to a backend, see [PROXY protocol output](#proxy-protocol-output) (http and tcp). |
 | `proxy_protocol_in` | `false` | Require a PROXY protocol header (v1 or v2) at the start of every connection and use its source address as the client address and its destination as the address connected to, see [PROXY protocol input](#proxy-protocol-input) (http and tcp). Set `trusted_proxies` too: with it empty any directly connecting client can spoof its address. |
 | `match_timeout` | `"3s"` | Time a client has to send the PROXY header (`proxy_protocol_in`) and, on `tcp` servers with layer 4 matchers, the first bytes the matchers look at. |
-| `read_header_timeout` | `"30s"` (TLS handshake `"10s"`) | Time a client has to send the request headers; slower clients are disconnected (http only). It also bounds the TLS handshake (`http` and `tcp` servers with `tls`) and the time to the first complete request head of a connection, HTTP/2 included, so clients that connect and send nothing are closed too. When unset, request heads get 30 seconds and TLS handshakes 10 seconds. On a listener shared by several http servers, this and `idle_timeout` come from the first server. |
+| `read_header_timeout` | `"30s"` (TLS handshake `"10s"`) | Time a client has to send the request headers; slower clients are disconnected (http only). It also bounds the TLS handshake (`http` and `tcp` servers with `tls`) and the time to the first complete request head of a connection, HTTP/2 included, so clients that connect and send nothing are closed too. When unset, request heads get 30 seconds and TLS handshakes 10 seconds. On a listener shared by several http servers, this, `send_timeout` and `idle_timeout` come from the first server. |
+| `read_body_timeout` | `"60s"` | Longest time a client may send nothing of a request body rxh waits for: the client gets `408 Request Timeout`, the backend connection is closed and the backend counts no failure (http only, HTTP/1.1, HTTP/2 and HTTP/3). It is not a limit on the whole upload: every piece received starts it again, and time spent waiting for a slow backend does not count. It is suspended while a response is on its way to the client, so both directions of a stream can stay open, and does not apply to upgraded connections (WebSockets) nor to gRPC calls over HTTP/2 or HTTP/3 to `h2c` pools. `0` is rejected. Example: `read_body_timeout = "20s"`. |
+| `send_timeout` | `"60s"` | Longest time a client may take nothing of a response that is ready for it, like Nginx `send_timeout`: the connection is closed, or only the stream reset over HTTP/2 and HTTP/3 (http only). It is not a limit on the whole response: slow downloads that keep moving and event streams with nothing to send go on. Upgraded connections (WebSockets) have none. See [Clients that stop reading](#clients-that-stop-reading). `0` is rejected. Example: `send_timeout = "2m"`. |
 | `idle_timeout` | `"5m"` (http), unset (tcp) | Keep-alive HTTP connections without traffic and without requests in flight for this long are closed, HTTP/1 and HTTP/2 alike; for HTTP/3, connections without requests in flight, see [HTTP/3](#http3). For `tcp`, a connection with no traffic in either direction for this long is closed; unset, it never is. |
 | `stream_timeout` | unset | Maximum lifetime of upgraded HTTP tunnels (WebSockets) and of `tcp` connections. |
 | `stream_close_delay` | unset | Upgraded HTTP tunnels (WebSockets) are closed this long after the listener stops, on a reload that replaces it or on shutdown; `"0s"` closes them at once, like Caddy's default. Spreading the reconnects of many clients over the delay avoids a thundering herd. Unset keeps tunnels open across reloads until either side ends them. `rxh stop` and `rxh upgrade` wait for the delay, for `grace_period` at most if that is set; with neither key, tunnels end with the process. Example: `stream_close_delay = "5m"` (http only). |
 | `udp_idle_timeout` | `"60s"` | Idle time after which a UDP client session ends (udp only), above `0s`. |
 | `request`, `response`, `cache`, `encode` | | Same as in `match` entries, for the single pattern form. |
 
-A `udp` server takes exactly one `forward` and no `match`. A `tcp` server
+A `udp` server takes exactly one `forward` and no `match`, and its backends
+are plain: `https://` and `unix//` addresses and pools with a `tls` table are
+rejected, also when a backend is added to a running pool. A `tcp` server
 takes one `forward`, or a `match` list of [layer 4 routes](#match-entries-of-tcp-servers-layer-4-routing).
 
 On Linux a `tcp` server moves the bytes with `splice(2)`, inside the kernel
@@ -3487,6 +3491,25 @@ listen = "0.0.0.0:5432"
 protocol = "tcp"
 forward = "10.0.0.5:5432"
 ```
+
+### Clients that stop reading
+
+`send_timeout` starts when rxh has something to write and the client leaves no
+room for it, so buffers on the way delay it:
+
+- Over TCP the response first fills the send buffer of rxh's socket and the
+  receive buffer of the client. On Linux they grow to several megabytes: 6 to
+  10 MB of a response went out in tests on one machine before the time
+  started. A response that fits in them is sent whole, and the client that
+  does not read it only holds an idle connection, which `idle_timeout` closes.
+- On Linux any byte the client acknowledges counts as progress. It is checked
+  every quarter of the limit, every 5 seconds at most, so the cut comes up to
+  that much later. On other systems only new room in the socket buffer counts,
+  which a client slower than about a megabyte per `send_timeout` may not make.
+- Over HTTP/2 and HTTP/3 a stream must take 16 KiB within the limit, about
+  270 bytes per second with the default. Clients announce new room in steps,
+  often half of their window: a client with a large window that reads very
+  slowly needs a longer `send_timeout`.
 
 ### Traffic splitting and canary releases
 
@@ -3996,7 +4019,6 @@ when it would end up in the path built by a `rewrite`.
 Path parameters (`/admin;x=1`) and the case of letters are not normalized:
 for a backend that ignores them, write rules that cover both (`"/admin*"`),
 or allow what is public instead of denying what is not.
-||||||| base
 
 ### Response cache
 
@@ -4428,6 +4450,12 @@ match = [
 | `{path}` | Path of the request. |
 | `{query}` | Query string without `?`, empty when there is none. |
 | `{uri}` | Path, plus `?query` when there is one. |
+
+A redirect never leaves the site because of the path: browsers take a
+`Location` that starts with `//` or `/\` for another host, so slashes and
+backslashes at its start that come from the request become a single `/`
+(`GET //other.example/` with `redirect = "{uri}"` goes to `/other.example/`).
+Two slashes written in the option itself stay.
 
 - `rewrite` must start with `/` and may carry a query
   (`"/search?q={query}"`); without one the query of the request is kept. It

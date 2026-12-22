@@ -371,6 +371,8 @@ impl Config {
 
             for (name, value) in [
                 ("read_header_timeout", server.read_header_timeout),
+                ("read_body_timeout", server.read_body_timeout),
+                ("send_timeout", server.send_timeout),
                 ("idle_timeout", server.idle_timeout),
                 ("stream_timeout", server.stream_timeout),
                 ("match_timeout", Some(server.match_timeout)),
@@ -381,10 +383,14 @@ impl Config {
                 }
             }
 
-            if server.protocol != Protocol::Http && server.stream_close_delay.is_some() {
-                return invalid(format!(
-                    "{label}: stream_close_delay only applies to http servers"
-                ));
+            for (name, value) in [
+                ("read_body_timeout", server.read_body_timeout),
+                ("send_timeout", server.send_timeout),
+                ("stream_close_delay", server.stream_close_delay),
+            ] {
+                if server.protocol != Protocol::Http && value.is_some() {
+                    return invalid(format!("{label}: {name} only applies to http servers"));
+                }
             }
 
             if server.protocol != Protocol::Http && server.rate_limit.is_some() {
@@ -698,14 +704,22 @@ impl Config {
                     Forward::Inline(group) => Some(&**group),
                     Forward::Split(_) => None,
                 }
-                && group
+            {
+                if group
                     .backends
                     .iter()
                     .any(|backend| backend.address.starts_with("unix/"))
-            {
-                return invalid(format!(
-                    "{label}: unix// backends are not supported for udp servers"
-                ));
+                {
+                    return invalid(format!(
+                        "{label}: unix// backends are not supported for udp servers"
+                    ));
+                }
+                if group.uses_tls() {
+                    return invalid(format!(
+                        "{label}: https:// backends and the tls table of a pool are not \
+                         supported for udp servers, datagrams are sent unencrypted"
+                    ));
+                }
             }
 
             if server.protocol == Protocol::Udp && server.tls.is_some() {
@@ -975,6 +989,8 @@ impl Config {
                 match_timeout: server.match_timeout,
                 udp_idle_timeout: server.udp_idle_timeout,
                 read_header_timeout: server.read_header_timeout,
+                read_body_timeout: server.read_body_timeout,
+                send_timeout: server.send_timeout,
                 idle_timeout: server.idle_timeout,
                 stream_timeout: server.stream_timeout,
                 stream_close_delay: server.stream_close_delay,
@@ -1983,6 +1999,20 @@ pub struct Server {
     #[schemars(with = "Option<DurationSchema>")]
     pub read_header_timeout: Option<Duration>,
 
+    /// Longest time a client may send nothing of a request body that the
+    /// proxy waits for (http only). Unset means 60 seconds, see
+    /// [`Server::body_timeout`].
+    #[serde(skip_serializing_if = "Option::is_none", with = "duration::option")]
+    #[schemars(with = "Option<DurationSchema>")]
+    pub read_body_timeout: Option<Duration>,
+
+    /// Longest time a client may take nothing of a response that is ready
+    /// for it (http only). Unset means 60 seconds, see
+    /// [`Server::response_send_timeout`].
+    #[serde(skip_serializing_if = "Option::is_none", with = "duration::option")]
+    #[schemars(with = "Option<DurationSchema>")]
+    pub send_timeout: Option<Duration>,
+
     /// Idle time after which a keep-alive HTTP connection or a `tcp`
     /// connection is closed. Unset means 5 minutes on `http` servers (see
     /// [`Server::http_idle_timeout`]) and no limit on `tcp` servers.
@@ -2018,6 +2048,20 @@ impl Server {
     #[must_use]
     pub fn http_idle_timeout(&self) -> Duration {
         self.idle_timeout.unwrap_or(default::HTTP_IDLE_TIMEOUT)
+    }
+
+    /// Longest time without progress of a request body: `read_body_timeout`,
+    /// or 60 seconds like Nginx.
+    #[must_use]
+    pub fn body_timeout(&self) -> Duration {
+        self.read_body_timeout.unwrap_or(default::CLIENT_TIMEOUT)
+    }
+
+    /// Longest time without progress of a response: `send_timeout`, or 60
+    /// seconds like Nginx.
+    #[must_use]
+    pub fn response_send_timeout(&self) -> Duration {
+        self.send_timeout.unwrap_or(default::CLIENT_TIMEOUT)
     }
 
     /// Whether this server answers HTTP/3: `http3` is not `false`, and it is
@@ -2203,6 +2247,12 @@ struct RawServer {
     read_header_timeout: Option<Duration>,
     #[serde(default, with = "duration::option")]
     #[schemars(with = "Option<DurationSchema>")]
+    read_body_timeout: Option<Duration>,
+    #[serde(default, with = "duration::option")]
+    #[schemars(with = "Option<DurationSchema>")]
+    send_timeout: Option<Duration>,
+    #[serde(default, with = "duration::option")]
+    #[schemars(with = "Option<DurationSchema>")]
     idle_timeout: Option<Duration>,
     #[serde(default, with = "duration::option")]
     #[schemars(with = "Option<DurationSchema>")]
@@ -2336,6 +2386,8 @@ impl TryFrom<RawServer> for Server {
             match_timeout: raw.match_timeout,
             udp_idle_timeout: raw.udp_idle_timeout,
             read_header_timeout: raw.read_header_timeout,
+            read_body_timeout: raw.read_body_timeout,
+            send_timeout: raw.send_timeout,
             idle_timeout: raw.idle_timeout,
             stream_timeout: raw.stream_timeout,
             stream_close_delay: raw.stream_close_delay,
@@ -5861,6 +5913,9 @@ mod default {
 
     pub const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+    /// `read_body_timeout` and `send_timeout`.
+    pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+
     pub fn response_header_timeout() -> Option<Duration> {
         Some(Duration::from_secs(60))
     }
@@ -7167,6 +7222,71 @@ mod tests {
                 message.contains(expected),
                 "{expected:?} not in {message:?}"
             );
+        }
+    }
+
+    #[test]
+    fn udp_servers_take_no_encrypted_backends() {
+        let udp = |forward: &str, pool: &str| {
+            Config::from_toml(&format!(
+                "{pool}\n[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"udp\"\n\
+                 forward = {forward}\n"
+            ))
+        };
+        let tls = "tls = { insecure_skip_verify = true }";
+        for (forward, pool) in [
+            ("\"https://10.0.0.1:53\"", String::new()),
+            (
+                "{ backends = [\"10.0.0.1:53\"], tls = { insecure_skip_verify = true } }",
+                String::new(),
+            ),
+            (
+                "\"@dns\"",
+                String::from("[upstream.dns]\nbackends = [\"https://10.0.0.1:53\"]"),
+            ),
+            (
+                "\"@dns\"",
+                format!("[upstream.dns]\nbackends = [\"10.0.0.1:53\"]\n{tls}"),
+            ),
+        ] {
+            let err = udp(forward, &pool).unwrap_err().to_string();
+            assert!(err.contains("not supported for udp servers"), "{err}");
+        }
+        udp("\"10.0.0.1:53\"", "").unwrap();
+        udp("\"@dns\"", "[upstream.dns]\nbackends = [\"10.0.0.1:53\"]").unwrap();
+    }
+
+    #[test]
+    fn client_progress_timeouts() {
+        let server = |options: &str| {
+            Config::from_toml(&format!(
+                "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"a:1\"\n{options}\n"
+            ))
+        };
+        let config = server("").unwrap();
+        assert_eq!(config.servers[0].body_timeout(), Duration::from_secs(60));
+        assert_eq!(
+            config.servers[0].response_send_timeout(),
+            Duration::from_secs(60)
+        );
+        let config = server("read_body_timeout = \"5s\"\nsend_timeout = \"2m\"").unwrap();
+        assert_eq!(config.servers[0].body_timeout(), Duration::from_secs(5));
+        assert_eq!(
+            config.servers[0].response_send_timeout(),
+            Duration::from_secs(120)
+        );
+        for name in ["read_body_timeout", "send_timeout"] {
+            let err = server(&format!("{name} = \"0s\"")).unwrap_err();
+            assert!(err.to_string().contains("greater than zero"), "{err}");
+            assert!(server(&format!("{name} = \"soon\"")).is_err());
+            for protocol in ["tcp", "udp"] {
+                let err = server(&format!("{name} = \"5s\"\nprotocol = \"{protocol}\""));
+                let err = err.unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!("{name} only applies to http")),
+                    "{err}"
+                );
+            }
         }
     }
 
