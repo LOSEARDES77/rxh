@@ -76,6 +76,72 @@ async fn rewrite_and_method_change_the_upstream_request() {
 }
 
 #[tokio::test]
+async fn strip_prefix_takes_whole_segments_off_the_path() {
+    let (backend, mut requests) = util::interceptor().await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\ntrusted_proxies = [\"127.0.0.2\"]\nmatch = [\n\
+         {{ uri = \"/v1\", strip_prefix = \"/v1/\", rewrite = \"/inner{{path}}\", \
+            forward = \"{backend}\" }},\n\
+         {{ uri = \"/docs\", strip_prefix = \"/docs\", redirect = \"https://docs.test{{uri}}\" }},\n\
+         {{ strip_prefix = \"/api\", forward = \"{backend}\" }},\n]\n"
+    ))[0];
+    for (sent, received, prefix) in [
+        ("/api/users?q=1", "/users?q=1", Some("/api")),
+        ("/api", "/", Some("/api")),
+        ("/api?q", "/?q", Some("/api")),
+        ("/api/", "/", Some("/api")),
+        // What follows stays as the client wrote it.
+        ("/api/a%2Fb//%61/", "/a%2Fb//%61/", Some("/api")),
+        ("/%61pi/users", "/users", Some("/api")),
+        ("/x/../api/users", "/users", Some("/api")),
+        ("/api;v=1/users", "/users", Some("/api")),
+        // Never the name of a host.
+        ("/api//evil.test/", "/evil.test/", Some("/api")),
+        ("/apis", "/apis", None),
+        ("/other", "/other", None),
+        // Before the rewrite.
+        ("/v1/users?q=1", "/inner/users?q=1", Some("/v1")),
+    ] {
+        let request = Request::get(sent)
+            .header("host", "a.test")
+            .header("x-forwarded-prefix", "/forged")
+            .body(Empty::new())
+            .expect("valid request");
+        util::send(proxy, request).await;
+        let seen = requests.recv().await.unwrap();
+        assert_eq!(seen.uri, received, "{sent}");
+        let forwarded: Option<&str> = seen
+            .headers
+            .get("x-forwarded-prefix")
+            .map(|value| value.to_str().unwrap());
+        assert_eq!(forwarded, prefix, "{sent}");
+    }
+    let (_, headers, _) = get_host(proxy, "a.test", "/docs/a?q=1").await;
+    assert_eq!(location(&headers), "https://docs.test/a?q=1");
+    // The rest would leave the prefix.
+    let (status, _, _) = get_host(proxy, "a.test", "/api/x%2F..%2F..%2Fadmin").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn strip_prefix_adds_to_the_prefix_of_a_trusted_proxy() {
+    let (backend, mut requests) = util::interceptor().await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\ntrusted_proxies = [\"127.0.0.1\"]\n\
+         strip_prefix = \"/api\"\nignore_case = true\nforward = \"{backend}\"\n"
+    ))[0];
+    let request = Request::get("/API/users")
+        .header("host", "a.test")
+        .header("x-forwarded-prefix", "/shop/")
+        .body(Empty::new())
+        .expect("valid request");
+    util::send(proxy, request).await;
+    let seen = requests.recv().await.unwrap();
+    assert_eq!(seen.uri, "/users");
+    assert_eq!(seen.headers["x-forwarded-prefix"], "/shop/api");
+}
+
+#[tokio::test]
 async fn rewrite_that_yields_an_invalid_uri_answers_400() {
     let (backend, mut requests) = util::interceptor().await;
     let proxy = util::spawn(&format!(

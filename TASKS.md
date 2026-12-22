@@ -488,25 +488,25 @@ in this order:
 
 ## P3: small bugs
 
-- [ ] **T60.** `[run]` `Host: a.test.` (final dot) gives `404`. Ignore it in
+- [x] **T60.** `[run]` `Host: a.test.` (final dot) gives `404`. Ignore it in
       `HostPattern::matches` and SNI.
-- [ ] **T61.** `[run]` More than 100 headers gives `431`, or `502` when they come
+- [x] **T61.** `[run]` More than 100 headers gives `431`, or `502` when they come
       from the backend. Raise or expose the limit.
-- [ ] **T62.** `[run]` `CONNECT` and `OPTIONS *` give `404`. Use `405` or `501` for
+- [x] **T62.** `[run]` `CONNECT` and `OPTIONS *` give `404`. Use `405` or `501` for
       the first.
 - [ ] **T63.** `[run]` The `lb` cookie has no `HttpOnly`, and no `SameSite` over
       HTTP. Add `HttpOnly`.
 - [ ] **T64.** `[run]` Port 0 is accepted as a backend.
 - [ ] **T65.** `[run]` `.webmanifest` and `.yaml` are served as
       `application/octet-stream`.
-- [ ] **T66.** `[run]` Requests without a route use the metric label
+- [x] **T66.** `[run]` Requests without a route use the metric label
       `127.0.0.1:80 (web)` and the others `web`.
 - [ ] **T67.** `[run]` A self-signed certificate in `tls.ca` fails with
       `Other(OtherError(CaUsedAsEndEntity))`. Explain it, or accept an exact match.
       `[code]` `stream.rs:317` names the certificate when the key is wrong.
 - [ ] **T68.** `[audit]` If only the A lookup fails, IPv4 members are removed
       (`dynamic.rs:102`).
-- [ ] **T69.** `[audit]` HTTP/3 accepts `connection` and `transfer-encoding`, which
+- [x] **T69.** `[audit]` HTTP/3 accepts `connection` and `transfer-encoding`, which
       RFC 9114 section 4.2 calls malformed.
 - [ ] **T70.** Admin API: `[run]` a body too large gives `400`, not `413`
       (`config_api.rs:680`); `[audit]` `?address=` is not percent-decoded
@@ -530,7 +530,7 @@ in this order:
       directory listings are not sorted.
 - [ ] **T78.** `[run]` A client that closes its sending side after the request gets
       no response. Decide whether to support it, and document it.
-- [ ] **T79.** `[run]` Docs and output: the docs say `TE` is removed, but
+- [x] **T79.** `[run]` Docs and output: the docs say `TE` is removed, but
       `te: trailers` is forwarded; the listener count of `rxh validate` leaves out
       the redirect listener.
 
@@ -538,7 +538,7 @@ in this order:
 
 ## Improvements: how it works
 
-- [ ] **T80. Strip a path prefix.** The most useful missing feature. Neither
+- [x] **T80. Strip a path prefix.** The most useful missing feature. Neither
       `rewrite` nor `uri` can turn `/api/users` into `/users`, which Caddy
       (`handle_path`), nginx and Traefik all do. Add `strip_prefix = "/api"`, send
       `X-Forwarded-Prefix`, and use it in `rxh adapt`, which today only warns.
@@ -551,9 +551,9 @@ in this order:
       before repeating the same one.
 - [ ] **T83. Retry after a header timeout.** `[code]` A GET that times out gets
       `504` even with `retries` and healthy backends left.
-- [ ] **T84. Whole path segments in `uri`.** **Decision.** `uri = "/old"` also matches
+- [x] **T84. Whole path segments in `uri`.** `uri = "/old"` also matches
       `/oldfoo`. Match `/old` and `/old/...` only, with a migration note.
-- [ ] **T85. Request identifier.** The JSON log has a random `request_id` that
+- [x] **T85. Request identifier.** The JSON log has a random `request_id` that
       nobody else sees. Send it as `X-Request-Id` to the backend and the client,
       and keep the one from a trusted proxy.
 - [ ] **T86. Cache.** Do after T02. Store responses without `Content-Length`, add
@@ -564,8 +564,8 @@ in this order:
       responses get them, so `Cache-Control` cannot be set on static files.
 - [ ] **T89. `try_files` for single-page apps:** serve the file if it exists, else
       `/index.html`.
-- [ ] **T90. Regular expressions in `path`,** with captures for `rewrite`.
-- [ ] **T93. Case-insensitive paths.** `[run]` Caddy ignores the case of paths and RXH
+- [x] **T90. Regular expressions in `path`,** with captures for `rewrite`.
+- [x] **T93. Case-insensitive paths.** `[run]` Caddy ignores the case of paths and RXH
       does not: after `rxh adapt`, `/ADMIN/x` gets past a rule for `/admin/*`. The
       command reports it and exits 1 for most Caddyfiles that protect a path. Add
       an option to the matcher, use it in the adapter, and drop the failure. Same

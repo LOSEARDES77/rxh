@@ -170,14 +170,17 @@ mod tests {
         assert_eq!(
             routes(server),
             [
-                value("{ path = [\"/old\"], redirect = { to = \"/new\", status = 301 } }"),
+                value(
+                    "{ path = [\"/old\"], redirect = { to = \"/new\", status = 301 }, \
+                     ignore_case = true }"
+                ),
                 value(
                     "{ path = [\"/static/*\"], uri = \"/static\", serve = { root = \"/srv/static\", browse = true }, \
-                     encode = [\"gzip\"] }"
+                     encode = [\"gzip\"], ignore_case = true }"
                 ),
                 value(
                     "{ path = [\"/api/*\"], forward = \"127.0.0.1:3000\", response = { headers \
-                     = { remove = [\"Server\"] } }, encode = [\"gzip\"] }"
+                     = { remove = [\"Server\"] } }, encode = [\"gzip\"], ignore_case = true }"
                 ),
                 value("{ serve = { root = \".\", browse = false }, encode = [\"gzip\"] }"),
             ]
@@ -238,7 +241,10 @@ mod tests {
         assert_eq!(
             routes(server),
             [
-                value("{ path = [\"/docs\"], redirect = \"https://docs.example.com{path}\" }"),
+                value(
+                    "{ path = [\"/docs\"], redirect = \"https://docs.example.com{path}\", \
+                     ignore_case = true }"
+                ),
                 value("{ forward = [\"{env.BACKEND}\", \"{env.OTHER}\"] }"),
             ]
         );
@@ -417,7 +423,6 @@ mod tests {
             (4, "fastcgi_pass: answered with a plain 403"),
             (5, "with variables"),
             (6, "return 200 ok: answered with a plain 403"),
-            (7, "URI /app/ of proxy_pass"),
             (7, "variable $remote_addr"),
         ] {
             assert!(has_warning(&warnings, line, text), "{text}: {warnings:?}");
@@ -432,7 +437,7 @@ mod tests {
                 denied("path = \"*.php\""),
                 denied("path = \"/x*\""),
                 denied("path = \"/y*\""),
-                value("{ forward = \"127.0.0.1:3000\" }")
+                value("{ forward = \"127.0.0.1:3000\", rewrite = \"/app{path}\" }")
             ]
         );
     }
@@ -611,14 +616,122 @@ mod tests {
     }
 
     #[test]
-    fn caddyfile_path_with_another_case_is_reported() {
-        let body = |path: &str| format!("respond {path} 403\nreverse_proxy :1");
-        assert!(!caddy(&body("/1/*")).1);
-        assert!(caddy(&body("/admin/*")).1, "/ADMIN/ is open in rxh");
-        // Nothing to get to: the rest asks for the same.
-        let same =
-            format!("basic_auth {{\nbob {HASH}\n}}\nreverse_proxy /a/* :1\nreverse_proxy :2");
-        assert!(!caddy(&same).1);
+    fn caddyfile_paths_ignore_case() {
+        for path in ["/admin/*", "/ADMIN", "/\u{e9}"] {
+            let (routes, is_unsafe) = caddy(&format!("respond {path} 403\nreverse_proxy :1"));
+            assert!(!is_unsafe, "{path}");
+            assert_eq!(
+                routes,
+                [
+                    denied(&format!("path = [\"{path}\"], ignore_case = true")),
+                    value("{ forward = \"127.0.0.1:1\" }"),
+                ]
+            );
+        }
+        let (routes, _) = caddy("respond /1/* 403\nreverse_proxy :1");
+        assert!(routes[0].get("ignore_case").is_none(), "no letters");
+        // Another difference between the paths of both still counts.
+        assert!(!caddy("respond /a/*/b 403\nreverse_proxy :1").1);
+        assert!(
+            caddy(&format!(
+                "route {{\nreverse_proxy /a/*/b :2\nbasic_auth {{\nbob {HASH}\n}}\nreverse_proxy :1\n}}"
+            ))
+            .1
+        );
+    }
+
+    #[test]
+    fn caddyfile_handle_path_strips_the_prefix() {
+        let site = |body: &str| convert(&format!(":80 {{\n{body}\n}}\n"), Adapter::Caddyfile);
+        let (document, warnings) = site(
+            "handle_path /1/2/* {\nredir https://b.test{uri}\n}\n\
+             handle_path /1/* {\nhandle_path /3/* {\nreverse_proxy :1\n}\n}",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            routes(&servers(&document)[0]),
+            [
+                value(
+                    "{ path = [\"/1/2/*\"], strip_prefix = \"/1/2\", redirect = \"https://b.test{uri}\" }"
+                ),
+                value(
+                    "{ path = [\"/1/3/*\"], strip_prefix = \"/1/3\", forward = \"127.0.0.1:1\" }"
+                ),
+            ]
+        );
+
+        // `/12` is not inside `/1`: files do not have it, and no other route
+        // gets it.
+        let (document, warnings) =
+            site("handle_path /1* {\nfile_server\n}\nhandle {\nreverse_proxy :1\n}");
+        assert!(has_warning(&warnings, 3, "whole path segments"));
+        let routes = routes(&servers(&document)[0]);
+        assert_eq!(routes[0]["uri"].as_str(), Some("/1"));
+        assert_eq!(routes[1], denied("path = [\"/1*\"]"));
+        assert_eq!(routes[2], value("{ forward = \"127.0.0.1:1\" }"));
+    }
+
+    #[test]
+    fn nginx_uri_of_proxy_pass_replaces_the_location() {
+        let (document, warnings) = convert(
+            "server {\nlisten 80;\n\
+             location /a/ { proxy_pass http://h:1/; }\n\
+             location /b/c/ { proxy_pass http://h:1/v2/; }\n\
+             location = /d { proxy_pass http://h:1/e; }\n\
+             location /files { alias /srv; }\n\
+             location / { proxy_pass http://h:1/app/; }\n}\n",
+            Adapter::Nginx,
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(has_warning(&warnings, 6, "only start with /files"));
+        assert_eq!(
+            routes(&servers(&document)[0]),
+            [
+                value("{ path = \"/d\", forward = \"h:1\", rewrite = \"/e\" }"),
+                value(
+                    "{ path = \"/files*\", uri = \"/files\", serve = { root = \"/srv\", browse = false } }"
+                ),
+                denied("path = \"/files*\""),
+                value(
+                    "{ path = \"/b/c/*\", forward = \"h:1\", strip_prefix = \"/b/c\", \
+                     rewrite = \"/v2{path}\" }"
+                ),
+                value("{ path = \"/a/*\", forward = \"h:1\", strip_prefix = \"/a\" }"),
+                value("{ forward = \"h:1\", rewrite = \"/app{path}\" }"),
+            ]
+        );
+
+        // Not whole segments on both sides: `/xy` would become `/y`.
+        for (location, uri) in [
+            ("/x", "/"),
+            ("/x/", "/y"),
+            ("/x", "/y"),
+            ("/x/", "/?a=1&b=/"),
+        ] {
+            let (document, warnings) = convert(
+                &format!(
+                    "server {{\nlisten 80;\nlocation {location} {{ proxy_pass http://h:1{uri}; }}\n}}\n"
+                ),
+                Adapter::Nginx,
+            );
+            assert!(has_warning(
+                &warnings,
+                3,
+                "forwards the request path unchanged"
+            ));
+            let route = &routes(&servers(&document)[0])[0];
+            assert!(route.get("strip_prefix").is_none() && route.get("rewrite").is_none());
+        }
+
+        // What refuses everybody has no use for it.
+        let (routes, _) = nginx(
+            "location /a/ { proxy_pass http://h:1/b/; return 403; }\n\
+             location /b/ { auth_basic x; proxy_pass http://h:1/b/; }",
+        );
+        assert_eq!(
+            routes,
+            [denied("path = \"/a/*\""), denied("path = \"/b/*\"")]
+        );
     }
 
     #[test]
@@ -661,7 +774,10 @@ mod tests {
     #[test]
     fn caddyfile_php_sources_are_not_served() {
         let (routes, _) = caddy("root * /srv\nphp_fastcgi unix//run/php.sock\nfile_server");
-        assert_eq!(routes[0], denied("path = [\"*.php\", \"*.php/*\"]"));
+        assert_eq!(
+            routes[0],
+            denied("path = [\"*.php\", \"*.php/*\"], ignore_case = true")
+        );
         assert!(routes[1].get("serve").is_some());
     }
 
@@ -861,11 +977,19 @@ mod tests {
             assert!(!is_unsafe, "{body}");
             assert!(routes.iter().any(|route| route.get("forward").is_some()));
         }
-        // The spelling in the file is still refused.
-        let (routes, is_unsafe) =
-            nginx("location ~* \\.bak$ { deny all; }\nlocation / { proxy_pass http://h:1; }");
-        assert!(is_unsafe);
-        assert_eq!(routes[0], denied("path = \"*.bak\""));
+    }
+
+    #[test]
+    fn nginx_case_insensitive_locations() {
+        let (routes, is_unsafe) = nginx(
+            "location ~* \\.bak$ { deny all; }\nlocation ~ \\.old$ { deny all; }\n\
+             location ~* \\.key$ { proxy_pass http://h:2; internal; }\n\
+             location / { proxy_pass http://h:1; }",
+        );
+        assert!(!is_unsafe);
+        assert_eq!(routes[0], denied("path = \"*.bak\", ignore_case = true"));
+        assert_eq!(routes[1], denied("path = \"*.old\""));
+        assert_eq!(routes[2], denied("path = \"*.key\", ignore_case = true"));
     }
 
     #[test]
@@ -919,7 +1043,6 @@ mod tests {
             assert_eq!(route["forward"].as_str(), Some("unix//run/app.sock"));
         }
         for (line, text) in [
-            (5, "URI /api/ of proxy_pass"),
             (6, "try_files $uri /index.html"),
             (8, "ssl_protocols without TLSv1.3"),
             (9, "directive ssl_ciphers"),
@@ -929,7 +1052,7 @@ mod tests {
         ] {
             assert!(has_warning(&warnings, line, text), "{text}: {warnings:?}");
         }
-        assert_eq!(warnings.len(), 7, "{warnings:?}");
+        assert_eq!(warnings.len(), 6, "{warnings:?}");
     }
 
     #[test]

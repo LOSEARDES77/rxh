@@ -35,8 +35,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::address::{self, BackendAddress, Scheme};
 use crate::country::CountryCode;
 use crate::duration::{self, DurationSchema};
-use crate::matcher::{HostPattern, RequestMatcher};
+use crate::matcher::{self, HostPattern, RequestMatcher};
 use crate::net::IpNet;
+use crate::path::{self, Case};
 use crate::size::{self, SizeSchema};
 use crate::status::StatusMatcher;
 use crate::template::{HeaderTemplate, Template};
@@ -443,9 +444,9 @@ impl Config {
             for (pattern_index, pattern) in &server.entries() {
                 if server.protocol != Protocol::Http && pattern.has_http_options() {
                     return invalid(format!(
-                        "{label}: match[{pattern_index}]: rewrite, request, response, \
-                         handle_response, mirror, encode, cache and response_header_timeout only \
-                         apply to http servers"
+                        "{label}: match[{pattern_index}]: strip_prefix, rewrite, request, \
+                         response, handle_response, mirror, encode, cache and \
+                         response_header_timeout only apply to http servers"
                     ));
                 }
                 if server.protocol != Protocol::Http
@@ -2212,6 +2213,7 @@ struct RawServer {
     forward: Option<Forward>,
     serve: Option<FileServer>,
     redirect: Option<Redirect>,
+    strip_prefix: Option<String>,
     rewrite: Option<String>,
     #[serde(default)]
     encode: Vec<Encoding>,
@@ -2222,6 +2224,8 @@ struct RawServer {
     #[serde(default, deserialize_with = "one_or_many")]
     #[schemars(with = "OneOrMany<String>")]
     path: Vec<String>,
+    #[serde(default)]
+    ignore_case: bool,
     #[serde(default, deserialize_with = "one_or_many")]
     #[schemars(with = "OneOrMany<String>")]
     method: Vec<String>,
@@ -2321,10 +2325,12 @@ impl TryFrom<RawServer> for Server {
 
         let has_inline_options = raw.uri.is_some()
             || !raw.path.is_empty()
+            || raw.ignore_case
             || !raw.method.is_empty()
             || !raw.header.is_empty()
             || !raw.query.is_empty()
             || !raw.remote_ip.is_empty()
+            || raw.strip_prefix.is_some()
             || raw.rewrite.is_some()
             || raw.request.is_some()
             || raw.response.is_some()
@@ -2341,19 +2347,21 @@ impl TryFrom<RawServer> for Server {
             }
             (Some(_), None) if has_inline_options => {
                 return Err(String::from(
-                    "'uri', 'path', 'method', 'header', 'query', 'remote_ip', 'rewrite', \
-                     'request', 'response', 'handle_response', 'mirror', 'encode' and 'cache' \
-                     go inside each 'match' entry",
+                    "'uri', 'path', 'ignore_case', 'method', 'header', 'query', 'remote_ip', \
+                     'strip_prefix', 'rewrite', 'request', 'response', 'handle_response', \
+                     'mirror', 'encode' and 'cache' go inside each 'match' entry",
                 ));
             }
             (Some(patterns), None) if !patterns.is_empty() => patterns,
             (None, Some(action)) => vec![Pattern {
                 uri: raw.uri.unwrap_or_else(default::uri),
                 path: raw.path,
+                ignore_case: raw.ignore_case,
                 method: raw.method,
                 header: raw.header,
                 query: raw.query,
                 remote_ip: raw.remote_ip,
+                strip_prefix: raw.strip_prefix,
                 rewrite: raw.rewrite,
                 request: raw.request.unwrap_or_default(),
                 response: raw.response.unwrap_or_default(),
@@ -2436,7 +2444,8 @@ impl TryFrom<RawServer> for Server {
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pattern {
-    /// Path prefix to match against.
+    /// Path prefix to match against, by whole segments: `/old` takes `/old`
+    /// and `/old/...`, not `/oldfoo` (`path = "/old*"` does).
     #[serde(default = "default::uri")]
     pub uri: String,
 
@@ -2450,7 +2459,9 @@ pub struct Pattern {
     #[schemars(with = "OneOrMany<String>")]
     pub host: Vec<String>,
 
-    /// Path patterns: `/exact`, `/prefix/*`, `*.suffix`, `/a/*/b`.
+    /// Path patterns: `/exact`, `/prefix/*`, `*.suffix`, `/a/*/b`, or `~`
+    /// and a regular expression (`~^/user/([0-9]+)$`), whose groups
+    /// `rewrite` and `redirect` take as `{re.1}` or `{re.NAME}`.
     #[serde(
         default,
         deserialize_with = "one_or_many",
@@ -2458,6 +2469,11 @@ pub struct Pattern {
     )]
     #[schemars(with = "OneOrMany<String>")]
     pub path: Vec<String>,
+
+    /// Compare `uri`, `path` and `strip_prefix` without regard to case, for
+    /// backends that do so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_case: bool,
 
     /// HTTP methods, case insensitive.
     #[serde(
@@ -2524,6 +2540,12 @@ pub struct Pattern {
     /// What to do when the pattern matches.
     #[serde(flatten)]
     pub action: Action,
+
+    /// Path segments taken off the start of the request path before `rewrite`
+    /// and `redirect` see it and before it is forwarded; the backend gets
+    /// them in `X-Forwarded-Prefix`. Other paths stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_prefix: Option<String>,
 
     /// New URI of the request before it is forwarded or served, a
     /// [`Template`] starting with `/`. Without a `?` the query is kept.
@@ -2621,6 +2643,7 @@ impl Pattern {
             uri: default::uri(),
             host: Vec::new(),
             path: Vec::new(),
+            ignore_case: false,
             method: Vec::new(),
             header: BTreeMap::new(),
             query: BTreeMap::new(),
@@ -2635,6 +2658,7 @@ impl Pattern {
             security_headers: None,
             cors: None,
             action,
+            strip_prefix: None,
             rewrite: None,
             request: RequestConfig::default(),
             response: ResponseConfig::default(),
@@ -2652,8 +2676,60 @@ impl Pattern {
         }
     }
 
-    /// Checks `rewrite` and `request.method`.
+    /// The segments `strip_prefix` takes off, in canonical form and without a
+    /// final slash.
+    #[must_use]
+    pub fn stripped_prefix(&self) -> Option<String> {
+        let prefix = self.strip_prefix.as_deref()?;
+        Some(path::canonical_prefix(prefix.trim_end_matches('/')))
+    }
+
+    fn validate_strip_prefix(&self) -> Result<(), String> {
+        let (Some(written), Some(prefix)) = (&self.strip_prefix, self.stripped_prefix()) else {
+            return Ok(());
+        };
+        if matches!(self.action, Action::Serve(_)) {
+            return Err(String::from(
+                "strip_prefix does not apply to serve, which takes uri off the path",
+            ));
+        }
+        let has_dots = prefix.split('/').any(|part| matches!(part, "." | ".."));
+        let is_path = prefix.starts_with('/')
+            && !has_dots
+            && !written.contains(|c: char| c.is_control() || "*?#{}".contains(c));
+        if !is_path {
+            return Err(format!(
+                "strip_prefix: {written:?} must be the start of a path, like \"/api\", without \
+                 wildcards or placeholders"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks that `path` has each group `template`, the value of `key`,
+    /// asks for.
+    fn validate_captures(&self, key: &str, template: &Template) -> Result<(), String> {
+        if template.captures().next().is_none() {
+            return Ok(());
+        }
+        let regexps = matcher::path_regexps(&self.path, Case::Sensitive)?;
+        for group in template.captures() {
+            let is_known = regexps.iter().any(|regexp| match group.parse::<usize>() {
+                Ok(index) => index < regexp.captures_len(),
+                Err(_) => regexp.capture_names().flatten().any(|name| name == group),
+            });
+            if !is_known {
+                return Err(format!(
+                    "{key}: no regular expression in path has the group of {{re.{group}}}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks `strip_prefix`, `rewrite` and `request.method`.
     fn validate_rewrite(&self) -> Result<(), String> {
+        self.validate_strip_prefix()?;
         if matches!(self.action, Action::Redirect(_))
             && (self.rewrite.is_some() || self.request.method.is_some())
         {
@@ -2661,8 +2737,14 @@ impl Pattern {
                 "rewrite and request.method do not apply to redirect",
             ));
         }
+        if let Action::Redirect(redirect) = &self.action
+            && let Ok(template) = Template::for_route(&redirect.to)
+        {
+            self.validate_captures("redirect", &template)?;
+        }
         if let Some(rewrite) = &self.rewrite {
-            let template: Template = rewrite.parse().map_err(|err| format!("rewrite: {err}"))?;
+            let template = Template::for_route(rewrite).map_err(|err| format!("rewrite: {err}"))?;
+            self.validate_captures("rewrite", &template)?;
             let sample = template.render("example.com", &http::Uri::from_static("/a?b=c"));
             if !rewrite.starts_with('/')
                 || rewrite.contains('#')
@@ -2736,17 +2818,19 @@ impl Pattern {
         self.uri != "/"
             || !self.host.is_empty()
             || !self.path.is_empty()
+            || self.ignore_case
             || !self.method.is_empty()
             || !self.header.is_empty()
             || !self.query.is_empty()
     }
 
-    /// Returns true if the entry sets `rewrite`, `request`, `response`,
+    /// Returns true if the entry sets `strip_prefix`, `rewrite`, `request`, `response`,
     /// `handle_response`, `mirror`, `encode` or `cache`, which only HTTP
     /// servers use.
     fn has_http_options(&self) -> bool {
         !self.encode.is_empty()
             || !self.mirror.is_empty()
+            || self.strip_prefix.is_some()
             || self.rewrite.is_some()
             || self.request != RequestConfig::default()
             || self.response != ResponseConfig::default()
@@ -2966,7 +3050,7 @@ impl From<RedirectOption> for Redirect {
 
 impl Redirect {
     fn validate(&self) -> Result<(), String> {
-        self.to.parse::<Template>()?;
+        Template::for_route(&self.to)?;
         self.validate_status()
     }
 
@@ -9045,6 +9129,110 @@ serve = { root = ".", browse = false, hide = [".git"], precompressed = ["br"] }
         )
         .unwrap();
         assert_eq!(config.servers[0].patterns[0].rewrite.as_deref(), Some("/x"));
+    }
+
+    #[test]
+    fn strip_prefix_ignore_case_and_regular_expressions_parse() {
+        let config = Config::from_toml(
+            r#"
+            [[server]]
+            listen = "127.0.0.1:1"
+            ignore_case = true
+            strip_prefix = "/api/"
+            forward = "127.0.0.1:2"
+
+            [[server]]
+            listen = "127.0.0.1:3"
+            match = [
+                { path = '~^/u/(\d+)/(?<tab>\w+)$', rewrite = "/{re.tab}?id={re.1}", forward = "127.0.0.1:2" },
+                { path = ['/x', '~^/old/(.*)'], redirect = "/new/{re.1}" },
+                { strip_prefix = "/a b/%63", redirect = "https://b.test{uri}" },
+            ]
+            "#,
+        )
+        .unwrap();
+        let pattern = &config.servers[0].patterns[0];
+        assert!(pattern.ignore_case);
+        assert_eq!(pattern.stripped_prefix().as_deref(), Some("/api"));
+        let patterns = &config.servers[1].patterns;
+        assert!(!patterns[0].ignore_case);
+        assert_eq!(patterns[0].stripped_prefix(), None);
+        assert_eq!(patterns[2].stripped_prefix().as_deref(), Some("/a%20b/c"));
+    }
+
+    #[test]
+    fn invalid_strip_prefix_ignore_case_and_regular_expressions_are_rejected() {
+        let server = |options: &str| format!("[[server]]\nlisten = \"127.0.0.1:1\"\n{options}");
+        let forward = |options: &str| server(&format!("forward = \"127.0.0.1:2\"\n{options}"));
+        let huge = format!("path = '~^/({}){{1000}}$'", "[a-z]{1000}");
+
+        for (text, expected) in [
+            (
+                forward("strip_prefix = \"\""),
+                "must be the start of a path",
+            ),
+            (
+                forward("strip_prefix = \"/\""),
+                "must be the start of a path",
+            ),
+            (
+                forward("strip_prefix = \"api\""),
+                "must be the start of a path",
+            ),
+            (
+                forward("strip_prefix = \"/a/*\""),
+                "must be the start of a path",
+            ),
+            (
+                forward("strip_prefix = \"/a?b\""),
+                "must be the start of a path",
+            ),
+            (
+                forward("strip_prefix = \"/a/../b\""),
+                "must be the start of a path",
+            ),
+            (
+                forward("strip_prefix = \"/{path}\""),
+                "must be the start of a path",
+            ),
+            (
+                server("serve = \"/srv\"\nstrip_prefix = \"/a\""),
+                "does not apply to serve",
+            ),
+            (
+                forward("protocol = \"tcp\"\nstrip_prefix = \"/a\""),
+                "only apply to http",
+            ),
+            (forward("ignore_case = \"yes\""), "ignore_case"),
+            (
+                server("match = [{ forward = \"127.0.0.1:2\" }]\nignore_case = true"),
+                "inside each 'match' entry",
+            ),
+            (
+                server("match = [{ forward = \"127.0.0.1:2\" }]\nstrip_prefix = \"/a\""),
+                "inside each 'match' entry",
+            ),
+            (forward("path = \"~^/(a\""), "unclosed group"),
+            (forward(&huge), "size limit"),
+            (forward("path = \"~^/caf\u{e9}\""), "write %C3%A9"),
+            (forward("path = \"~^/a b\""), "write %20"),
+            (forward("path = \"a\""), "with ~ for a regular expression"),
+            (
+                forward("path = \"~^/(a)\"\nrewrite = \"/{re.2}\""),
+                "rewrite: no regular expression in path has the group of {re.2}",
+            ),
+            (
+                forward("path = \"/a\"\nrewrite = \"/{re.1}\""),
+                "rewrite: no regular expression",
+            ),
+            (
+                server("path = \"~^/(a)\"\nredirect = \"/{re.name}\""),
+                "redirect: no regular expression in path has the group of {re.name}",
+            ),
+        ] {
+            let message = invalid(&text);
+            assert!(message.contains(expected), "{text}\n=> {message}");
+        }
     }
 
     #[test]

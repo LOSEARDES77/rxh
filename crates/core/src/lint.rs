@@ -10,7 +10,7 @@ use crate::config::{
     Action, Cache, CatalogKind, Config, Forward, Pattern, Protocol, Server, Tls, UpstreamGroup,
 };
 use crate::matcher::HostPattern;
-use crate::path;
+use crate::path::{self, Case};
 
 /// How bad a [`Finding`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,12 +89,30 @@ pub fn lint(config: &Config) -> Vec<Finding> {
     for (index, server) in config.servers.iter().enumerate() {
         for (position, pattern) in server.entries() {
             let label = entry_label(server, index, &position);
-            // `*` is the target of `OPTIONS *`.
-            if !matches!(pattern.uri.as_str(), "" | "*") && !pattern.uri.starts_with('/') {
+            if !pattern.uri.is_empty() && !pattern.uri.starts_with('/') {
                 findings.push(Finding::error(format!(
                     "{label}: uri {:?} never matches, a path starts with /",
                     pattern.uri
                 )));
+            }
+            let uri = path::canonical_prefix(&pattern.uri);
+            // `/.` was a prefix of every dotfile until `uri` took whole segments.
+            if uri.split('/').any(|segment| matches!(segment, "." | "..")) {
+                findings.push(Finding::error(format!(
+                    "{label}: uri {:?} never matches, paths are compared without . and .. \
+                     segments; path = \"/.*\" takes the names that start with a dot",
+                    pattern.uri
+                )));
+            }
+            if let Some(prefix) = pattern.stripped_prefix() {
+                let case = Case::from_ignore(pattern.ignore_case);
+                let (uri, prefix) = (case.apply(&uri), case.apply(&prefix));
+                if !path::is_within(&uri, &prefix) && !path::is_within(&prefix, &uri) {
+                    findings.push(Finding::warning(format!(
+                        "{label}: strip_prefix does nothing, no path in uri {:?} starts with it",
+                        pattern.uri
+                    )));
+                }
             }
             if !pattern.cache.enabled && pattern.cache != Cache::default() {
                 findings.push(Finding::warning(format!(
@@ -327,6 +345,18 @@ fn lint_list(
     }
 }
 
+/// Whether the `uri` of `first` takes every path that of `second` does, and
+/// its `ignore_case` those that the lists of `path` have in common.
+fn covers_uri(first: &Pattern, second: &Pattern) -> bool {
+    let uri = |pattern: &Pattern| path::canonical_prefix(&pattern.uri);
+    if matches!(uri(first).as_str(), "" | "/") && first.path.is_empty() {
+        return true;
+    }
+    let case = Case::from_ignore(first.ignore_case);
+    (first.ignore_case || !second.ignore_case)
+        && path::is_within(&case.apply(&uri(second)), &case.apply(&uri(first)))
+}
+
 /// Whether `first` surely matches everything `second` does. The hosts are
 /// the ones of their servers, for entries without their own. In doubt it is
 /// false.
@@ -377,7 +407,7 @@ fn covers(
                 })
             }));
     covers_hosts
-        && path::canonical_prefix(&second.uri).starts_with(&path::canonical_prefix(&first.uri))
+        && covers_uri(first, second)
         && list(&first.path, &second.path)
         && list(&uppercase(&first.method), &uppercase(&second.method))
         && pairs(&first.header, |name| {
@@ -438,9 +468,35 @@ mod tests {
             Severity::Error,
             "upstream.a: health.uri \"up\" must start with /",
         );
-        for uri in ["", "/", "/api"] {
+        for uri in ["*", "/.", "/a/..", "/%2E"] {
+            assert_only(
+                &format!("{LISTEN}[[server.match]]\nuri = \"{uri}\"\nserve = \"/srv\"\n"),
+                Severity::Error,
+                &format!("server[0]: uri {uri:?} never matches"),
+            );
+        }
+        for uri in ["", "/", "/api", "/.well-known"] {
             let text = format!("{LISTEN}[[server.match]]\nuri = \"{uri}\"\nserve = \"/srv\"\n");
             assert_eq!(findings(&text), (vec![], vec![]), "{uri:?}");
+        }
+    }
+
+    #[test]
+    fn a_strip_prefix_outside_uri_is_a_warning() {
+        let entry = |lines: &str| format!("{LISTEN}[[server.match]]\n{lines}\nforward = \"b:1\"\n");
+        assert_only(
+            &entry("uri = \"/apis\"\nstrip_prefix = \"/api\""),
+            Severity::Warning,
+            "server[0]: strip_prefix does nothing",
+        );
+        for lines in [
+            "strip_prefix = \"/api\"",
+            "uri = \"/api\"\nstrip_prefix = \"/api\"",
+            "uri = \"/api/v1\"\nstrip_prefix = \"/api\"",
+            "uri = \"/api/\"\nstrip_prefix = \"/api/v1\"",
+            "uri = \"/API\"\nstrip_prefix = \"/api\"\nignore_case = true",
+        ] {
+            assert_eq!(findings(&entry(lines)), (vec![], vec![]), "{lines}");
         }
     }
 
@@ -501,7 +557,9 @@ mod tests {
         for (first, second) in [
             ("", ""),
             ("", "uri = \"/api\""),
-            ("uri = \"/a\"", "uri = \"/api\"\nmethod = \"GET\""),
+            ("uri = \"/api\"", "uri = \"/api/v1\"\nmethod = \"GET\""),
+            ("uri = \"/A\"\nignore_case = true", "uri = \"/a/b\""),
+            ("", "uri = \"/a\"\nignore_case = true"),
             ("method = [\"get\", \"POST\"]", "method = \"GET\""),
             ("host = \"*.test\"", "host = \"a.test\""),
             ("path = [\"/x\", \"/y\"]", "path = \"/x\""),
@@ -516,6 +574,9 @@ mod tests {
         }
         for (first, second) in [
             ("uri = \"/api\"", ""),
+            ("uri = \"/a\"", "uri = \"/api\""),
+            ("uri = \"/a\"", "uri = \"/a\"\nignore_case = true"),
+            ("path = \"/a\"", "path = \"/a\"\nignore_case = true"),
             ("method = \"POST\"", ""),
             ("host = \"a.test\"", "host = \"*.test\""),
             ("host = \"a.test\"", ""),

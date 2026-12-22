@@ -10,7 +10,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use rxh_core::config::{Encoding, FileServer};
 use rxh_core::matcher::PathPattern;
-use rxh_core::path::{canonical_path, canonical_prefix};
+use rxh_core::path::{Case, canonical_path, canonical_prefix, strip_prefix};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -78,6 +78,7 @@ impl Files {
         headers: &HeaderMap,
         path: &str,
         mount_uri: &str,
+        case: Case,
         slashed: impl Fn() -> Option<String>,
     ) -> BoxResponse {
         let mount_uri = normalize_mount_uri(mount_uri);
@@ -90,10 +91,11 @@ impl Files {
         }
         // The form in which the route matched the path.
         let path = canonical_path(path);
-        let Some(relative_path) = strip_mount_prefix(&path, &canonical_prefix(&mount_uri)) else {
+        let mount = canonical_prefix(mount_uri.trim_end_matches('/'));
+        let Some(relative_path) = strip_prefix(&path, &mount, case) else {
             return not_found_html(&mount_uri);
         };
-        let relative_path = percent_decode(relative_path);
+        let relative_path = percent_decode(&relative_path[1..]);
         if relative_path.contains('\0') {
             return response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST");
         }
@@ -516,25 +518,6 @@ fn normalize_mount_uri(uri: &str) -> String {
     }
 
     uri
-}
-
-fn strip_mount_prefix<'a>(path: &'a str, mount_uri: &str) -> Option<&'a str> {
-    let path = if path.starts_with('/') {
-        path
-    } else {
-        return None;
-    };
-
-    if mount_uri == "/" {
-        return Some(path.trim_start_matches('/'));
-    }
-
-    if path == mount_uri {
-        return Some("");
-    }
-
-    let with_slash = format!("{mount_uri}/");
-    path.strip_prefix(&with_slash)
 }
 
 fn join_url(base: &str, suffix: &str) -> String {

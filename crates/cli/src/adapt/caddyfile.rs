@@ -465,8 +465,14 @@ impl Adapter<'_> {
             self.out
                 .warn(line, "requests this block does not answer: they get 403");
         }
-        let routes: Vec<Table> = routes.into_iter().map(|route| route.table).collect();
+        let mut routes: Vec<Table> = routes.into_iter().map(|route| route.table).collect();
         self.check_paths(&routes, head.line);
+        for route in &mut routes {
+            let paths = route.get("path").map(guard::texts).unwrap_or_default();
+            if paths.concat().contains(char::is_alphabetic) {
+                route.insert("ignore_case", toml_edit::value(true));
+            }
+        }
         if is_refused {
             return;
         }
@@ -986,12 +992,20 @@ impl Adapter<'_> {
             }
             variants = vec![(scope.clone(), Vec::new())];
         }
+        // Paths such as `/static.html` in a `handle_path /static*`.
+        let is_split: bool = context
+            .strip
+            .as_ref()
+            .is_some_and(|prefix| guard::splits_segments(scope, prefix));
         let mut routes: Vec<Route> = Vec::new();
         for (mut table, guards) in variants {
             if let Some(prefix) = &context.strip {
                 match kind {
                     Action::Serve => {
                         table.insert("uri", toml_edit::value(prefix));
+                    }
+                    _ if guard::is_plain_prefix(prefix) => {
+                        table.insert("strip_prefix", toml_edit::value(prefix));
                     }
                     Action::Forward => self.out.warn(
                         line,
@@ -1012,6 +1026,17 @@ impl Adapter<'_> {
                 dead_end: None,
             });
         }
+        if is_split && kind != Action::Redirect {
+            self.out.warn(
+                line,
+                "handle_path with a * that is not after a slash: the prefix is only removed as \
+                 whole path segments",
+            );
+            if kind == Action::Serve {
+                // They must not reach the next route.
+                routes.push(Route::denied(scope));
+            }
+        }
         routes
     }
 
@@ -1023,29 +1048,22 @@ impl Adapter<'_> {
                 continue;
             };
             let paths_text: String = paths.join(" ");
-            let has_letters: bool = paths_text.contains(|c: char| c.is_ascii_alphabetic());
             // Inside a path, `*` stops at a slash in Caddy.
             let is_wider: bool = paths.iter().any(|path| {
                 let inner: &str = path.strip_prefix('*').unwrap_or(path);
                 inner.strip_suffix('*').unwrap_or(inner).contains('*')
             });
-            let mut message: Option<&str> = None;
-            for later in &routes[index + 1..] {
-                if matches!(guard::meet(&matchers(route), &matchers(later)), Meet::None) {
-                    continue;
-                }
-                if has_letters && !guard::is_as_strict(later, route) {
-                    message =
-                        Some("ignores case in Caddy only: other spellings get past its rules");
-                } else if is_wider && !guard::is_as_strict(route, later) {
-                    message = Some("has a * that matches slashes in rxh only");
-                }
-            }
-            if let Some(message) = message {
+            let is_open: bool = is_wider
+                && routes[index + 1..].iter().any(|later| {
+                    !matches!(guard::meet(&matchers(route), &matchers(later)), Meet::None)
+                        && !guard::is_as_strict(route, later)
+                });
+            if is_open {
                 // Nothing to refuse: rxh cannot match those requests.
-                let _ = self
-                    .out
-                    .refuse(line, format!("path {paths_text} {message}"));
+                let _ = self.out.refuse(
+                    line,
+                    format!("path {paths_text} has a * that matches slashes in rxh only"),
+                );
             }
         }
     }

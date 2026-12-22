@@ -30,20 +30,32 @@ const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 const X_FORWARDED_METHOD: HeaderName = HeaderName::from_static("x-forwarded-method");
 const X_FORWARDED_URI: HeaderName = HeaderName::from_static("x-forwarded-uri");
+const X_FORWARDED_PREFIX: HeaderName = HeaderName::from_static("x-forwarded-prefix");
+
+/// Identifier of a request, the same for the client, the backend and the
+/// access log.
+pub(crate) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Longest `X-Request-Id` kept, in bytes.
+const MAX_REQUEST_ID: usize = 128;
 
 /// Client address headers rxh does not set. They are dropped when the peer
 /// is not trusted, so a client cannot hand its own values to the backend.
-const UNTRUSTED_CLIENT_HEADERS: [HeaderName; 4] = [
+const UNTRUSTED_CLIENT_HEADERS: [HeaderName; 3] = [
     HeaderName::from_static("x-real-ip"),
     HeaderName::from_static("x-forwarded-port"),
-    HeaderName::from_static("x-forwarded-prefix"),
     HeaderName::from_static("x-forwarded-server"),
 ];
 
 /// Headers a `Connection` token may not remove: the proxy routes on `Host`
 /// and frames bodies with `Content-Length` (`Transfer-Encoding` is always
-/// removed and rebuilt).
-const END_TO_END: [HeaderName; 2] = [header::HOST, header::CONTENT_LENGTH];
+/// removed and rebuilt), and it set the others itself.
+const END_TO_END: [HeaderName; 4] = [
+    header::HOST,
+    header::CONTENT_LENGTH,
+    X_FORWARDED_PREFIX,
+    X_REQUEST_ID,
+];
 
 const HOP_BY_HOP: [HeaderName; 10] = [
     header::CONNECTION,
@@ -181,6 +193,18 @@ impl Rules {
         })
     }
 
+    /// Whether a rule removes, changes or sets the header `name`.
+    pub(crate) fn touch(&self, name: &HeaderName) -> bool {
+        let removes = |rule: &String| match rule.strip_suffix('*') {
+            Some(prefix) => name.as_str().starts_with(&prefix.to_ascii_lowercase()),
+            None => name.as_str().eq_ignore_ascii_case(rule),
+        };
+        self.remove.iter().any(removes)
+            || self.replace.iter().any(|rule| rule.name == *name)
+            || self.fixed.iter().any(|rule| rule.name == *name)
+            || self.per_request.iter().any(|rule| rule.name == *name)
+    }
+
     /// Whether [`Rules::apply_per_request`] has anything to do.
     pub(crate) fn uses_request(&self) -> bool {
         !self.per_request.is_empty()
@@ -291,6 +315,36 @@ pub(crate) fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) ->
         }
     }
     (client, true)
+}
+
+/// The `X-Request-Id` of a request whose peer is a trusted proxy, if it is one
+/// short word that is safe in a log line and in a header.
+pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(&X_REQUEST_ID).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let is_safe = |byte: &u8| byte.is_ascii_alphanumeric() || b"-_.:+/=".contains(byte);
+    let is_kept =
+        (1..=MAX_REQUEST_ID).contains(&value.len()) && value.as_bytes().iter().all(is_safe);
+    value.to_str().ok().filter(|_| is_kept).map(str::to_owned)
+}
+
+/// Makes `X-Forwarded-Prefix` the path that proxies took off the request:
+/// what a `trusted` peer says, then `stripped`, the `strip_prefix` of the
+/// route if it applied.
+pub(crate) fn set_forwarded_prefix(headers: &mut HeaderMap, trusted: bool, stripped: Option<&str>) {
+    if !trusted {
+        headers.remove(&X_FORWARDED_PREFIX);
+    }
+    let Some(stripped) = stripped else {
+        return;
+    };
+    let earlier = headers.get(&X_FORWARDED_PREFIX);
+    let earlier = earlier.and_then(|value| value.to_str().ok()).unwrap_or("");
+    let prefix = format!("{}{stripped}", earlier.trim_end_matches('/'));
+    let prefix = HeaderValue::try_from(prefix).expect("a header value and a canonical path");
+    headers.insert(X_FORWARDED_PREFIX, prefix);
 }
 
 /// Returns the `Upgrade` value if the client asked for a protocol upgrade
@@ -898,12 +952,7 @@ mod tests {
     #[test]
     fn untrusted_client_address_headers_are_dropped() {
         let rules = RequestHeaders::default();
-        let names = [
-            "x-real-ip",
-            "x-forwarded-port",
-            "x-forwarded-prefix",
-            "x-forwarded-server",
-        ];
+        let names = ["x-real-ip", "x-forwarded-port", "x-forwarded-server"];
         let request = || {
             let mut headers = HeaderMap::new();
             headers.insert(header::HOST, "example.com".parse().unwrap());

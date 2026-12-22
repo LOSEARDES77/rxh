@@ -1820,6 +1820,10 @@
             }
           ]
         },
+        "ignore_case": {
+          "description": "Compare `uri`, `path` and `strip_prefix` without regard to case, for\nbackends that do so.",
+          "type": "boolean"
+        },
         "ip_allow": {
           "description": "Client networks this entry accepts, on top of the server's lists\n(http only). A matching request from elsewhere gets `403`.",
           "type": "array",
@@ -1851,7 +1855,7 @@
           ]
         },
         "path": {
-          "description": "Path patterns: `/exact`, `/prefix/*`, `*.suffix`, `/a/*/b`.",
+          "description": "Path patterns: `/exact`, `/prefix/*`, `*.suffix`, `/a/*/b`, or `~`\nand a regular expression (`~^/user/([0-9]+)$`), whose groups\n`rewrite` and `redirect` take as `{re.1}` or `{re.NAME}`.",
           "allOf": [
             {
               "$ref": "#/definitions/OneOrMany_string"
@@ -1992,9 +1996,16 @@
             }
           ]
         },
+        "strip_prefix": {
+          "description": "Path segments taken off the start of the request path before `rewrite`\nand `redirect` see it and before it is forwarded; the backend gets\nthem in `X-Forwarded-Prefix`. Other paths stay as they are.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "subroute": true,
         "uri": {
-          "description": "Path prefix to match against.",
+          "description": "Path prefix to match against, by whole segments: `/old` takes `/old`\nand `/old/...`, not `/oldfoo` (`path = \"/old*\"` does).",
           "type": "string",
           "default": "/"
         }
@@ -2639,6 +2650,10 @@
           ],
           "default": null
         },
+        "ignore_case": {
+          "type": "boolean",
+          "default": false
+        },
         "ip_allow": {
           "type": "array",
           "default": [],
@@ -2874,6 +2889,12 @@
             }
           ],
           "default": null
+        },
+        "strip_prefix": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "tls": {
           "anyOf": [

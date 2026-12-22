@@ -36,6 +36,18 @@ pub(crate) fn is_as_strict(route: &Table, other: &Table) -> bool {
             .all(|key| !other.contains_key(key) || text(route, key) == text(other, key))
 }
 
+/// Returns true if a pattern of `route` takes paths that only start with the
+/// text of `prefix`: `/a*` takes `/ab`, which is not inside `/a`.
+pub(crate) fn splits_segments(route: &Table, prefix: &str) -> bool {
+    let paths = route.get("path").map(texts).unwrap_or_default();
+    paths.contains(&format!("{prefix}*"))
+}
+
+/// Returns true if rxh can take `prefix` off a path.
+pub(crate) fn is_plain_prefix(prefix: &str) -> bool {
+    prefix.len() > 1 && !prefix.contains(['*', '?', '#', '{', '}'])
+}
+
 /// The requests two matchers have in common.
 pub(crate) enum Meet {
     /// Those of this matcher.

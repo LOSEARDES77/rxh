@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use http::{HeaderMap, Uri};
+use regex::Captures;
 
 use crate::matcher;
 
@@ -15,6 +16,10 @@ use crate::matcher;
 /// - `{path}`: path of the URI.
 /// - `{query}`: query string without `?`, empty when there is none.
 /// - `{uri}`: path, plus `?query` when there is one.
+///
+/// Templates built with [`Template::for_route`] also take `{re.1}` and
+/// `{re.NAME}`: what a group of the regular expression in `path` matched,
+/// empty when it did not.
 ///
 /// Templates built with [`Template::for_response`] also take parts of an
 /// upstream response:
@@ -39,6 +44,16 @@ enum Part {
     Uri,
     Status,
     Header(String),
+    /// Number or name of a group.
+    Capture(String),
+}
+
+/// What a template is for, which decides the placeholders it may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Request,
+    Route,
+    Response,
 }
 
 impl FromStr for Template {
@@ -47,7 +62,7 @@ impl FromStr for Template {
     /// Fails on unknown placeholders, on a `{` that is never closed and on
     /// control characters.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text, /* response= */ false)
+        Self::parse(text, Scope::Request)
     }
 }
 
@@ -55,10 +70,16 @@ impl Template {
     /// Parses a template that may also use `{status}` and `{header.NAME}`.
     /// Fails like [`Template::from_str`], and on invalid header names.
     pub fn for_response(text: &str) -> Result<Self, String> {
-        Self::parse(text, /* response= */ true)
+        Self::parse(text, Scope::Response)
     }
 
-    fn parse(text: &str, response: bool) -> Result<Self, String> {
+    /// Parses a template that may also use `{re.1}` and `{re.NAME}`. Fails
+    /// like [`Template::from_str`].
+    pub fn for_route(text: &str) -> Result<Self, String> {
+        Self::parse(text, Scope::Route)
+    }
+
+    fn parse(text: &str, scope: Scope) -> Result<Self, String> {
         if text.is_empty() || text.contains(|c: char| c.is_control() || c == ' ') {
             return Err(format!(
                 "{text:?} must not be empty nor contain spaces or control characters"
@@ -78,9 +99,12 @@ impl Template {
                 "path" => Part::Path,
                 "query" => Part::Query,
                 "uri" => Part::Uri,
-                "status" if response => Part::Status,
+                "status" if scope == Scope::Response => Part::Status,
+                other if scope == Scope::Route && other.starts_with("re.") => {
+                    Part::Capture(other["re.".len()..].to_owned())
+                }
                 other => match other.strip_prefix("header.") {
-                    Some(name) if response => {
+                    Some(name) if scope == Scope::Response => {
                         if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
                             return Err(format!("invalid header name {name:?} in {text:?}"));
                         }
@@ -106,20 +130,43 @@ impl Template {
     /// request, which the client chooses.
     #[must_use]
     pub fn uses_target(&self) -> bool {
-        self.parts
-            .iter()
-            .any(|part| matches!(part, Part::Path | Part::Query | Part::Uri))
+        self.parts.iter().any(|part| {
+            matches!(
+                part,
+                Part::Path | Part::Query | Part::Uri | Part::Capture(_)
+            )
+        })
+    }
+
+    /// The groups named by `{re.1}` and `{re.NAME}`.
+    pub fn captures(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Capture(group) => Some(group.as_str()),
+            _ => None,
+        })
     }
 
     /// Fills the placeholders from a request to `host` (with or without
-    /// port) for `uri`. Response placeholders are left empty.
+    /// port) for `uri`. Response placeholders and groups are left empty.
     #[must_use]
     pub fn render(&self, host: &str, uri: &Uri) -> String {
-        self.fill(host, uri, None).0
+        self.render_captured(host, uri, None)
     }
 
-    /// Same as [`Template::render`], or [`Template::render_response`] with
-    /// the status and headers of a `response`, for a `Location` header.
+    /// Same as [`Template::render`], with the groups of `captures`.
+    #[must_use]
+    pub fn render_captured(
+        &self,
+        host: &str,
+        uri: &Uri,
+        captures: Option<&Captures<'_>>,
+    ) -> String {
+        self.fill(host, uri, captures, None).0
+    }
+
+    /// Same as [`Template::render_captured`], or
+    /// [`Template::render_response`] with the status and headers of a
+    /// `response`, for a `Location` header.
     ///
     /// Browsers follow a location that starts with two slashes, or
     /// backslashes, to the host after them. Only the text of the template
@@ -130,9 +177,10 @@ impl Template {
         &self,
         host: &str,
         uri: &Uri,
+        captures: Option<&Captures<'_>>,
         response: Option<(u16, &HeaderMap)>,
     ) -> String {
-        let (text, names_host) = self.fill(host, uri, response);
+        let (text, names_host) = self.fill(host, uri, captures, response);
         let rest = text.trim_start_matches(SLASHES);
         if names_host || (text.len() - rest.len() < 2 && !text.starts_with('\\')) {
             return text;
@@ -150,12 +198,18 @@ impl Template {
         status: u16,
         headers: &HeaderMap,
     ) -> String {
-        self.fill(host, uri, Some((status, headers))).0
+        self.fill(host, uri, None, Some((status, headers))).0
     }
 
     /// The text, and whether it starts with two slashes that come from the
     /// template itself or from an upstream header.
-    fn fill(&self, host: &str, uri: &Uri, response: Option<(u16, &HeaderMap)>) -> (String, bool) {
+    fn fill(
+        &self,
+        host: &str,
+        uri: &Uri,
+        captures: Option<&Captures<'_>>,
+        response: Option<(u16, &HeaderMap)>,
+    ) -> (String, bool) {
         let mut text = String::new();
         let mut names_host = false;
         for part in &self.parts {
@@ -179,6 +233,13 @@ impl Template {
                         .and_then(|(_, headers)| headers.get(name))
                         .and_then(|value| value.to_str().ok());
                     text.push_str(value.unwrap_or_default());
+                }
+                Part::Capture(group) => {
+                    let group = captures.and_then(|captures| match group.parse() {
+                        Ok(index) => captures.get(index),
+                        Err(_) => captures.name(group),
+                    });
+                    text.push_str(group.map_or("", |group| group.as_str()));
                 }
             }
             if first && matches!(part, Part::Text(_) | Part::Header(_)) {
@@ -444,6 +505,33 @@ mod tests {
     }
 
     #[test]
+    fn groups_of_a_regular_expression_fill_a_template() {
+        let template = Template::for_route("/{re.name}/{re.1}{re.9}{re.none}").unwrap();
+        let groups: Vec<&str> = template.captures().collect();
+        assert_eq!(groups, ["name", "1", "9", "none"]);
+        let regexp = regex::Regex::new("^/(.)(?P<name>.*)$").unwrap();
+        let (uri, captures) = (Uri::from_static("/x"), regexp.captures("/abc"));
+        assert_eq!(
+            template.render_captured("a.test", &uri, captures.as_ref()),
+            "/bc/a"
+        );
+        assert_eq!(template.render("a.test", &uri), "//");
+        // The client chose the second slash.
+        assert_eq!(
+            Template::for_route("/{re.1}").unwrap().render_location(
+                "a.test",
+                &uri,
+                regexp.captures("//evil.test").as_ref(),
+                None
+            ),
+            "/"
+        );
+        for parsed in ["/{re.1}".parse(), Template::for_response("/{re.1}")] {
+            assert!(parsed.unwrap_err().contains("{re.1}"));
+        }
+    }
+
+    #[test]
     fn invalid_templates_are_rejected() {
         for text in ["", "/a b", "/a\r\nx: y", "/{nope}", "/{path", "/{}"] {
             assert!(text.parse::<Template>().is_err(), "{text:?}");
@@ -473,8 +561,12 @@ mod tests {
             ("a{path}", "/b", "a/b"),
         ] {
             let parsed = Template::for_response(template).unwrap();
-            let location =
-                parsed.render_location("b.test", &uri.parse().unwrap(), Some((200, &headers)));
+            let location = parsed.render_location(
+                "b.test",
+                &uri.parse().unwrap(),
+                None,
+                Some((200, &headers)),
+            );
             assert_eq!(location, expected, "{template} {uri}");
         }
     }

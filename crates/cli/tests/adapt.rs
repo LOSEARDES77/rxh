@@ -12,6 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::Response;
+use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rxh_test_util::free_address;
@@ -257,6 +258,82 @@ async fn converted_nginx_configuration_keeps_its_access_control() {
         assert_eq!(status(listen, path, &[]).await, expected, "{path}");
     }
     assert_eq!(status(listen, "/staff/", &[BOB]).await, 200);
+}
+
+/// Answers with the path and the `X-Forwarded-Prefix` it got.
+async fn path_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::task::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::task::spawn(async move {
+                let service = service_fn(|request: hyper::Request<Incoming>| async move {
+                    let prefix = request.headers().get("x-forwarded-prefix");
+                    let prefix = prefix.map_or("-", |value| value.to_str().unwrap());
+                    let text = format!("{} {prefix}", request.uri());
+                    Ok::<_, Infallible>(Response::new(Full::<Bytes>::from(text)))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn converted_files_match_paths_like_the_original() {
+    let backend = path_backend().await;
+    let caddy = |listen: SocketAddr| {
+        format!(
+            "{{\n\tadmin off\n}}\nhttp://{listen} {{\n\trespond /admin* 403\n\
+             \thandle_path /api/* {{\n\t\treverse_proxy {backend}\n\t}}\n\
+             \treverse_proxy {backend}\n}}\n"
+        )
+    };
+    let nginx = |listen: SocketAddr| {
+        format!(
+            "server {{\n  listen {listen};\n  location ~* ^/admin {{ return 403; }}\n\
+             location /api/ {{ proxy_pass http://{backend}/; }}\n\
+             location /v1/ {{ proxy_pass http://{backend}/v2/; }}\n\
+             location / {{ proxy_pass http://{backend}; }}\n}}\n"
+        )
+    };
+    for name in ["Caddyfile", "nginx.conf"] {
+        let is_caddy = name == "Caddyfile";
+        let listen = free_address();
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let text = if is_caddy {
+            caddy(listen)
+        } else {
+            nginx(listen)
+        };
+        fs::write(dir.join(name), text).unwrap();
+        let output = adapt(dir, &[name]);
+        let (toml, stderr) = stdout_and_stderr(&output);
+        assert!(output.status.success(), "{name}: {stderr}");
+        assert_eq!(stderr, "", "{name}");
+        let toml = if is_caddy {
+            toml
+        } else {
+            format!("{toml}\n[admin]\nenabled = false\n")
+        };
+
+        let _daemon = run(dir, &toml);
+        wait_for_body(listen, "/x?a=1", "/x?a=1 -").await;
+        for path in ["/admin", "/ADMIN/x", "/Admin.json", "/%41dmin"] {
+            assert_eq!(status(listen, path, &[]).await, 403, "{name} {path}");
+        }
+        wait_for_body(listen, "/api/a/b?c=1", "/a/b?c=1 /api").await;
+        if is_caddy {
+            wait_for_body(listen, "/API/a", "/a /api").await;
+        } else {
+            wait_for_body(listen, "/API/a", "/API/a -").await;
+            wait_for_body(listen, "/v1/a", "/v2/a /v1").await;
+        }
+    }
 }
 
 #[test]

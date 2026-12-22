@@ -122,6 +122,7 @@ impl Route {
         let (a, b) = (&self.pattern, &other.pattern);
         a.uri == b.uri
             && a.path == b.path
+            && a.ignore_case == b.ignore_case
             && a.method == b.method
             && a.header == b.header
             && a.query == b.query

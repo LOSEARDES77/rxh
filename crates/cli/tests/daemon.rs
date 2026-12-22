@@ -987,6 +987,36 @@ fn commands_fall_back_to_the_file_without_a_daemon() {
     }
 }
 
+#[test]
+fn validate_counts_the_listeners_of_redirects() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let site = |host: &str| {
+        format!(
+            "[[server]]\nlisten = \"127.0.0.1:8443\"\nhost = \"{host}\"\n\
+             tls = {{ cert = \"c.pem\", key = \"k.pem\" }}\nforward = \"127.0.0.1:1\"\n"
+        )
+    };
+    let (a, b) = (site("a.test"), site("b.test"));
+    for (text, expected) in [
+        // The second site shares both listeners.
+        (format!("{a}{b}"), "(2 services, 2 listeners, 0 pools)"),
+        (
+            format!("{a}https_redirect = false\n"),
+            "(1 services, 1 listeners, 0 pools)",
+        ),
+    ] {
+        std::fs::write(dir.join("rxh.toml"), text).unwrap();
+        let output = Command::new(RXH)
+            .current_dir(dir)
+            .args(["validate", "--skip-files", "-c", "rxh.toml"])
+            .output()
+            .unwrap();
+        let validated = assert_success(&output);
+        assert!(validated.contains(expected), "{validated}");
+    }
+}
+
 /// Process of a daemon started with `rxh start`, killed on drop if a test
 /// fails before stopping it.
 #[cfg(unix)]

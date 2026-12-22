@@ -258,3 +258,44 @@ udp_idle_timeout = "300ms"
         assert!(text.contains(expected), "missing {expected} in\n{text}");
     }
 }
+
+/// One `server` label for all the requests of a listener, also those no route
+/// takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_without_a_route_count_for_their_server() {
+    let backend = util::backend("hello").await;
+    let (admin, web) = (free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config_path = directory.path().join("rxh.toml");
+    let log_path = directory.path().join("access.log");
+    fs::write(
+        &config_path,
+        format!(
+            "[admin]\nlisten = \"{admin}\"\n[log]\nformat = \"json\"\noutput = '{log}'\n\
+             [[server]]\nname = \"no-route\"\nlisten = \"{web}\"\nuri = \"/a\"\n\
+             forward = \"{backend}\"\n",
+            log = log_path.display()
+        ),
+    )
+    .expect("write config");
+    tokio::task::spawn(Daemon::new(&config_path).run());
+    util::eventually(async || TcpStream::connect(admin).await.is_ok()).await;
+    assert_eq!(util::get(web, "/a").await.0, StatusCode::OK);
+    assert_eq!(util::get(web, "/b").await.0, StatusCode::NOT_FOUND);
+
+    let (_, _, body) = util::get(admin, "/metrics").await;
+    let text = String::from_utf8(body.to_vec()).expect("utf8");
+    for code in ["200", "404"] {
+        let expected = format!("rxh_http_requests_total{{server=\"no-route\",code=\"{code}\"}} 1");
+        assert!(text.contains(&expected), "missing {expected} in\n{text}");
+    }
+    util::eventually(async || {
+        fs::read_to_string(&log_path).is_ok_and(|log| log.lines().count() == 2)
+    })
+    .await;
+    let log = fs::read_to_string(&log_path).expect("log");
+    for line in log.lines() {
+        let line: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
+        assert_eq!(line["server"], "no-route", "{line}");
+    }
+}

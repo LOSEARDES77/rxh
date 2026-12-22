@@ -21,7 +21,8 @@ file says. An error makes the command fail; a warning does not.
 |---|---|
 | error | Everything the daemon refuses to load. |
 | error | A certificate, key or CA file that does not exist, a `serve` directory that does not exist or is not a directory. |
-| error | A `uri` that does not start with `/`, in a route (it never matches) or in `health` (every check fails). |
+| error | A `uri` that does not start with `/`, in a route (it never matches) or in `health` (every check fails). A route's `uri` with a `.` or `..` segment, which never matches either. |
+| warning | A `strip_prefix` that no path in `uri` starts with. |
 | warning | A route or server that never gets a request, because an earlier one takes everything it matches. |
 | warning | A pool without `backends` or `dynamic`, a pool no server uses. Not reported with `[docker]` or a service catalog, which bring their own. |
 | warning | `cache` settings without `enabled = true`, `passive` with a `fail_duration` of zero, a `health.timeout` longer than its `interval`. |
@@ -277,11 +278,13 @@ Access control without an equivalent is listed as `access control: ...`:
   out), and the command fails.
 - `--allow-open` converts them without that protection instead, and
   succeeds. The lines are still printed.
-- A Caddy path matcher ignores case and one of RXH does not, so `/ADMIN/`
-  gets past a rule for `/admin/*` when a more open route follows it. The
-  routes are printed as usual, but the command fails. It is safe to go on if
-  the backend tells `/ADMIN/` from `/admin/`. The same goes for `location ~*`
-  in nginx.
+- In the middle of a Caddy path matcher (`/a/*/b`), `*` stops at a slash, and
+  in RXH it does not. The routes are printed as usual, but the command fails
+  when a stricter route follows that one.
+
+Paths keep their meaning: the path matchers of Caddy and `location ~*` of
+nginx get `ignore_case = true`, and the prefixes of both (`/old*`,
+`location /old`) stay plain prefixes, `path = "/old*"`.
 
 Caddyfile: global `email`, `acme_ca`, `admin`, `http_port`, `https_port`,
 `auto_https off|disable_redirects` and `grace_period`; site addresses (one
@@ -298,7 +301,8 @@ with another one is left out); `file_server`, `root`, `redir`, `handle`, `handle
 `@outside not remote_ip RANGES` becomes `ip_allow`; other `not` matchers have
 no equivalent. Routes are ordered as Caddy orders its directives: `handle`
 blocks by path with the ones without a matcher last, `route` blocks as
-written. `basic_auth` and `forward_auth` with a matcher make a second route
+written. The prefix of `handle_path` becomes `strip_prefix`, or `uri` for
+files. `basic_auth` and `forward_auth` with a matcher make a second route
 for the requests they cover. Snippets, `import`, `php_fastcgi`, `rewrite`,
 `try_files` and other directives are reported; an unknown one, or an `import`
 that may restrict access, counts as access control.
@@ -312,10 +316,13 @@ simple regular expression (`~ \.php$`, `~ /\.ht`, `~ ^/(a|b)/`), with
 `proxy_pass` (`http://unix:/run/app.sock` too), `root`, `alias`, `index`,
 `autoindex`, `return` of a redirect, `add_header`, `proxy_set_header`, `gzip` and
 `client_max_body_size`, ordered as nginx picks them. `$host`,
-`$request_uri`, `$uri`, `$args` and `$server_name` become placeholders.
+`$request_uri`, `$uri`, `$args` and `$server_name` become placeholders. The
+URI of `proxy_pass` becomes `strip_prefix` and `rewrite` when it and the
+`location` both end with a slash, or with `location =`; other ones are
+reported.
 Named locations, other regular expressions and variables, `include`,
-`try_files` with a fallback, `ssl_ciphers`, a URI in `proxy_pass` and
-`return` of a body are reported.
+`try_files` with a fallback, `ssl_ciphers` and `return` of a body are
+reported.
 
 nginx access control: `allow` and `deny` become `ip_allow` and `ip_deny` (in
 RXH a deny always wins, which can only refuse more), `ssl_verify_client` with
@@ -1342,10 +1349,10 @@ match[0].forward.health.hooks"}`, with the path of the key. The keys of a
 | `name`, `groups` | As the grants say, see the table above. |
 | `listen` | Only addresses a server of the running configuration listens on, port `0` excluded: no new socket. |
 | `host` | Yes, except the names of a host the user may not change, see below. A new host must have one, and a host that has one keeps one; blank names do not count. |
-| `http_host`, `path`, `uri`, `method`, `query`, `header`, `regexp`, `regexp_count`, `remote_ip`, `sni`, `alpn` | Yes: which requests the host takes. |
+| `http_host`, `path`, `uri`, `ignore_case`, `method`, `query`, `header`, `regexp`, `regexp_count`, `remote_ip`, `sni`, `alpn` | Yes: which requests the host takes. |
 | `ip_allow`, `ip_deny`, `country_allow`, `country_deny`, `rate_limit` | Yes: who reaches the host. |
 | `forward` (a pool name, addresses, weighted pools) | Yes, except a `unix//` socket. |
-| `redirect`, `rewrite`, `request`, `response`, `cors`, `encode`, `security_headers` | Yes, every key they have today. |
+| `redirect`, `strip_prefix`, `rewrite`, `request`, `response`, `cors`, `encode`, `security_headers` | Yes, every key they have today. |
 | `cache`: `enabled`, `ttl_seconds` | Yes. `max_entries`, `max_body_bytes`: no, the memory of the daemon. |
 | `handle_response`: `status`, `header`, `redirect`, `replace_status`, `rewrite`, `copy_response` | Yes. `serve`: no. |
 | `tls = "auto"` | Yes, see below. `tls = { cert, key }`: no, paths. |
@@ -1370,7 +1377,7 @@ match[0].forward.health.hooks"}`, with the path of the key. The keys of a
   the same address as any other on that port.
   - A name the host already had on that address stays, and the rest of the
     host still changes. If the host goes before the other one, its matchers
-    (`uri`, `path`, `method`, `header`, `query`, `remote_ip`) cannot change
+    (`uri`, `path`, `ignore_case`, `method`, `header`, `query`, `remote_ip`) cannot change
     to take more requests under that name.
   - A server without `host` has no names to protect. If it has `groups`, a
     user without `modify` on it cannot put a new name before it. Without
@@ -2281,9 +2288,8 @@ backend that answered took to send its headers, `null` without one),
 `bytes_sent` (bytes of the response body handed to the client connection,
 after compression and without the framing of HTTP), `cut` (`true` when the
 response did not reach its end: the backend broke it off, or the client left)
-and `request_id` (the `trace_id`, or a random id without tracing; the
-[`{request_id}` placeholder](#placeholders-in-header-rules) sends it to the
-backend or the client). TCP connections have `ts`,
+and `request_id` (the [`X-Request-Id`](#headers-rxh-sets-on-proxied-requests)
+that the backend and the client get). TCP connections have `ts`,
 `server`, `protocol`, `remote`, `upstream`, `bytes_sent` (client to backend),
 `bytes_received`, `duration_ms`; UDP sessions are logged when they end, with
 `protocol = "udp"`. Log files are opened when the configuration loads, so
@@ -3525,7 +3531,9 @@ socket, except that `http` servers listing the same address share one socket
 | `forward` | | Proxy target: `"@pool"`, `"host:port"`, a list of backends, an inline pool table, or a weighted split between pools, see [Traffic splitting and canary releases](#traffic-splitting-and-canary-releases). |
 | `serve` | | Serve static files: a directory, or a table, see [File server](#file-server) (http only). |
 | `redirect` | | Answer with a redirect: `"target"` or `{ to, status }`, see [Rewrites and redirects](#rewrites-and-redirects) (http only). |
-| `uri` | `"/"` | Path prefix for the single `forward`, `serve` or `redirect` of this server (http only). |
+| `uri` | `"/"` | Path prefix for the single `forward`, `serve` or `redirect` of this server, by whole segments (http only). |
+| `ignore_case` | `false` | Compare the paths of the single pattern without regard to case, same as in `match` entries (http only). |
+| `strip_prefix` | | Path segments to take off for the single `forward` or `redirect`, same as in `match` entries (http only). |
 | `rewrite` | | New URI for the single `forward` or `serve`, same as in `match` entries (http only). |
 | `host` | | Host name(s) this server answers to. In the single pattern form it is the `host` matcher; with `match` it is the default of every entry without its own `host`. Not allowed on `udp` servers. |
 | `path`, `method`, `header`, `query`, `remote_ip` | | Request matchers for the single pattern form, same as in `match` entries. |
@@ -4055,9 +4063,10 @@ match = [
 
 | Key | Description |
 |---|---|
-| `uri` | Path prefix. Default `"/"`. Combined (AND) with the matchers below. See [How paths are compared](#how-paths-are-compared). |
-| `host` | Host name or list: exact (`"example.com"`) or leading wildcard (`"*.example.com"`, one or more labels, not `example.com` itself). Case insensitive, the port is ignored. Uses the `Host` header, or the `:authority` of HTTP/2. An internationalized name (`"bücher.example"`) matches its ASCII form (`xn--bcher-kva.example`), which clients send. |
-| `path` | Pattern or list; any may match. Exact (`"/health"`), prefix (`"/api/*"`), suffix (`"*.php"`) or with `*` in the middle (`"/user/*/profile"`). Must start with `/` or `*`. `*` matches any run of characters, `/` included. Case sensitive. See [How paths are compared](#how-paths-are-compared). |
+| `uri` | Path prefix, by whole segments: `"/old"` takes `/old` and `/old/a`, not `/oldfoo` (`path = "/old*"` does). `"/old/"` takes what is inside, not `/old` itself. Default `"/"`, every path. Combined (AND) with the matchers below. See [How paths are compared](#how-paths-are-compared). |
+| `host` | Host name or list: exact (`"example.com"`) or leading wildcard (`"*.example.com"`, one or more labels, not `example.com` itself). Case insensitive; the port and a final dot (`example.com.`) are ignored. Uses the `Host` header, or the `:authority` of HTTP/2. An internationalized name (`"bücher.example"`) matches its ASCII form (`xn--bcher-kva.example`), which clients send. |
+| `path` | Pattern or list; any may match. Exact (`"/health"`), prefix (`"/api/*"`), suffix (`"*.php"`) or with `*` in the middle (`"/user/*/profile"`). Must start with `/` or `*`. `*` matches any run of characters, `/` included. Or `~` and a [regular expression](#regular-expressions-in-path). Case sensitive without `ignore_case`. See [How paths are compared](#how-paths-are-compared). |
+| `ignore_case` | `true` compares `uri`, `path` and `strip_prefix` without regard to case, in any alphabet. For backends that do the same, so that `/ADMIN` does not get past a rule for `/admin`. Default `false`. |
 | `method` | Method or list, case insensitive. |
 | `header` | `{ name = "value" }`: the header must have this exact value (one of its values); `"*"` only requires the header. |
 | `query` | `{ key = "value" }`: same for query parameters; `"*"` only requires the key. Names and values are compared decoded, on both sides: `%XX`, and `+` for a space. Write a literal `+` as `%2B`. |
@@ -4068,6 +4077,7 @@ match = [
 | `rate_limit` | Rate limit of this route, on top of the server's, see [Rate limits](#rate-limits). |
 | `basic_auth`, `forward_auth` | Authentication of this route, each replacing the server's, see [Authentication](#authentication). |
 | `forward` / `serve` / `redirect` | Action, exactly one. `serve` is a directory or a [file server table](#file-server), `redirect` a target or `{ to, status }`, see [Rewrites and redirects](#rewrites-and-redirects). |
+| `strip_prefix` | Path segments taken off the start of the path before it is forwarded, redirected or rewritten: `"/api"`, see [Rewrites and redirects](#rewrites-and-redirects) (`forward` and `redirect` only). |
 | `rewrite` | New URI of the request before it is forwarded or served, see [Rewrites and redirects](#rewrites-and-redirects). |
 | `handle_response` | List of handlers for upstream responses: change the status, or answer with a file or a redirect instead, see [Handling upstream responses](#handling-upstream-responses) (`forward` only). |
 | `mirror` | Copies of the requests sent to other pools, their responses dropped: `{ pool, percent, max_body_size }` or a list, see [Request mirroring](#request-mirroring) (`forward` only). |
@@ -4096,16 +4106,15 @@ placeholders:
 | `{client_ip}` | IP of the client, found through `trusted_proxies` like for `X-Forwarded-For`. |
 | `{remote_ip}` | IP of the directly connected peer. |
 | `{host}` | Host of the request, without the port. |
-| `{path}`, `{query}`, `{uri}` | Path, query string without `?`, and both, as the client sent them: before `rewrite`, and still percent encoded. |
+| `{path}`, `{query}`, `{uri}` | Path, query string without `?`, and both, as the client sent them: before `strip_prefix` and `rewrite`, and still percent encoded. |
 | `{scheme}` | `https` when the client connection to rxh uses TLS, else `http`. |
-| `{request_id}` | The `request_id` of the [JSON access line](#log): the trace ID with `[tracing]`, else random. |
+| `{request_id}` | The [`X-Request-Id`](#headers-rxh-sets-on-proxied-requests) of the request, for a header with another name. |
 
 ```toml
 [[server]]
 listen = "0.0.0.0:80"
 forward = "@web"
-request.headers.set = { X-Real-IP = "{client_ip}", X-Request-ID = "{request_id}" }
-response.headers.set = { X-Request-ID = "{request_id}" }
+request.headers.set = { X-Real-IP = "{client_ip}", X-Correlation-ID = "{request_id}" }
 ```
 
 - Only a name between braces is a placeholder (a letter, then letters, digits,
@@ -4169,9 +4178,46 @@ A path with a `..` segment also gets `400` on routes with `forward_auth`,
 which could authorize another resource than the one the backend serves, and
 when it would end up in the path built by a `rewrite`.
 
-Path parameters (`/admin;x=1`) and the case of letters are not normalized:
-for a backend that ignores them, write rules that cover both (`"/admin*"`),
-or allow what is public instead of denying what is not.
+`uri = "/admin"` covers `/admin` with path parameters too (`/admin;x=1`),
+because many backends ignore them. It does not cover `/admin.json` or
+`/admin-old`: if the backend answers there as well, use `path = "/admin*"`.
+An exact `path` covers neither.
+
+The case of letters counts unless the entry has `ignore_case = true`. Set it
+on rules that protect a path when the backend ignores case (IIS, a file
+system of Windows or macOS). Allowing what is public is still safer than
+denying what is not.
+
+### Regular expressions in path
+
+```toml
+[[server]]
+listen = "0.0.0.0:80"
+match = [
+    # /user/42/orders reaches the backend as /orders?user=42.
+    { path = '~^/user/([0-9]+)/(?<page>[a-z]+)$', rewrite = "/{re.page}?user={re.1}", forward = "@web" },
+    { path = '~\.(bak|old)$', ignore_case = true, ip_deny = ["0.0.0.0/0", "::/0"], forward = "@web" },
+    { forward = "@web" },
+]
+```
+
+A `path` that starts with `~` is a regular expression, in the
+[syntax of the regex crate](https://docs.rs/regex/latest/regex/#syntax): no
+backreferences or lookaround, so matching takes linear time. Use single
+quotes in TOML to write backslashes once.
+
+- It matches anywhere in the path: start it with `^` and end it with `$` to
+  match all of it.
+- It sees the [normalized](#how-paths-are-compared) path, without the query,
+  with other characters percent encoded in capitals (`%20`, `%C3%A9`). An
+  expression with a space or a letter beyond ASCII is an error that says what
+  to write.
+- `{re.1}`, `{re.2}`... and `{re.NAME}` in `rewrite` and `redirect` are what
+  its groups matched, normalized; `{re.0}` is the whole match. They are empty
+  when the group, or another pattern of the list, matched. With several
+  expressions, the first one that matches fills them. A group that no
+  expression has is a configuration error.
+- One that takes more than 1 MiB once compiled is rejected.
 
 ### Response cache
 
@@ -4589,6 +4635,8 @@ match = [
     { uri = "/api", rewrite = "/v2{path}", request = { method = "POST" }, forward = "@api" },
     # Single page application: every path under /app serves one file.
     { path = "/app/*", rewrite = "/app.html", serve = "/var/www" },
+    # GET /shop/cart reaches the backend as /cart.
+    { uri = "/shop", strip_prefix = "/shop", forward = "@shop" },
     { uri = "/old", redirect = "/new{path}" },                                   # 302
     { host = "example.com", redirect = { to = "https://www.example.com{uri}", status = 301 } },
     { forward = "@web" },
@@ -4604,12 +4652,25 @@ match = [
 | `{query}` | Query string without `?`, empty when there is none. |
 | `{uri}` | Path, plus `?query` when there is one. |
 
+They also take the groups of a
+[regular expression in `path`](#regular-expressions-in-path), as `{re.1}` or
+`{re.NAME}`.
+
 A redirect never leaves the site because of the path: browsers take a
 `Location` that starts with `//` or `/\` for another host, so slashes and
 backslashes at its start that come from the request become a single `/`
 (`GET //other.example/` with `redirect = "{uri}"` goes to `/other.example/`).
 Two slashes written in the option itself stay.
 
+- `strip_prefix` takes whole segments off the start of the path:
+  `"/api"` makes `/api/users` into `/users` and `/api` into `/`, and leaves
+  `/apis` as it is. The rest stays as the client wrote it, with one slash at
+  its start. It does not choose the route: write `uri` or `path` too. It
+  applies first, so `{path}` and `{uri}` in `rewrite` and `redirect` are what
+  is left: `strip_prefix = "/api"` with `rewrite = "/v2{path}"` makes
+  `/api/users` into `/v2/users`. The backend gets the prefix in
+  `X-Forwarded-Prefix`. `serve` already looks files up without its `uri`, and
+  rejects the key.
 - `rewrite` must start with `/` and may carry a query
   (`"/search?q={query}"`); without one the query of the request is kept. It
   applies after the route is chosen, so routes are not matched again, and
@@ -4950,6 +5011,16 @@ sent), when the path with the slash belongs to another route, or in
 | `Via` | `1.1 NAME` |
 | `Host` | The host the request was routed on. The authority of an absolute-form target (`GET http://example.com/ HTTP/1.1`) or the HTTP/2 and HTTP/3 `:authority` replaces the client's `Host`. An HTTP/1.0 request without `Host` gets the listener address. |
 
+| `X-Forwarded-Prefix` | What [`strip_prefix`](#rewrites-and-redirects) took off the path, after the value of a peer that is trusted. Not sent when there is none. |
+| `X-Request-Id` | Identifier of the request, also sent to the client and in the [JSON access line](#log). |
+
+The identifier is the trace ID with [`[tracing]`](#tracing-opentelemetry), else
+16 random hexadecimal digits. The one a peer in `trusted_proxies` sends is
+kept if it has at most 128 letters, digits and `-_.:+/=`. The client gets it
+in every response, in place of one from the backend. A rule in
+`response.headers` for `X-Request-Id` wins: `remove = ["x-request-id"]` hides
+it.
+
 `X-Real-IP`, `X-Forwarded-Port`, `X-Forwarded-Prefix` and
 `X-Forwarded-Server` sent by a peer that is not in `trusted_proxies` are
 removed; `request.headers.set` can still set them.
@@ -4958,10 +5029,19 @@ An HTTP/1.1 request without `Host`, and any request with more than one
 `Host` line, is answered `400 Bad Request` before routing (RFC 9112
 section 3.2).
 
+A request or a backend response over HTTP/1 may have 256 header lines. A
+request with more gets `431`, a response with more `502`.
+
+`CONNECT` gets `501 Not Implemented`: RXH is not a forward proxy.
+`OPTIONS *`, which asks about the server itself, gets an empty `200`.
+
 Hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`, `Upgrade`,
 `HTTP2-Settings`, ... and every header listed in `Connection`) are removed
-in both directions, except what an upgrade (WebSocket) needs. `Connection`
-cannot list `Host` or `Content-Length` away. `Upgrade: h2c` is never passed
+in both directions, except what an upgrade (WebSocket) needs and
+`TE: trailers`, which backends need to send trailers (gRPC). HTTP/3 has no
+such headers, and a request that brings one gets `400`. `Connection`
+cannot list `Host`, `Content-Length`, `X-Forwarded-Prefix` or `X-Request-Id`
+away. `Upgrade: h2c` is never passed
 on: the request reaches the backend as an ordinary HTTP/1.1 request, and
 other protocols listed with it are still offered. An upgrade request with
 a body (a `Content-Length` above 0 or a chunked body) gets

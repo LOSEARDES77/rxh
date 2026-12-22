@@ -192,3 +192,134 @@ async fn forward_auth_gets_the_canonical_path() {
         );
     }
 }
+
+#[tokio::test]
+async fn uri_matches_whole_segments() {
+    let (old, rest) = (util::backend("old").await, util::backend("rest").await);
+    let route = |matcher: &str| {
+        util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nmatch = [\n\
+             {{ {matcher}, forward = \"{old}\" }},\n{{ forward = \"{rest}\" }},\n]\n"
+        ))[0]
+    };
+    for (matcher, inside, outside) in [
+        (
+            "uri = \"/old\"",
+            &["/old", "/old/", "/old/a", "/old?q=1", "/old;v=1/a"][..],
+            &["/oldfoo", "/old.html", "/ol", "/OLD", "/x/old"][..],
+        ),
+        (
+            "uri = \"/old/\"",
+            &["/old/", "/old/a"],
+            &["/old", "/oldfoo"],
+        ),
+        ("path = \"/old*\"", &["/old", "/old/a", "/oldfoo"], &["/ol"]),
+    ] {
+        let proxy = route(matcher);
+        for path in inside {
+            assert_eq!(util::get(proxy, path).await.2, "old", "{matcher}: {path}");
+        }
+        for path in outside {
+            assert_eq!(util::get(proxy, path).await.2, "rest", "{matcher}: {path}");
+        }
+    }
+}
+
+/// A backend may take the character after `/admin` for the end of the
+/// segment: no such request reaches the route without the rule.
+#[tokio::test]
+async fn a_rule_for_a_segment_holds_for_what_backends_take_for_it() {
+    let backend = echo_target().await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nmatch = [\n\
+         {{ uri = \"/admin\", ip_deny = [\"127.0.0.0/8\"], forward = \"{backend}\" }},\n\
+         {{ forward = \"{backend}\" }},\n]\n"
+    ))[0];
+    for (path, expected) in [
+        ("/admin;x=1", StatusCode::FORBIDDEN),
+        ("/admin;x=1/users", StatusCode::FORBIDDEN),
+        ("/admin%3Bx/users", StatusCode::FORBIDDEN),
+        ("/admin//users", StatusCode::FORBIDDEN),
+        ("/admin%2Fusers", StatusCode::BAD_REQUEST),
+        ("/admin%5Cusers", StatusCode::BAD_REQUEST),
+        ("/administrators", StatusCode::OK),
+    ] {
+        assert_eq!(util::get(proxy, path).await.0, expected, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn ignore_case_holds_for_every_case() {
+    let backend = echo_target().await;
+    for admin in [
+        "uri = \"/Admin\"",
+        "path = \"/admin/*\"",
+        "path = \"~^/admin/\"",
+    ] {
+        let proxy = util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nmatch = [\n\
+             {{ {admin}, ignore_case = true, ip_deny = [\"127.0.0.0/8\"], \
+                forward = \"{backend}\" }},\n{{ forward = \"{backend}\" }},\n]\n"
+        ))[0];
+        for path in ["/admin/x", "/ADMIN/x", "/%41dMIN/x", "//Admin/x"] {
+            assert_eq!(
+                util::get(proxy, path).await.0,
+                StatusCode::FORBIDDEN,
+                "{admin}: {path}"
+            );
+        }
+        assert_eq!(
+            util::get(proxy, "/x/..%2FADMIN/x").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(util::get(proxy, "/Public").await.2, "/Public");
+    }
+}
+
+#[tokio::test]
+async fn ignore_case_serves_the_files_of_a_mount() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.txt"), "a").unwrap();
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nuri = \"/files\"\nignore_case = true\nserve = '{}'\n",
+        root.path().display()
+    ))[0];
+    assert_eq!(util::get(proxy, "/Files/a.txt").await.2, "a");
+    // The names of the files are those of the file system.
+    assert_eq!(
+        util::get(proxy, "/files/A.txt").await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn regular_expressions_and_their_captures() {
+    let backend = echo_target().await;
+    let proxy = util::spawn(&format!(
+        r#"[[server]]
+listen = "127.0.0.1:0"
+match = [
+    {{ path = ['~^/user/(\d+)(?:/(?P<tab>[a-z]+))?$', "/me"], rewrite = "/profile?id={{re.1}}&tab={{re.tab}}", forward = "{backend}" }},
+    {{ path = '~^/blog/(.+)$', redirect = "https://blog.test/{{re.1}}" }},
+    {{ path = '~^/files/(.*)$', rewrite = "/public/{{re.1}}", forward = "{backend}" }},
+]
+"#
+    ))[0];
+    for (path, target) in [
+        ("/user/42", "/profile?id=42&tab="),
+        ("/user/42/posts", "/profile?id=42&tab=posts"),
+        ("/%75ser//42", "/profile?id=42&tab="),
+        // Without a regular expression there are no captures.
+        ("/me", "/profile?id=&tab="),
+        ("/files/a%20b%3Fc?q=1", "/public/a%20b%3Fc?q=1"),
+    ] {
+        assert_eq!(util::get(proxy, path).await.2, target, "{path}");
+    }
+    assert_eq!(util::get(proxy, "/user/x").await.0, StatusCode::NOT_FOUND);
+    let (_, headers, _) = util::get(proxy, "/blog/2024/hello").await;
+    assert_eq!(headers["location"], "https://blog.test/2024/hello");
+    assert_eq!(
+        util::get(proxy, "/files/x%2F..%2F..%2Fsecret").await.0,
+        StatusCode::BAD_REQUEST
+    );
+}

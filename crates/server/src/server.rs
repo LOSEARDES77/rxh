@@ -61,6 +61,11 @@ pub(crate) const DEFAULT_READ_HEADER_TIMEOUT: Duration = Duration::from_secs(30)
 /// hyper's HTTP/2 default. HTTP/1 has hyper's own read buffer limit.
 pub(crate) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 
+/// Most header lines of an HTTP/1 request, and of an HTTP/1 response of a
+/// backend. hyper takes 100, which some sites with many cookies, security
+/// policies and tracing fields go over.
+pub(crate) const MAX_HEADERS: usize = 256;
+
 /// Current state of a [`Server`].
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum State {
@@ -1181,7 +1186,10 @@ async fn serve<S>(
                 };
                 let mut builder = auto::Builder::new(executor);
                 let mut http1 = builder.http1();
-                http1.preserve_header_case(true).timer(TokioTimer::new());
+                http1
+                    .preserve_header_case(true)
+                    .max_headers(MAX_HEADERS)
+                    .timer(TokioTimer::new());
                 if let Some(timeout) = context.read_header_timeout {
                     http1.header_read_timeout(timeout);
                 }
@@ -1197,7 +1205,10 @@ async fn serve<S>(
                 .await
             } else {
                 let mut builder = hyper::server::conn::http1::Builder::new();
-                builder.preserve_header_case(true).timer(TokioTimer::new());
+                builder
+                    .preserve_header_case(true)
+                    .max_headers(MAX_HEADERS)
+                    .timer(TokioTimer::new());
                 if let Some(timeout) = context.read_header_timeout {
                     builder.header_read_timeout(timeout);
                 }

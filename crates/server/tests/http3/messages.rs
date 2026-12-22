@@ -428,32 +428,43 @@ async fn not_modified_has_no_body() {
     assert!(response.body.is_empty(), "304 answered {:?}", response.body);
 }
 
-// HTTP/3 has no upgrades (RFC 9114, section 4.2): the backend must not be
-// asked for one the proxy cannot carry out.
+// RFC 9114, section 4.2: a request with a field about its connection is
+// malformed. Upgrades are one of them, so the backend is never asked for one.
 #[tokio::test(flavor = "multi_thread")]
-async fn forwards_an_http3_request_as_http11() {
+async fn a_request_with_connection_fields_is_400() {
     let (backend, mut requests) = util::interceptor().await;
     let proxy = Proxy::start(|site| forwarding(site, backend, "")).await;
     let client = proxy.connect("localhost").await;
 
-    for fields in [
-        &[("upgrade", "websocket")][..],
-        &[("connection", "upgrade"), ("upgrade", "websocket")][..],
+    for field in [
+        ("upgrade", "websocket"),
+        ("connection", "x-forwarded-for"),
+        ("transfer-encoding", "chunked"),
+        ("keep-alive", "timeout=5"),
+        ("proxy-connection", "keep-alive"),
+        ("te", "gzip"),
+        ("te", "trailers, gzip"),
     ] {
         client
-            .send_raw(&headers_frame("GET", "/", fields))
+            .send_raw(&headers_frame("GET", "/bad", &[field]))
             .await
             .unwrap();
-
+        // The only one that goes on.
+        client
+            .send_raw(&headers_frame("GET", "/good", &[("te", "trailers")]))
+            .await
+            .unwrap();
         let head = requests.recv().await.unwrap();
+        assert_eq!(head.uri, "/good", "{field:?} reached the backend");
         assert_eq!(head.version, hyper::Version::HTTP_11);
-        for name in ["upgrade", "connection"] {
-            assert!(
-                !head.headers.contains_key(name),
-                "{name} reached the backend"
-            );
-        }
     }
+    let request = Request::get("https://localhost/")
+        .header("transfer-encoding", "chunked")
+        .body(Bytes::new())
+        .unwrap();
+    let mut client = proxy.connect("localhost").await;
+    let response = client.send(request).await.unwrap();
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4,6 +4,12 @@
 
 ### Added
 
+- `strip_prefix` takes path segments off before forwarding, and tells the backend
+  in `X-Forwarded-Prefix`. `rxh adapt` uses it for `handle_path` and for the URI
+  of `proxy_pass` when they are whole segments.
+- `ignore_case` compares the paths of an entry without regard to case.
+- Regular expressions in `path` (`~^/user/([0-9]+)$`), with their groups in
+  `rewrite` and `redirect` as `{re.1}` or `{re.NAME}`.
 - `rxh --admin https://host[:port]` drives a daemon on another machine, with
   `--admin-ca FILE` (`RXH_ADMIN_CA`) for a private authority.
 - `rxh validate` reports missing certificates and directories, paths that never
@@ -119,6 +125,15 @@
 
 ### Changed
 
+- `uri` matches whole path segments: `/old` takes `/old` and `/old/a`, no longer
+  `/oldfoo` or `/old.html`. Use `path = "/old*"` for a plain prefix. Check the
+  entries that protect a path; see `docs/migration.md`.
+- Every request has an `X-Request-Id`, sent to the backend and to the client and
+  equal to `request_id` in the JSON log. Only a trusted proxy can choose it.
+- `CONNECT` answers `501`, and `OPTIONS *` an empty `200`.
+- HTTP/1 requests and backend responses may have 256 header lines, up from 100.
+- `rxh validate` counts the listeners of HTTPS redirects, and reports a `uri` that
+  can never match.
 - A reload keeps the health, circuit breaker, slow start and counters of the
   backends that did not change.
 - TCP keepalive is on for client and backend connections (after 60 seconds, then
@@ -223,6 +238,12 @@
 
 ### Fixed
 
+- `rxh adapt` keeps the case-insensitive matching of Caddy paths and of nginx
+  `location ~*`, and no longer fails because of it.
+- A final dot in `Host` or SNI (`example.com.`) is ignored.
+- Requests without a route use the name of their server in metrics and in the JSON
+  log.
+- HTTP/3 requests with connection-specific fields get `400`.
 - `udp` servers on `0.0.0.0` or `[::]` answer from the address the client used
   (Linux).
 - UDP sessions leave a backend that is unhealthy, removed or in maintenance, and

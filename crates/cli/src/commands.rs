@@ -2,10 +2,11 @@
 //! `start`).
 
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rxh_core::config::{Action, Admin, AdminListen, Config, Forward, Policy};
+use rxh_core::config::{Action, Admin, AdminListen, Config, Forward, Policy, Protocol};
 use rxh_core::deprecation;
 use rxh_core::lint::{self, FileKind, Finding, RequiredFile, Severity};
 use rxh_core::pool::BackendState;
@@ -524,11 +525,17 @@ fn validate(path: &Path, skip_files: bool) -> Result<(), String> {
             path.display()
         ));
     }
-    let listeners: usize = config
-        .servers
-        .iter()
-        .map(|server| server.listen.len())
-        .sum();
+    // Those of the redirects to HTTPS too. Servers may share an address.
+    let mut listeners: Vec<(bool, SocketAddr)> = Vec::new();
+    for server in &config.with_https_redirects().servers {
+        for &address in &server.listen {
+            let listener = (server.protocol == Protocol::Udp, address);
+            if address.port() == 0 || !listeners.contains(&listener) {
+                listeners.push(listener);
+            }
+        }
+    }
+    let listeners = listeners.len();
     println!(
         "{}: OK ({} services, {listeners} listeners, {} pools)",
         path.display(),

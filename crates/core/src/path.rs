@@ -129,6 +129,114 @@ pub(crate) fn pattern_for(pattern: &str, slashes: bool) -> String {
     merge_slashes(&parts.join("*"))
 }
 
+/// Whether the canonical `path` is `prefix` or lies inside it, by whole
+/// segments: `/old` takes `/old` and `/old/a`, not `/oldfoo`. What follows a
+/// `;` in a segment are its parameters (RFC 3986 section 3.3), so `/old;v=1`
+/// is `/old` too. A final slash in `prefix` leaves out the path without it.
+#[must_use]
+pub(crate) fn is_within(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| {
+        rest.is_empty()
+            || prefix.is_empty()
+            || prefix.ends_with('/')
+            || rest.starts_with(['/', ';'])
+    })
+}
+
+/// `path` without the segments of `prefix`, a [`canonical_prefix`] without a
+/// final slash, or `None` if it does not start with them. What is left
+/// starts with exactly one slash, so it never reads as `//host`, and stays as
+/// it is written in `path` unless `path` has `..` segments.
+#[must_use]
+pub fn strip_prefix(path: &str, prefix: &str, case: Case) -> Option<String> {
+    let canonical = canonical_path(path);
+    if !is_within(&case.apply(&canonical), &case.apply(prefix)) {
+        return None;
+    }
+    let count = prefix.matches('/').count();
+    let (head, rest) = split_segments(&canonical, count);
+    let (written_head, written) = split_segments(path, count);
+    let is_same = !has_parent_segment(path) && spell(written_head, /* slashes= */ false) == head;
+    let rest = if is_same { written } else { rest };
+    Some(format!("/{}", rest.trim_start_matches(['/', '\\'])))
+}
+
+/// The first `count` segments of `path`, and the rest with its slash.
+fn split_segments(path: &str, count: usize) -> (&str, &str) {
+    let end = path.match_indices('/').nth(count).map(|(at, _)| at);
+    path.split_at(end.unwrap_or(path.len()))
+}
+
+/// Whether rules tell `/Admin` from `/admin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Case {
+    /// They are two paths.
+    Sensitive,
+    /// They are the same one.
+    Ignored,
+}
+
+impl Case {
+    /// The `ignore_case` key of a `match` entry.
+    #[must_use]
+    pub fn from_ignore(is_ignored: bool) -> Self {
+        if is_ignored {
+            Self::Ignored
+        } else {
+            Self::Sensitive
+        }
+    }
+
+    /// The canonical path or rule `text` in the form that is compared.
+    pub(crate) fn apply(self, text: &str) -> Cow<'_, str> {
+        match self {
+            Self::Sensitive => Cow::Borrowed(text),
+            Self::Ignored => lowercase(text),
+        }
+    }
+}
+
+/// The canonical `text` with its letters in lower case, those that are
+/// escaped too (`%C3%89` is `%C3%A9`). Other escapes stay.
+fn lowercase(text: &str) -> Cow<'_, str> {
+    /// Appends the bytes of characters beyond ASCII, and forgets them.
+    fn flush(wide: &mut Vec<u8>, lower: &mut String) {
+        match std::str::from_utf8(wide) {
+            // One by one: a final sigma is the same letter as any other.
+            Ok(text) => {
+                let text: String = text.chars().flat_map(char::to_lowercase).collect();
+                lower.push_str(&spell(&text, /* slashes= */ false));
+            }
+            Err(_) => wide.iter().for_each(|byte| push_escaped(lower, *byte)),
+        }
+        wide.clear();
+    }
+
+    if !text.contains('%') {
+        return if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(text.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        };
+    }
+    let mut lower = String::with_capacity(text.len());
+    let mut wide: Vec<u8> = Vec::new();
+    for (byte, escaped) in unescape(text) {
+        if !byte.is_ascii() {
+            wide.push(byte);
+            continue;
+        }
+        flush(&mut wide, &mut lower);
+        if escaped {
+            push_escaped(&mut lower, byte);
+        } else {
+            lower.push(char::from(byte.to_ascii_lowercase()));
+        }
+    }
+    flush(&mut wide, &mut lower);
+    Cow::Owned(lower)
+}
+
 /// Returns true if backends may disagree on the resource `path` names: it has
 /// a `..` segment, an encoded slash or a backslash.
 pub(crate) fn ambiguous(path: &str) -> bool {
@@ -178,22 +286,25 @@ fn is_plain(byte: u8) -> bool {
 /// `%XX` in upper case. A `%` that starts no escape is spelled `%25`. With
 /// `slashes`, encoded slashes and backslashes become `/`.
 fn spell(text: &str, slashes: bool) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
     let mut spelled = String::with_capacity(text.len());
     for (byte, escaped) in unescape(text) {
         match byte {
             b'/' if !escaped || slashes => spelled.push('/'),
             b'\\' if slashes => spelled.push('/'),
             _ if is_plain(byte) => spelled.push(char::from(byte)),
-            _ => {
-                spelled.push('%');
-                spelled.push(char::from(HEX[usize::from(byte >> 4)]));
-                spelled.push(char::from(HEX[usize::from(byte & 0xf)]));
-            }
+            _ => push_escaped(&mut spelled, byte),
         }
     }
     spelled
+}
+
+/// Appends `byte` as `%XX`.
+fn push_escaped(text: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+    text.push('%');
+    text.push(char::from(HEX[usize::from(byte >> 4)]));
+    text.push(char::from(HEX[usize::from(byte & 0xf)]));
 }
 
 /// Bytes of `text` with its `%XX` escapes decoded, and whether each was
@@ -295,6 +406,77 @@ mod tests {
         assert_eq!(canonical_prefix("/my files//%61"), "/my%20files/a");
         assert_eq!(pattern_for("/%61/*.php", false), "/a/*.php");
         assert_eq!(pattern_for("/a%2Fb/%2a/*", true), "/a/b/%2A/*");
+    }
+
+    #[test]
+    fn prefixes_are_whole_segments() {
+        for (prefix, path, expected) in [
+            ("/old", "/old", true),
+            ("/old", "/old/", true),
+            ("/old", "/old/a", true),
+            ("/old", "/old;v=1/a", true),
+            ("/old", "/oldfoo", false),
+            ("/old", "/old.html", false),
+            ("/old", "/old%2Fa", false),
+            ("/old", "/ol", false),
+            ("/old/", "/old/", true),
+            ("/old/", "/old/a", true),
+            ("/old/", "/old", false),
+            ("/", "/", true),
+            ("/", "/a", true),
+            ("/", "*", false),
+            ("", "/a", true),
+            ("", "*", true),
+        ] {
+            assert_eq!(is_within(path, prefix), expected, "{prefix} {path}");
+        }
+    }
+
+    #[test]
+    fn stripped_prefixes() {
+        for (prefix, path, expected) in [
+            ("/api", "/api/a", Some("/a")),
+            ("/api", "/api", Some("/")),
+            ("/api", "/api/", Some("/")),
+            ("/api", "/apis", None),
+            ("/api", "/API/a", None),
+            ("/api/v1", "/api/v1/a/b", Some("/a/b")),
+            ("/api/v1", "//api//v1/a", Some("/a")),
+            ("/api", "/api;x=/1/a", Some("/1/a")),
+            // As written, except for the dots and the slashes at the start.
+            ("/api", "/%61pi/%61//b%2fc", Some("/%61//b%2fc")),
+            ("/api", "/api///evil.test", Some("/evil.test")),
+            ("/api", "/api/\\evil.test", Some("/evil.test")),
+            ("/api", "/./api/%61", Some("/a")),
+            ("/api", "/api/a/../%62", Some("/b")),
+            ("/api", "/api/../a", None),
+            ("", "/a", Some("/a")),
+        ] {
+            let stripped = strip_prefix(path, prefix, Case::Sensitive);
+            assert_eq!(stripped.as_deref(), expected, "{prefix} {path}");
+        }
+        assert_eq!(
+            strip_prefix("/CAF%C3%89/A", "/caf%C3%A9", Case::Ignored).as_deref(),
+            Some("/A")
+        );
+    }
+
+    #[test]
+    fn case_is_ignored_in_every_alphabet() {
+        for (path, expected) in [
+            ("/admin", "/admin"),
+            ("/ADMIN/X", "/admin/x"),
+            ("/CAF%C3%89%2FA", "/caf%C3%A9%2Fa"),
+            ("/%CE%A3", "/%CF%83"),
+            // The Kelvin sign.
+            ("/%E2%84%AAey", "/key"),
+            // Not UTF-8.
+            ("/%C3/%FFA", "/%C3/%FFa"),
+        ] {
+            assert_eq!(Case::Ignored.apply(path), expected, "{path}");
+            assert_eq!(Case::Sensitive.apply(path), path);
+        }
+        assert!(matches!(Case::Ignored.apply("/a/b"), Cow::Borrowed(_)));
     }
 
     #[test]

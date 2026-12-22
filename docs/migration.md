@@ -47,6 +47,30 @@ Deprecated spellings in Docker labels (`rxh.policy`) and in the admin API
 (`POST /load`, `PATCH`) are accepted but not reported; only files are
 checked. `rxh adapt` never writes them.
 
+## Changes of meaning
+
+| Key | Before | Now | Since |
+|---|---|---|---|
+| `uri` | Any path that starts with the text: `/old` took `/oldfoo` and `/old.html`. | Whole path segments: `/old` takes `/old`, `/old/...` and `/old;...`. | Unreleased |
+
+If you relied on the plain prefix, write it as a pattern:
+
+```toml
+# Before
+{ uri = "/old", forward = "@old" }
+
+# After, with the same meaning
+{ path = "/old*", forward = "@old" }
+```
+
+Look first at the entries that protect a path (`ip_allow`, `ip_deny`,
+`basic_auth`, `forward_auth`): `uri = "/admin"` no longer covers
+`/admin.json` or `/admin-old`, which now go to the next entry that matches.
+Use `path = "/admin*"` there if the backend answers on those paths.
+`uri = "/"` and values that end with a slash work as before, except that
+`uri = "/."`, once a prefix of every hidden file, matches nothing:
+`rxh validate` reports it, and `path = "/.*"` replaces it.
+
 ## Deprecated keys and values
 
 | Deprecated | Where | Use instead | Since |

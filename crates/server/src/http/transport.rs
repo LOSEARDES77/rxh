@@ -24,6 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::http::body::{Body, BodyError};
 use crate::per_core;
+use crate::server::MAX_HEADERS;
 use crate::stream::Dialer;
 
 /// Idle connections by backend address, then by the preface they were
@@ -337,6 +338,7 @@ impl Transport {
         let stream = self.dialer.dial_with_preface(address, preface).await?;
         let (sender, connection) = http1::Builder::new()
             .preserve_header_case(true)
+            .max_headers(MAX_HEADERS)
             .handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;

@@ -3,7 +3,7 @@
 
 use hyper::{Method, Request, Response, StatusCode};
 use rxh_core::config::HandleResponse;
-use rxh_core::path::has_parent_segment;
+use rxh_core::path::{Case, has_parent_segment};
 use rxh_core::template::Template;
 
 use crate::files::Files;
@@ -108,7 +108,14 @@ impl ResponseHandler {
                 // No redirect: the client did not ask for this file.
                 let slashed = || None;
                 let mut served = files
-                    .transfer(&method, request.headers(), path, "/", slashed)
+                    .transfer(
+                        &method,
+                        request.headers(),
+                        path,
+                        "/",
+                        Case::Sensitive,
+                        slashed,
+                    )
                     .await;
                 // An error page keeps the status of the error.
                 if served.status() == StatusCode::OK {
@@ -118,7 +125,7 @@ impl ResponseHandler {
             }
             Action::Redirect { to, status } => {
                 let answer = (upstream.status().as_u16(), upstream.headers());
-                let location = to.render_location(host, request.uri(), Some(answer));
+                let location = to.render_location(host, request.uri(), None, Some(answer));
                 Some(response::redirect(*status, &location))
             }
         }

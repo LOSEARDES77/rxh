@@ -666,19 +666,15 @@ impl Adapter<'_> {
                 None => return self.unknown_location(location),
             },
         };
-        if location.args[0] == "~*" && protects(location) {
-            // The route stays: it covers the usual spelling at least.
-            let _ = self.out.refuse(
-                line,
-                format!("location ~* {path} ignores case in nginx only: other spellings get past"),
-            );
-        }
         let mut context: Context = parent.clone();
         self.settings(location.children(), &mut context);
 
         let mut route = Table::new();
         if path != "/" || kind == Kind::Exact {
             route.insert("path", output::one_or_many(&paths));
+        }
+        if location.args[0] == "~*" {
+            route.insert("ignore_case", toml_edit::value(true));
         }
         let mut action: Option<&str> = None;
         for directive in location.children() {
@@ -693,13 +689,12 @@ impl Adapter<'_> {
                     self.out.warn(line, format!("{name} after another action"));
                     continue;
                 }
-                for key in ["forward", "serve", "redirect", "uri", "ip_deny"] {
-                    route.remove(key);
-                }
+                let kept = ["path", "ignore_case"];
+                route.retain(|key, _| kept.contains(&key));
             }
             match (name, directive.args.as_slice()) {
                 ("proxy_pass", [url]) => {
-                    match self.proxy_pass(url, path, line) {
+                    match self.proxy_pass(url, kind, path, line, &mut route) {
                         Some(forward) => {
                             route.insert("forward", forward);
                         }
@@ -727,7 +722,7 @@ impl Adapter<'_> {
                 }
                 ("internal", _) => {
                     // Not for clients, whatever else is in the block.
-                    route.retain(|key, _| key == "path");
+                    route.retain(|key, _| ["path", "ignore_case"].contains(&key));
                     guard::deny(&mut route);
                     action = Some("internal");
                     break;
@@ -774,12 +769,31 @@ impl Adapter<'_> {
             }
         }
         let proxied: bool = action == Some("proxy_pass");
+        // Files are looked up by whole segments below the mount.
+        let is_split: bool = action == Some("alias")
+            && route.contains_key("serve")
+            && guard::splits_segments(&route, path)
+            && !path.ends_with('/');
         let route: Table = self.finish(route, &context, proxied, line);
         locations.push(Location {
             kind,
             path: path.clone(),
             route,
         });
+        if is_split {
+            self.out.warn(
+                line,
+                format!("alias of paths that only start with {path}: answered with a plain 403"),
+            );
+            let mut route = Table::new();
+            route.insert("path", output::one_or_many(&paths));
+            guard::deny(&mut route);
+            locations.push(Location {
+                kind,
+                path: path.clone(),
+                route,
+            });
+        }
         true
     }
 
@@ -794,8 +808,16 @@ impl Adapter<'_> {
         true
     }
 
-    /// The `forward` value of `proxy_pass`.
-    fn proxy_pass(&mut self, url: &str, location: &str, line: usize) -> Option<Item> {
+    /// The `forward` value of `proxy_pass`. What its URI does to the path
+    /// goes in `route`.
+    fn proxy_pass(
+        &mut self,
+        url: &str,
+        kind: Kind,
+        location: &str,
+        line: usize,
+        route: &mut Table,
+    ) -> Option<Item> {
         if url.contains('$') {
             self.out
                 .warn(line, format!("proxy_pass {url} with variables"));
@@ -815,14 +837,14 @@ impl Adapter<'_> {
                 self.out.warn(line, format!("proxy_pass {url}"));
                 return None;
             }
-            self.forwarded_uri(uri, location, line);
+            self.forwarded_uri(uri, kind, location, line, route);
             return Some(toml_edit::value(format!("unix/{path}")));
         }
         let (authority, uri): (&str, Option<&str>) = match rest.find('/') {
             Some(slash) => (&rest[..slash], Some(&rest[slash..])),
             None => (rest, None),
         };
-        self.forwarded_uri(uri, location, line);
+        self.forwarded_uri(uri, kind, location, line, route);
         if let Some(pool) = self.pools.get(authority) {
             if scheme == "https" {
                 self.out.warn(
@@ -839,15 +861,41 @@ impl Adapter<'_> {
         Some(toml_edit::value(address))
     }
 
-    fn forwarded_uri(&mut self, uri: Option<&str>, location: &str, line: usize) {
-        if let Some(uri) = uri
-            && !(uri == "/" && location == "/")
-        {
-            self.out.warn(
-                line,
-                format!("URI {uri} of proxy_pass: rxh forwards the request path unchanged"),
-            );
+    /// nginx puts the URI of `proxy_pass` in place of the text of `location`.
+    /// That is the same as whole segments when both end with a slash.
+    fn forwarded_uri(
+        &mut self,
+        uri: Option<&str>,
+        kind: Kind,
+        location: &str,
+        line: usize,
+        route: &mut Table,
+    ) {
+        let Some(uri) = uri else {
+            return;
+        };
+        let is_plain = !uri.contains(['?', '#', '{', '}']);
+        if kind == Kind::Exact && is_plain {
+            route.insert("rewrite", toml_edit::value(uri));
+            return;
         }
+        let (prefix, target) = (location.strip_suffix('/'), uri.strip_suffix('/'));
+        if let (Some(prefix), Some(target)) = (prefix, target)
+            && is_plain
+            && (prefix.is_empty() || guard::is_plain_prefix(prefix))
+        {
+            if !prefix.is_empty() {
+                route.insert("strip_prefix", toml_edit::value(prefix));
+            }
+            if !target.is_empty() {
+                route.insert("rewrite", toml_edit::value(format!("{target}{{path}}")));
+            }
+            return;
+        }
+        self.out.warn(
+            line,
+            format!("URI {uri} of proxy_pass: rxh forwards the request path unchanged"),
+        );
     }
 
     /// `return CODE URL` or `return URL` as a redirect. Other responses
@@ -970,7 +1018,14 @@ impl Adapter<'_> {
             return route;
         }
         if !self.protect(&mut route, context, line) {
-            for key in ["forward", "serve", "uri", "basic_auth"] {
+            for key in [
+                "forward",
+                "serve",
+                "uri",
+                "strip_prefix",
+                "rewrite",
+                "basic_auth",
+            ] {
                 route.remove(key);
             }
             guard::deny(&mut route);

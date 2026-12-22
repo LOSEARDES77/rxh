@@ -119,7 +119,9 @@ pub(crate) struct Route {
     pub(crate) uri: String,
     pub(crate) matcher: RequestMatcher,
     pub(crate) action: RouteAction,
-    /// New URI of the request, see [`rewritten`].
+    /// Canonical path prefix taken off the request path, see [`path::strip_prefix`].
+    pub(crate) strip_prefix: Option<String>,
+    /// New URI of the request, see [`moved`].
     pub(crate) rewrite: Option<Template>,
     /// Method the request is forwarded or served with.
     pub(crate) method: Option<Method>,
@@ -185,22 +187,6 @@ impl Route {
         self.request_rules.uses_request() || self.response_rules.uses_request()
     }
 
-    /// Returns true if the route or its site has an IP or country list, a
-    /// rate limit or a header rule with a placeholder.
-    fn needs_client_ip(&self) -> bool {
-        if self.fills_headers() {
-            return true;
-        }
-        !(self.ip_allow.is_empty()
-            && self.ip_deny.is_empty()
-            && self.site.ip_allow.is_empty()
-            && self.site.ip_deny.is_empty()
-            && self.countries.is_empty()
-            && self.site.countries.is_empty()
-            && self.rate_limit.is_none()
-            && self.site.rate_limit.is_none())
-    }
-
     /// Takes a token from the site's bucket of `client`, then from the
     /// route's. On an empty one, returns how long until its next token.
     fn rate_limited(&self, client: IpAddr, headers: &HeaderMap) -> Option<Duration> {
@@ -242,35 +228,32 @@ pub(crate) enum RouteAction {
     Redirect { to: Template, status: StatusCode },
 }
 
-/// URI of a request for `uri` on `host` after `rewrite`: scheme and
-/// authority are kept, and so is the query unless the rewrite has its own.
-/// `None` if the result is not a valid URI, or if its path has a `..` segment:
-/// the request would leave the directory the rewrite puts it in.
-fn rewritten(rewrite: &Template, host: &str, uri: &Uri) -> Option<Uri> {
-    let mut target = rewrite.render(host, uri);
+/// `uri` with `target` for its path: scheme and authority are kept, and so is
+/// the query unless `target` has its own. `None` if that is not a valid URI.
+fn with_target(uri: &Uri, mut target: String) -> Option<Uri> {
     if let Some(query) = uri.query()
         && !target.contains('?')
     {
-        target = format!("{target}?{query}");
-    }
-    let mut parts = uri.clone().into_parts();
-    parts.path_and_query = Some(target.parse().ok()?);
-    let uri = Uri::from_parts(parts).ok()?;
-    (!path::has_parent_segment(uri.path())).then_some(uri)
-}
-
-/// `uri` with its path in the canonical form, or `None` if it already is.
-fn canonical_uri(uri: &Uri) -> Option<Uri> {
-    let Cow::Owned(mut target) = path::canonical_path(uri.path()) else {
-        return None;
-    };
-    if let Some(query) = uri.query() {
         target.push('?');
         target.push_str(query);
     }
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(target.parse().ok()?);
     Uri::from_parts(parts).ok()
+}
+
+/// [`with_target`] for a request that must not leave the directory its new
+/// path puts it in: `None` if the path has a `..` segment.
+fn moved(uri: &Uri, target: String) -> Option<Uri> {
+    with_target(uri, target).filter(|uri| !path::has_parent_segment(uri.path()))
+}
+
+/// `uri` with its path in the canonical form, or `None` if it already is.
+fn canonical_uri(uri: &Uri) -> Option<Uri> {
+    let Cow::Owned(target) = path::canonical_path(uri.path()) else {
+        return None;
+    };
+    with_target(uri, target)
 }
 
 impl Site {
@@ -362,9 +345,7 @@ impl Site {
                 }
                 Action::Serve(root) => RouteAction::Files(Files::new(root)),
                 Action::Redirect(redirect) => RouteAction::Redirect {
-                    to: redirect
-                        .to
-                        .parse()
+                    to: Template::for_route(&redirect.to)
                         .map_err(|err| invalid("redirect", err))?,
                     status: StatusCode::from_u16(redirect.status)
                         .map_err(|err| invalid("redirect", err.to_string()))?,
@@ -373,7 +354,7 @@ impl Site {
             let rewrite: Option<Template> = pattern
                 .rewrite
                 .as_deref()
-                .map(str::parse)
+                .map(Template::for_route)
                 .transpose()
                 .map_err(|err| invalid("rewrite", err))?;
             let method: Option<Method> = pattern
@@ -425,6 +406,7 @@ impl Site {
                     )))
                 })?,
                 action,
+                strip_prefix: pattern.stripped_prefix(),
                 rewrite,
                 method,
                 max_body_size: pattern.request.max_body_size,
@@ -651,6 +633,7 @@ impl Service {
             forwarded: &route.request.forwarded,
         };
         let mut headers = request_headers.clone();
+        headers::set_forwarded_prefix(&mut headers, trusted, /* stripped= */ None);
         // One spelling per path, so the rules of the service cannot be
         // avoided with another one.
         let canonical = canonical_uri(uri);
@@ -688,21 +671,23 @@ impl Service {
             Ok(None)
         };
         let route_ok = route.is_ok_and(|route| route.is_none_or(|route| route.accepts_path(&uri)));
-        let route = route.unwrap_or_default().filter(|_| route_ok);
+        let is_connect = method == Method::CONNECT;
+        let route = route
+            .unwrap_or_default()
+            .filter(|_| route_ok && !is_connect);
 
-        let server = route.map_or(&*self.log_name, |route| &*route.site.by);
-        // Only computed when the route or a JSON line needs it.
+        // Requests no route matches count for the first server of the
+        // listener and get its error pages, like the default server of Nginx.
+        let site_route = route.or(self.routes.first());
+        let server = site_route.map_or(&*self.log_name, |route| &*route.site.by);
         let json = self.logger.is_json();
-        let client_ip = match route {
-            Some(route) if json || sampled || route.needs_client_ip() => {
-                headers::client_ip(
-                    self.peer.ip(),
-                    request.headers(),
-                    &route.site.trusted_proxies,
-                )
-                .0
-            }
-            _ => self.peer.ip(),
+        let (client_ip, trusted) = match route {
+            Some(route) => headers::client_ip(
+                self.peer.ip(),
+                request.headers(),
+                &route.site.trusted_proxies,
+            ),
+            None => (self.peer.ip(), false),
         };
         let forbidden = route.is_some_and(|route| !route.permits(client_ip));
         // Rejected clients do not use up tokens.
@@ -710,24 +695,29 @@ impl Service {
             .filter(|_| !forbidden)
             .and_then(|route| route.rate_limited(client_ip, request.headers()));
         let version = request.version();
-        // One for the header rules and the access line.
+        // One for the backend, the client, the header rules and the access line.
+        let request_id = trusted
+            .then_some(request.headers())
+            .and_then(headers::request_id)
+            .unwrap_or_else(|| match trace.as_ref() {
+                Some(trace) => trace.id(),
+                None => format!("{:016x}", tracer::random()),
+            });
+        let request_id_value =
+            HeaderValue::from_str(&request_id).expect("letters, digits and a few signs");
         let filled = route.filter(|route| route.fills_headers());
-        let request_id = (json || filled.is_some()).then(|| match trace.as_ref() {
-            Some(trace) => trace.id(),
-            None => format!("{:016x}", tracer::random()),
-        });
         // From here on the request gets its line, whatever happens to it.
         let mut line = self.logger.is_enabled().then(|| AccessLine {
             logger: Arc::clone(&self.logger),
             started,
             log_name: Arc::clone(&self.log_name),
-            site: route.map(|route| Arc::clone(&route.site)),
+            site: site_route.map(|route| Arc::clone(&route.site)),
             peer: self.peer,
             client_ip,
             method: method.clone(),
             uri: uri.clone(),
             version,
-            request_id: request_id.clone().filter(|_| json),
+            request_id: json.then(|| request_id.clone()),
             trace_id: trace.as_ref().filter(|_| json).map(Trace::id),
             answer: None,
         });
@@ -746,18 +736,44 @@ impl Service {
             host: host.to_owned(),
             uri: uri.clone(),
             scheme: if route.site.tls { "https" } else { "http" },
-            request_id: request_id.unwrap_or_default(),
+            request_id,
         });
-        let location = match route.map(|route| &route.action) {
-            Some(RouteAction::Redirect { to, .. }) => to.render_location(host, &uri, None),
+        let canonical = path::canonical_path(uri.path());
+        let captures = |template: &Template| {
+            template.captures().next()?;
+            route?.matcher.captures(&canonical)
+        };
+        // The path is stripped first: `rewrite` and `redirect` see the rest.
+        let stripped = route.and_then(|route| {
+            let prefix = route.strip_prefix.as_deref()?;
+            let rest = path::strip_prefix(uri.path(), prefix, route.matcher.case())?;
+            Some((prefix, moved(&uri, rest)))
+        });
+        let (stripped, mut target) = match stripped {
+            Some((prefix, target)) => (Some(prefix), target.map(Cow::Owned)),
+            None => (None, Some(Cow::Borrowed(&uri))),
+        };
+        let location = match (route.map(|route| &route.action), &target) {
+            (Some(RouteAction::Redirect { to, .. }), Some(target)) => {
+                to.render_location(host, target, captures(to).as_ref(), None)
+            }
             _ => String::new(),
         };
-        let rewrite = route.and_then(|route| route.rewrite.as_ref());
-        let rewrite = rewrite.map(|rewrite| rewritten(rewrite, host, &uri));
-        let rewrite_failed = matches!(rewrite, Some(None));
-        if let Some(Some(rewritten)) = rewrite {
-            *request.uri_mut() = rewritten;
+        if let Some(rewrite) = route.and_then(|route| route.rewrite.as_ref()) {
+            target = target.and_then(|target| {
+                let captures = captures(rewrite);
+                let path = rewrite.render_captured(host, &target, captures.as_ref());
+                moved(&target, path).map(Cow::Owned)
+            });
         }
+        let rewrite_failed = target.is_none();
+        if let Some(Cow::Owned(target)) = target {
+            *request.uri_mut() = target;
+        }
+        // After the last use of what the client sent.
+        request
+            .headers_mut()
+            .insert(headers::X_REQUEST_ID, request_id_value.clone());
         if let Some(method) = route.and_then(|route| route.method.as_ref()) {
             *request.method_mut() = method.clone();
         }
@@ -777,6 +793,9 @@ impl Service {
             _ => None,
         };
 
+        // After the auth service, which gets the path with its prefix.
+        headers::set_forwarded_prefix(request.headers_mut(), trusted, stripped);
+
         // Declared length; bodies without one are counted as they stream.
         let declared = hyper::body::Body::size_hint(request.body()).lower();
         let too_large = route
@@ -787,6 +806,15 @@ impl Service {
             None if !host_ok || !route_ok => {
                 response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST")
             }
+            // Every tunnel would go past the routes and their rules.
+            None if is_connect => {
+                response::plain(StatusCode::NOT_IMPLEMENTED, "HTTP 501 NOT IMPLEMENTED")
+            }
+            // About the server and no resource of it (RFC 9110 section 9.3.7).
+            None if method == Method::OPTIONS && uri.path() == "*" => response::builder()
+                .header(CONTENT_LENGTH, 0)
+                .body(body::empty())
+                .expect("static headers are valid"),
             None => response::not_found(),
             Some(_) if forbidden => response::forbidden(),
             Some(_) if retry_after.is_some() => {
@@ -809,6 +837,7 @@ impl Service {
                             request.headers(),
                             request.uri().path(),
                             &route.uri,
+                            route.matcher.case(),
                             || self.slashed(route, &method, &uri, &request),
                         )
                         .await
@@ -816,9 +845,7 @@ impl Service {
                 RouteAction::Redirect { status, .. } => response::redirect(*status, &location),
             },
         };
-        // Requests no route matches get the pages of the first server of the
-        // listener, like the default server of Nginx.
-        if let Some(route) = route.or(self.routes.first()) {
+        if let Some(route) = site_route {
             route.site.error_pages.apply(&mut response);
         }
         if let Some(route) = route
@@ -831,6 +858,12 @@ impl Service {
                 cors.apply(origin.as_ref(), response.headers_mut());
             }
             route.add_security_headers(response.headers_mut());
+        }
+        // The one of a cached response is that of another request.
+        if !route.is_some_and(|route| route.response_rules.touch(&headers::X_REQUEST_ID)) {
+            response
+                .headers_mut()
+                .insert(headers::X_REQUEST_ID, request_id_value);
         }
 
         let elapsed = started.elapsed();

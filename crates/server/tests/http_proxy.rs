@@ -2,13 +2,14 @@
 
 mod util;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU16;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
-use hyper::header;
-use hyper::{Request, StatusCode};
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::header::{self, HeaderName};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rxh_test_util::{Fault, FlakyBackend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -344,4 +345,115 @@ match = [
         send("GET", "unknown.test", &[]).await.0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn a_final_dot_in_the_host_is_ignored() {
+    let backend = util::backend("site").await;
+    for host in ["a.test", "*.test", "a.test."] {
+        let proxy = util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nhost = \"{host}\"\nforward = \"{backend}\"\n"
+        ))[0];
+        for (sent, status) in [
+            ("a.test.", StatusCode::OK),
+            ("A.test.:80", StatusCode::OK),
+            ("a.test", StatusCode::OK),
+            ("a.test..", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::get("/")
+                .header("host", sent)
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            assert_eq!(util::send(proxy, request).await.0, status, "{host}: {sent}");
+        }
+    }
+}
+
+/// Sends `text` on a new connection, and returns the answer up to its end.
+async fn raw(proxy: SocketAddr, text: &str) -> String {
+    let mut stream = TcpStream::connect(proxy).await.expect("connect");
+    stream.write_all(text.as_bytes()).await.expect("write");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.expect("read");
+    answer
+}
+
+#[tokio::test]
+async fn connect_is_not_implemented_and_options_star_is_answered() {
+    let (backend, mut requests) = util::interceptor().await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"{backend}\"\n"
+    ))[0];
+    let answer = raw(
+        proxy,
+        "CONNECT b.test:443 HTTP/1.1\r\nHost: b.test:443\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 501 "), "{answer}");
+    let answer = raw(
+        proxy,
+        "OPTIONS * HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(
+        answer.to_lowercase().contains("content-length: 0"),
+        "{answer}"
+    );
+    let answer = raw(
+        proxy,
+        "GET * HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    assert!(requests.try_recv().is_err(), "nothing reaches the backend");
+}
+
+#[tokio::test]
+async fn more_than_a_hundred_headers_go_both_ways() {
+    let backend = util::backend_with(|request| async move {
+        let mut response = Response::new(Full::from(request.headers().len().to_string()));
+        for index in 0..200 {
+            let name = format!("x-down-{index}").parse::<HeaderName>().unwrap();
+            response.headers_mut().insert(name, "1".parse().unwrap());
+        }
+        response
+    })
+    .await;
+    for http2 in [true, false] {
+        let proxy = util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nhttp2 = {http2}\n\
+             match = [{{ uri = \"/none\", redirect = \"/\" }}, {{ forward = \"{backend}\" }}]\n"
+        ))[0];
+        // The backend of the test takes 100, with those the proxy adds.
+        let mut request = Request::get("/").header("host", "a.test");
+        for index in 0..80 {
+            request = request.header(format!("x-up-{index}"), "1");
+        }
+        let request = request.body(Empty::<Bytes>::new()).unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_headers(300)
+            .handshake(TokioIo::new(TcpStream::connect(proxy).await.unwrap()))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "http2 = {http2}");
+        assert!(response.headers().len() > 200);
+
+        let head: String = (0..200).map(|index| format!("x-{index}: 1\r\n")).collect();
+        let answer = raw(
+            proxy,
+            &format!("GET /none HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n{head}\r\n"),
+        )
+        .await;
+        assert!(answer.starts_with("HTTP/1.1 302 "), "{answer}");
+        let head: String = (0..300).map(|index| format!("x-{index}: 1\r\n")).collect();
+        let answer = raw(
+            proxy,
+            &format!("GET / HTTP/1.1\r\nHost: a.test\r\n{head}\r\n"),
+        )
+        .await;
+        assert!(answer.starts_with("HTTP/1.1 431 "), "{answer}");
+    }
 }

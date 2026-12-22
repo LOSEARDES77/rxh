@@ -3,20 +3,24 @@
 //! All matchers of an entry must match (AND). Inside one list (`host`, `path`,
 //! `method`) any item may match (OR). An empty matcher matches everything.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
 
 use http::{HeaderMap, HeaderName, Method, Uri};
+use regex::{Captures, Regex, RegexBuilder};
 
 use crate::config::Pattern;
 use crate::net::IpNet;
-use crate::path::{self, Reading};
+use crate::path::{self, Case, Reading};
 
 /// A host name pattern: exact (`example.com`) or leading wildcard
 /// (`*.example.com`, one or more labels, never the bare domain).
 ///
-/// Matching ignores case and the port of the candidate.
+/// Matching ignores case, a final dot (`example.com.` is the same host) and
+/// the port of the candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPattern {
     /// Lowercase name, or the lowercase suffix including the dot for wildcards.
@@ -41,6 +45,7 @@ impl HostPattern {
         };
         let wildcard = pattern.starts_with("*.");
         let body = if wildcard { &pattern[2..] } else { pattern };
+        let body = body.strip_suffix('.').unwrap_or(body);
         if body.is_empty() || body.contains('*') {
             return Err(invalid());
         }
@@ -63,7 +68,8 @@ impl HostPattern {
     /// Returns true if `host` (optionally with `:port`) matches.
     #[must_use]
     pub fn matches(&self, host: &str) -> bool {
-        let host = strip_port(host).to_ascii_lowercase();
+        let host = strip_port(host);
+        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
         if self.wildcard {
             host.len() > self.name.len() && host.ends_with(&self.name)
         } else {
@@ -116,7 +122,8 @@ impl PathPattern {
     pub fn new(pattern: &str) -> Result<Self, String> {
         if !pattern.starts_with('/') && !pattern.starts_with('*') {
             return Err(format!(
-                "invalid path {pattern:?}, it must start with / or *"
+                "invalid path {pattern:?}, it must start with / or *, or with ~ for a regular \
+                 expression"
             ));
         }
         Ok(Self {
@@ -141,6 +148,44 @@ impl PathPattern {
         }
         rest.ends_with(last.as_str())
     }
+}
+
+/// What starts a `path` that is a regular expression.
+const REGEXP_MARK: char = '~';
+
+/// Most memory a compiled regular expression of `path` may take, in bytes:
+/// people who may only edit their own routes write them too.
+const MAX_REGEXP_SIZE: usize = 1 << 20;
+
+/// Compiles the regular expressions among `paths`, in order.
+///
+/// # Errors
+///
+/// Fails if one is invalid, larger than [`MAX_REGEXP_SIZE`] once compiled, or
+/// has characters that no canonical path has.
+pub(crate) fn path_regexps(paths: &[String], case: Case) -> Result<Vec<Regex>, String> {
+    let mut regexps = Vec::new();
+    for path in paths {
+        let Some(text) = path.strip_prefix(REGEXP_MARK) else {
+            continue;
+        };
+        if let Some(character) = text.chars().find(|c| !c.is_ascii() || *c == ' ') {
+            let mut encoded = String::new();
+            for byte in character.to_string().bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+            return Err(format!(
+                "path {path:?}: a regular expression sees the path encoded, write {encoded} for \
+                 {character:?}"
+            ));
+        }
+        let compiled = RegexBuilder::new(text)
+            .case_insensitive(case == Case::Ignored)
+            .size_limit(MAX_REGEXP_SIZE)
+            .build();
+        regexps.push(compiled.map_err(|err| format!("path {path:?}: {err}"))?);
+    }
+    Ok(regexps)
 }
 
 /// The parts of a request that matchers look at.
@@ -177,7 +222,7 @@ impl MatchInput<'_> {
 }
 
 /// `uri` and `path` of a `match` entry, in the canonical form of
-/// [`path::canonical_path`].
+/// [`path::canonical_path`], without the regular expressions.
 #[derive(Debug, Clone)]
 struct PathRules {
     uri: String,
@@ -186,20 +231,49 @@ struct PathRules {
 
 impl PathRules {
     fn new(pattern: &Pattern, slashes: bool) -> Result<Self, String> {
-        let paths = pattern.path.iter().map(|text| {
-            // Errors show the pattern as it was written.
-            PathPattern::new(text)?;
-            PathPattern::new(&path::pattern_for(text, slashes))
-        });
+        let case = Case::from_ignore(pattern.ignore_case);
+        let paths = pattern
+            .path
+            .iter()
+            .filter(|text| !text.starts_with(REGEXP_MARK))
+            .map(|text| {
+                // Errors show the pattern as it was written.
+                PathPattern::new(text)?;
+                PathPattern::new(&case.apply(&path::pattern_for(text, slashes)))
+            });
         Ok(Self {
-            uri: path::prefix_for(&pattern.uri, slashes),
+            uri: case
+                .apply(&path::prefix_for(&pattern.uri, slashes))
+                .into_owned(),
             paths: paths.collect::<Result<_, _>>()?,
         })
     }
+}
 
-    fn matches(&self, path: &str) -> bool {
-        path.starts_with(self.uri.as_str())
-            && (self.paths.is_empty() || self.paths.iter().any(|pattern| pattern.matches(path)))
+/// The path of a request in one [`Reading`].
+struct ReadPath<'a> {
+    text: Cow<'a, str>,
+    /// `text` for the rules that ignore case, computed once for all routes.
+    lowercase: OnceCell<Cow<'a, str>>,
+    slashes: bool,
+}
+
+impl<'a> ReadPath<'a> {
+    fn new(path: &'a str, reading: Reading) -> Self {
+        Self {
+            text: reading.apply(path),
+            lowercase: OnceCell::new(),
+            slashes: reading.slashes,
+        }
+    }
+
+    fn in_case(&self, case: Case) -> &str {
+        match case {
+            Case::Sensitive => &self.text,
+            Case::Ignored => self
+                .lowercase
+                .get_or_init(|| Cow::Owned(case.apply(&self.text).into_owned())),
+        }
     }
 }
 
@@ -223,10 +297,10 @@ pub fn find_route<'r, R>(
 ) -> Result<Option<&'r R>, AmbiguousPath> {
     let path = request.uri.path();
     let find = |reading: Reading| {
-        let path = reading.apply(path);
+        let path = ReadPath::new(path, reading);
         routes
             .iter()
-            .position(|route| matcher(route).matches_path(request, &path, reading.slashes))
+            .position(|route| matcher(route).matches_path(request, &path))
     };
     let Some(index) = find(Reading::CANONICAL) else {
         return Ok(None);
@@ -255,6 +329,8 @@ pub struct RequestMatcher {
     path: PathRules,
     /// `path` for a request path whose encoded slashes were decoded.
     path_slashes: PathRules,
+    path_regexps: Vec<Regex>,
+    case: Case,
     hosts: Vec<HostPattern>,
     methods: Vec<Method>,
     headers: Vec<(HeaderName, String)>,
@@ -296,6 +372,8 @@ impl RequestMatcher {
         Ok(Self {
             path: PathRules::new(pattern, /* slashes= */ false)?,
             path_slashes: PathRules::new(pattern, /* slashes= */ true)?,
+            path_regexps: path_regexps(&pattern.path, Case::from_ignore(pattern.ignore_case))?,
+            case: Case::from_ignore(pattern.ignore_case),
             hosts: hosts
                 .iter()
                 .map(|host| HostPattern::new(host))
@@ -316,19 +394,41 @@ impl RequestMatcher {
     /// route use [`find_route`], which also refuses ambiguous paths.
     #[must_use]
     pub fn matches(&self, request: &MatchInput<'_>) -> bool {
-        let path = path::canonical_path(request.uri.path());
-        self.matches_path(request, &path, /* slashes= */ false)
+        let path = ReadPath::new(request.uri.path(), Reading::CANONICAL);
+        self.matches_path(request, &path)
     }
 
-    /// [`RequestMatcher::matches`] with `path` in place of the request path.
-    /// `slashes` tells whether its encoded slashes were decoded.
-    fn matches_path(&self, request: &MatchInput<'_>, path: &str, slashes: bool) -> bool {
-        let rules = if slashes {
+    /// Whether paths match in any case (`ignore_case`).
+    #[must_use]
+    pub fn case(&self) -> Case {
+        self.case
+    }
+
+    /// What the groups of the first regular expression of `path` that
+    /// matches `path`, a [canonical](path::canonical_path) one, took of it.
+    #[must_use]
+    pub fn captures<'p>(&self, path: &'p str) -> Option<Captures<'p>> {
+        self.path_regexps
+            .iter()
+            .find_map(|regexp| regexp.captures(path))
+    }
+
+    fn path_matches(&self, read: &ReadPath<'_>) -> bool {
+        let rules = if read.slashes {
             &self.path_slashes
         } else {
             &self.path
         };
-        rules.matches(path)
+        let path = read.in_case(self.case);
+        path::is_within(path, &rules.uri)
+            && (rules.paths.is_empty() && self.path_regexps.is_empty()
+                || rules.paths.iter().any(|pattern| pattern.matches(path))
+                || self.path_regexps.iter().any(|r| r.is_match(&read.text)))
+    }
+
+    /// [`RequestMatcher::matches`] with `path` in place of the request path.
+    fn matches_path(&self, request: &MatchInput<'_>, path: &ReadPath<'_>) -> bool {
+        self.path_matches(path)
             && (self.hosts.is_empty()
                 || request
                     .host()
@@ -551,6 +651,94 @@ mod tests {
             for path in ["/", "/public", "/%2561dmin", "/x/admin"] {
                 assert_eq!(route(&entries, path), Ok(Some(1)), "{admin}: {path}");
             }
+        }
+    }
+
+    #[test]
+    fn uri_takes_whole_segments() {
+        let entries = ["uri = \"/old\"", "uri = \"/dir/\"", "path = \"/plain*\""];
+        for (path, index) in [
+            ("/old", Some(0)),
+            ("/old/", Some(0)),
+            ("/old/a", Some(0)),
+            ("/old;v=1", Some(0)),
+            ("/old%3Bv=1/a", Some(0)),
+            ("/oldfoo", None),
+            ("/old.html", None),
+            ("/dir", None),
+            ("/dir/", Some(1)),
+            ("/dir/a", Some(1)),
+            ("/plain", Some(2)),
+            ("/plainfoo", Some(2)),
+        ] {
+            assert_eq!(route(&entries, path), Ok(index), "{path}");
+        }
+        // Backends may take the escaped slash for the end of the segment.
+        let entries = ["uri = \"/admin\"", "uri = \"/\""];
+        for path in ["/admin%2Fx", "/admin%5Cx", "/admin\\x"] {
+            assert_eq!(route(&entries, path), Err(AmbiguousPath), "{path}");
+        }
+        assert_eq!(route(&["uri = \"/\""], "/any"), Ok(Some(0)));
+    }
+
+    #[test]
+    fn case_of_paths_is_ignored_when_asked() {
+        let entries = [
+            "ignore_case = true\nuri = \"/Admin\"",
+            "ignore_case = true\npath = [\"*.PHP\", \"~^/x-[a-c]+$\"]",
+            "uri = \"/exact\"",
+        ];
+        for (path, index) in [
+            ("/admin", Some(0)),
+            ("/ADMIN/x", Some(0)),
+            ("/%41dMiN", Some(0)),
+            ("/a.php", Some(1)),
+            ("/a.pHp", Some(1)),
+            ("/X-ABC", Some(1)),
+            ("/exact", Some(2)),
+            ("/Exact", None),
+        ] {
+            assert_eq!(route(&entries, path), Ok(index), "{path}");
+        }
+        assert_eq!(
+            route(&[entries[0], "uri = \"/\""], "/ADMIN%2Fx"),
+            Err(AmbiguousPath)
+        );
+    }
+
+    #[test]
+    fn regular_expressions_match_and_capture() {
+        let m = matcher("path = [\"/plain\", '~^/u/(\\d+)(?:/(?<tab>\\w+))?$']");
+        for (path, expected) in [
+            ("/plain", true),
+            ("/u/12", true),
+            ("/%75/12/log", true),
+            ("/u/x", false),
+            ("/a/u/12", false),
+        ] {
+            assert_eq!(check(&m, "GET", path, &[]), expected, "{path}");
+        }
+        let captures = m.captures("/u/12/log").expect("matches");
+        assert_eq!((&captures[1], &captures["tab"]), ("12", "log"));
+        assert!(m.captures("/plain").is_none());
+        // `uri` still has to match.
+        let m = matcher("uri = \"/u\"\npath = \"~x$\"");
+        assert!(check(&m, "GET", "/u/x", &[]));
+        assert!(!check(&m, "GET", "/x", &[]));
+    }
+
+    #[test]
+    fn a_final_dot_of_a_host_is_ignored() {
+        for (pattern, host, expected) in [
+            ("a.test", "a.test.", true),
+            ("a.test", "A.test.:8080", true),
+            ("a.test.", "a.test", true),
+            ("*.a.test", "b.a.test.", true),
+            ("a.test", "a.test..", false),
+            ("a.test", "b.test.", false),
+        ] {
+            let parsed = HostPattern::new(pattern).expect("valid");
+            assert_eq!(parsed.matches(host), expected, "{pattern} {host}");
         }
     }
 

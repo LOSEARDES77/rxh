@@ -30,7 +30,7 @@ use crate::server::{self, PerIpSlot};
 use crate::tls;
 
 /// Connection-specific fields, which HTTP/3 forbids (RFC 9114, section
-/// 4.2), removed from responses.
+/// 4.2): removed from responses, and refused in requests.
 const CONNECTION_FIELDS: [HeaderName; 5] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
@@ -389,9 +389,13 @@ async fn serve_request(resolver: Resolver, service: Service, send_timeout: Durat
     };
     let (mut parts, ()) = request.into_parts();
     parts.version = Version::HTTP_3;
-    // h3 does not check `Content-Length`, and an HTTP/1.1 backend would
-    // read a wrong one as the end of this request inside the next one.
-    let Ok(declared) = content_length(&parts.headers) else {
+    // h3 does not check the fields that make a request malformed, nor
+    // `Content-Length`, and an HTTP/1.1 backend would read a wrong one as the
+    // end of this request inside the next one.
+    let declared = content_length(&parts.headers)
+        .ok()
+        .filter(|_| !has_connection_fields(&parts.headers));
+    let Some(declared) = declared else {
         let bad_request = response::plain(StatusCode::BAD_REQUEST, "Bad Request");
         let _ = send_response(send, bad_request, send_timeout).await;
         return;
@@ -473,6 +477,16 @@ impl BodyReader {
                 .map(|trailers| trailers.map(Frame::trailers)),
         )
     }
+}
+
+/// Whether a request has a field about its connection, which makes it
+/// malformed (RFC 9114, section 4.2). `TE` may only say `trailers`.
+fn has_connection_fields(headers: &HeaderMap) -> bool {
+    let is_trailers = |value: &HeaderValue| value.as_bytes().eq_ignore_ascii_case(b"trailers");
+    CONNECTION_FIELDS
+        .iter()
+        .any(|name| headers.contains_key(name))
+        || !headers.get_all(header::TE).iter().all(is_trailers)
 }
 
 /// A `Content-Length` that is not one valid length.
