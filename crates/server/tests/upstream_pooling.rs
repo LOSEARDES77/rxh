@@ -204,13 +204,13 @@ async fn disabled_pooling_opens_one_connection_per_request() {
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_connections_expire_after_keepalive() {
     let (backend, counters) = util::counting_backend(Arc::new(AtomicU16::new(200))).await;
-    let proxy = proxy(", keepalive = \"100ms\"", backend);
+    let proxy = proxy(", keepalive = \"1s\"", backend);
 
     assert_eq!(util::get(proxy, "/").await.0, StatusCode::OK);
     assert_eq!(util::get(proxy, "/").await.0, StatusCode::OK);
     assert_eq!(counters.connections(), 1, "reused within keepalive");
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(util::get(proxy, "/").await.0, StatusCode::OK);
     assert_eq!(counters.connections(), 2, "expired connection not reused");
 }

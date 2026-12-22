@@ -1379,7 +1379,7 @@ async fn a_key_for_administrators_stays_as_it_is() {
                     .remove("hooks");
             }),
         ),
-        ("forward.", Box::new(|shop| shop["forward"] = json!("@api"))),
+        ("forward", Box::new(|shop| shop["forward"] = json!("@api"))),
     ];
     for (named, change) in &changes {
         let (status, json) = fixture.put_value(&eva, SHOP, change).await;
@@ -1391,7 +1391,7 @@ async fn a_key_for_administrators_stays_as_it_is() {
     for (named, lines) in [
         ("trusted_proxies", &lines[1..]),
         ("max_connections", &[lines[0], lines[2], lines[3]][..]),
-        ("forward.", &lines[..2]),
+        ("forward", &lines[..2]),
     ] {
         let text = shop_toml(&fixture, lines);
         let (status, json) = fixture.put(&eva, SHOP, json!({ "toml": text })).await;

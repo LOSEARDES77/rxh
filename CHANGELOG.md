@@ -187,6 +187,9 @@
 
 ### Fixed
 
+- A `SIGTERM`, `SIGHUP` or `SIGUSR2` that arrives as soon as the daemon starts to
+  serve is handled. It killed the process at once, connections included, most
+  often with `runtime = "per_core"`.
 - `rxh adapt` puts `handle` blocks without a matcher last, keeps the order of
   `route` blocks, and orders servers by name.
 - `rxh adapt` answers `403` for what it cannot convert (FastCGI, fixed pages)
@@ -249,6 +252,15 @@
 
 ### Security
 
+- A user without the `admin` role can no longer send the masked secrets of a host
+  (health check headers, cookie secrets) to another backend, port or path, or
+  over weaker TLS: `403`.
+- A user without the `admin` role can no longer create or edit a host whose names
+  overlap those of a host they may not modify on the same address, including
+  wildcards, `match` entries, hosts of the providers and HTTPS redirects: `403`.
+- The admin API takes 64 connections per listener and closes unidentified ones
+  first, gives a request body 30 seconds (`408`), cuts clients that stop reading,
+  and pauses after a failed accept instead of using a whole CPU.
 - `rxh adapt` no longer prints a configuration more open than its source without
   failing. It converts `basic_auth` with a matcher, `forward_auth`,
   `respond 403`, `client_auth` and `bind` from Caddy, and `allow`, `deny`,

@@ -183,6 +183,13 @@ pub(crate) fn restore_json(edited: &mut Json, stored: &Json) -> Result<bool, Str
     Ok(!masked.is_empty())
 }
 
+/// Whether `server`, the table of a server, holds a secret written as a
+/// literal string.
+pub(crate) fn in_server(server: &Json) -> bool {
+    let config = serde_json::json!({ "server": [server] });
+    !json_secrets(&config, |text| !text.is_empty()).is_empty()
+}
+
 /// The JSON pointer (RFC 6901) of `steps`.
 fn pointer(steps: &[Step]) -> String {
     steps

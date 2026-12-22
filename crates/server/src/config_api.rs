@@ -11,8 +11,8 @@
 //! A caller without the `admin` role reads and writes hosts only, and only
 //! as far as [`Scope::allowed`] says for the `name` and the `groups` of each:
 //! see [`Listed::of`] for what it reads, and [`viewed_host`],
-//! [`check_changed`], [`check_created`] and [`check_table`] for what it
-//! writes. Those checks
+//! [`check_changed`], [`check_created`], [`check_table`] and
+//! [`check_claims`] for what it writes. Those checks
 //! run on the file that is being written, while it is locked.
 
 use std::fs;
@@ -36,6 +36,7 @@ use crate::access::{Host, Permission, Scope};
 use crate::admin::{self, AdminState, Caller, Control};
 use crate::edit::{self, ConfigFile, Edit, SaveError};
 use crate::entity::{self, Body, Entity, Kind};
+use crate::host_claims;
 use crate::host_keys;
 use crate::secret;
 
@@ -165,6 +166,70 @@ fn check_table(before: Option<&Json>, after: &Json, running: &[SocketAddr]) -> R
         ));
     }
     Ok(())
+}
+
+/// Whether a caller with `scope` may write the server `key` of `file`, the
+/// file `index`, as it is now in there: it takes no requests from a host the
+/// caller may not modify, see [`host_claims::check`]. `is_new` for a server
+/// that the file on disk does not have.
+fn check_claims(
+    state: &AdminState,
+    scope: &Scope,
+    file: &ConfigFile,
+    index: usize,
+    key: &str,
+    is_new: bool,
+) -> Result<(), Failure> {
+    let main: PathBuf = main_path(state)?;
+    let text: String = file.text();
+    let preview = |expand: bool, edited: Option<(&Path, &str)>| {
+        crate::daemon::preview_config(&main, expand, edited).map_err(|err| {
+            bad_request(without_source(&format!(
+                "the change would break the configuration: {err}"
+            )))
+        })
+    };
+    let edited: Option<(&Path, &str)> = Some((file.path(), &text));
+    let after: Config = preview(/* expand= */ true, edited)?;
+    // The grants go by the names as they are written.
+    let written: Config = preview(/* expand= */ false, edited)?;
+    let before: Option<Config> = if is_new {
+        None
+    } else {
+        Some(preview(/* expand= */ true, None)?)
+    };
+    let mut position: usize = key
+        .split_once(':')
+        .and_then(|(_, position)| position.parse().ok())
+        .ok_or_else(not_a_host)?;
+    for path in paths(&main).map_err(internal)?.iter().take(index) {
+        let servers = entity::list(index, open(path)?.document());
+        position += servers
+            .iter()
+            .filter(|entity| entity.kind == Kind::Server)
+            .count();
+    }
+    let provided = {
+        let current = state.current.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&current.provided)
+    };
+    // A provider does not route to a container whose server would have the
+    // name of another one.
+    let name: Option<&String> = after.servers.get(position).and_then(|s| s.name.as_ref());
+    if is_new && name.is_some() && provided.iter().any(|server| server.name.as_ref() == name) {
+        return Err(forbidden("this name is reserved"));
+    }
+    let change = host_claims::Change {
+        before: before.as_ref(),
+        after: &after,
+        index: position,
+        provided: &provided,
+    };
+    let may_modify = |owner: usize| {
+        let server = written.servers.iter().chain(&*provided).nth(owner);
+        server.is_some_and(|server| scope.allowed(&server.into()).contains(&Permission::Modify))
+    };
+    host_claims::check(&change, may_modify).map_err(|message| forbidden(&message))
 }
 
 /// The addresses the running servers listen on.
@@ -548,6 +613,7 @@ pub(crate) async fn create(
                 let (host, table) = host_at(file.document(), index, &key).ok_or_else(not_a_host)?;
                 check_created(&scope, &host, |name| users.access.reserved_host(name))?;
                 check_table(None, &table, &running_listens(&users))?;
+                check_claims(&users, &scope, file, index, &key, /* is_new= */ true)?;
             }
             let _ = key_found.send(key);
             Ok(())
@@ -608,6 +674,9 @@ pub(crate) async fn replace(
                 let (after, table) = host_at(document, index, &listed).ok_or_else(not_a_host)?;
                 check_changed(&scope, &before, &after)?;
                 check_table(Some(&stored), &table, &running_listens(&users))?;
+                check_claims(
+                    &users, &scope, file, index, &listed, /* is_new= */ false,
+                )?;
             }
             Ok(())
         })
@@ -704,11 +773,11 @@ fn main_path(state: &AdminState) -> Result<PathBuf, Failure> {
 async fn json_body<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T, Failure> {
     let body: Bytes = admin::read_body(request, admin::MAX_CONFIG_BODY)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                String::from("could not read the body"),
-            )
+        .map_err(|response| match response.status() {
+            status @ StatusCode::REQUEST_TIMEOUT => {
+                (status, String::from("the body did not arrive in time"))
+            }
+            _ => bad_request(String::from("could not read the body")),
         })?;
     serde_json::from_slice(&body)
         .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}")))

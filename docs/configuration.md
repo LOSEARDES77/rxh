@@ -707,6 +707,14 @@ The Docker provider needs the socket mounted and readable by UID 65532
 | `public_url` | none | Address where browsers reach the admin API: an `https://` URL, or `http://` on a loopback address (`http://127.0.0.1:2019`), without a user, a password, a query or a fragment; a trailing `/` is removed. `http://` is accepted only with a `listen` that is a loopback address or a unix socket: on any other listener nobody signs in over plain HTTP, so use `https://` there. Required by `oidc`. Changes need a restart. |
 | `oidc` | none | Sign-in through an OpenID Connect provider, see [OpenID Connect](#openid-connect). Changes need a restart. |
 
+`listen` and `socket` take 64 connections each, so a flood of them leaves
+file descriptors for the proxy. One more closes another: first one whose
+sender is unknown (not signed in, no token), of the address with the most of
+them and the oldest, then one that waits between two requests, then the
+request of a user without the `admin` role. The request of an administrator
+is never cut. A client has 30 seconds to send the body of a request (`408`
+after that) and may stop reading an answer for 30 seconds at most.
+
 On a unix socket the API is reachable only by the user running the daemon
 (and root): the file is created with mode `0600`, a socket left behind by a
 dead daemon is replaced, and the file is removed on shutdown.
@@ -1287,7 +1295,7 @@ match[0].forward.health.hooks"}`, with the path of the key. The keys of a
 |---|---|
 | `name`, `groups` | As the grants say, see the table above. |
 | `listen` | Only addresses a server of the running configuration listens on, port `0` excluded: no new socket. |
-| `host` | Yes. A new host must have one, and a host that has one keeps one; blank names do not count. |
+| `host` | Yes, except the names of a host the user may not change, see below. A new host must have one, and a host that has one keeps one; blank names do not count. |
 | `http_host`, `path`, `uri`, `method`, `query`, `header`, `regexp`, `regexp_count`, `remote_ip`, `sni`, `alpn` | Yes: which requests the host takes. |
 | `ip_allow`, `ip_deny`, `country_allow`, `country_deny`, `rate_limit` | Yes: who reaches the host. |
 | `forward` (a pool name, addresses, weighted pools) | Yes, except a `unix//` socket. |
@@ -1305,13 +1313,32 @@ match[0].forward.health.hooks"}`, with the path of the key. The keys of a
 | `protocol`, `http2`, `http3`, `https_redirect`, `tls_options`, `max_connections`, `max_connections_per_ip`, `match_timeout`, `idle_timeout`, `read_header_timeout`, `stream_timeout`, `stream_close_delay`, `udp_idle_timeout` | No: sockets, and what every server of a shared listener gets. |
 | inline `forward` pool: `keepalive`, `keepalive_idle_conns_per_host`, `http2_conns_per_host`, `max_conns_per_host`, `max_connections`, `queue_size`, `request_buffers`, `response_buffers` | No: memory and connections of the daemon. |
 
+- The first server that matches a request answers it, so a user cannot use
+  a name of a host without `modify` on the same address: `403 {"error":
+  "this needs the admin role: payroll.example.com on 0.0.0.0:80 is of a host
+  you may not change"}`. It counts wherever each server is in the files, for
+  `host` of the server and of its `match` entries, for a wildcard over the
+  name and a name under its wildcard, whatever the case, the final dot or
+  the form of an internationalized name, for the hosts a provider makes, and
+  for the redirect to HTTPS on `[acme] http_port`. `0.0.0.0` and `[::]` are
+  the same address as any other on that port.
+  - A name the host already had on that address stays, and the rest of the
+    host still changes. If the host goes before the other one, its matchers
+    (`uri`, `path`, `method`, `header`, `query`, `remote_ip`) cannot change
+    to take more requests under that name.
+  - A server without `host` has no names to protect. If it has `groups`, a
+    user without `modify` on it cannot put a new name before it. Without
+    `groups` it is the page for names nobody has, and any host may go before
+    it. Give the hosts of a group a `host`.
 - No string a user sets may have an `{env.NAME}` or a `{file.PATH}`
   placeholder: `403`. One an administrator wrote stays as it is.
-- A host whose table has such a placeholder in any string keeps its forward
-  targets: `forward`, the `backends` and their addresses, and the pools of
-  a weighted `forward`, at every depth, new `match` entries included. A
-  user who pointed the host at a backend of its own would receive the value
-  there (a key in a request header, for example). The answer is `403
+- A host whose table has such a placeholder in any string, or a secret that
+  is shown as `***` (the `headers` of a health check, the `secret` of a
+  `cookie` policy), keeps its forward targets: `forward`, the `backends` and
+  their addresses, and the pools of a weighted `forward`, at every depth,
+  new `match` entries included. It also keeps `port`, `uri` and `method` of
+  `forward.health`, and `forward.tls`. A user who pointed the host at a
+  backend of its own would receive the value there. The answer is `403
   {"error": "this host carries values only an administrator may redirect:
   forward"}`; the other keys of the list still change.
 - `tls = "auto"` set by a user does more than answer: the daemon orders
@@ -2033,10 +2060,12 @@ Secrets:
   replaces it. A `***` where the file stores nothing is refused (`400`).
 - A value with a placeholder (`{env.NAME}`, `{file.PATH}`) names where the
   secret is: it is shown and saved as written, never replaced.
-- Not masked: credentials inside header maps (`headers` of a health check,
-  request headers, such as `Authorization = "Bearer ..."`) and the bcrypt
-  hashes of `basic_auth`. Whoever can read the admin API reads them. Keep
-  header credentials out of the file with a placeholder:
+- The values of `headers` of a health check are shown as `***` as well,
+  every one of them.
+- Not masked: credentials in the headers a route sets (`request.headers`,
+  such as `Authorization = "Bearer ..."`) and the bcrypt hashes of
+  `basic_auth`. Whoever can read the admin API reads them. Keep header
+  credentials out of the file with a placeholder:
   `headers = { Authorization = "Bearer {file.secrets/health-token}" }`.
 - When a whole file is saved (`PUT /config/files/{index}`), a `***` inside
   a `[[server]]` is restored only if that server is still the one stored at

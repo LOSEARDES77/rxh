@@ -17,6 +17,8 @@
 
 use serde_json::Value as Json;
 
+use crate::secret;
+
 /// What a caller without the `admin` role may set.
 pub(crate) const ALLOWED: &[&str] = &[
     // What the grants are about, checked with them.
@@ -296,13 +298,38 @@ fn path_below(path: &str, step: Step<'_>) -> String {
 /// Entries of an array are compared by position: one that moves counts as
 /// changed.
 ///
-/// A stored table with a placeholder holds a value the caller is not to
-/// read, a credential sent to the backend for one: its forward targets
-/// stay the stored ones, or the caller would receive it at a target of its
-/// own.
+/// A stored table with a placeholder or a masked secret (see
+/// [`secret::PATHS`]) holds a value the caller is not to read, a credential
+/// sent to the backend for one: where it is sent and how, see [`redirects`],
+/// stays as stored, or the caller would receive it at a target of its own.
 pub(crate) fn check(before: Option<&Json>, after: &Json) -> Result<(), String> {
-    let guarded = before.is_some_and(has_placeholder);
+    let guarded = before.is_some_and(|before| has_placeholder(before) || secret::in_server(before));
     compare(before, Some(after), "", "", guarded)
+}
+
+/// Whether `key` says where a credential of the table goes: a forward target
+/// ([`is_target`]), the port, path and method of a health check (another
+/// service of the backend, or one that shows the headers it gets), and the
+/// TLS that keeps it from being read on the way.
+fn redirects(key: &str) -> bool {
+    let checked = ["port", "uri", "method"];
+    is_target(key)
+        || key == "forward.tls"
+        || key.starts_with("forward.tls.")
+        || key
+            .strip_prefix("forward.health.")
+            .is_some_and(|key| checked.contains(&key))
+}
+
+/// Whether the value at `key` is an address or a pool requests are sent to.
+fn is_target(key: &str) -> bool {
+    ["forward", "backends", "address", "pool"]
+        .iter()
+        .any(|name| key == *name || key.ends_with(&format!(".{name}")))
+}
+
+fn may_not_redirect(path: &str) -> String {
+    format!("this host carries values only an administrator may redirect: {path}")
 }
 
 fn is_placeholder(text: &str) -> bool {
@@ -341,6 +368,10 @@ fn compare(
     if whole && !allows_below(key) && !lists(ALLOWED, key) {
         return Err(needs_admin(path));
     }
+    // An empty `tls` turns TLS on as well.
+    if whole && guarded && key == "forward.tls" {
+        return Err(may_not_redirect(path));
+    }
     let mut all: Vec<Step<'_>> = old.unwrap_or_default();
     for step in new.unwrap_or_default() {
         if !all.contains(&step) {
@@ -360,18 +391,13 @@ fn compare(
 }
 
 /// Whether the scalar at `key` may become `after`, or go. `guarded` says
-/// the forward targets stay as they are.
+/// what [`redirects`] names stays as it is.
 fn set(after: Option<&Json>, path: &str, key: &str, guarded: bool) -> Result<(), String> {
     if !lists(ALLOWED, key) {
         return Err(needs_admin(path));
     }
-    let is_target = ["forward", "backends", "address", "pool"]
-        .iter()
-        .any(|name| key == *name || key.ends_with(&format!(".{name}")));
-    if is_target && guarded {
-        return Err(format!(
-            "this host carries values only an administrator may redirect: {path}"
-        ));
+    if guarded && redirects(key) {
+        return Err(may_not_redirect(path));
     }
     let Some(Json::String(text)) = after else {
         return Ok(());
@@ -381,7 +407,7 @@ fn set(after: Option<&Json>, path: &str, key: &str, guarded: bool) -> Result<(),
             "a value read from the environment or a file needs the admin role: {path}"
         ));
     }
-    if is_target && text.starts_with("unix/") {
+    if is_target(key) && text.starts_with("unix/") {
         return Err(format!(
             "a unix socket as a forward target needs the admin role: {path}"
         ));
@@ -513,7 +539,7 @@ mod tests {
             "serve": "/srv/shop",
             "match": [
                 { "uri": "/a", "forward": "@api" },
-                { "uri": "/b", "forward": { "backends": ["10.0.0.1:80"], "secret": "s" } },
+                { "uri": "/b", "forward": { "backends": ["10.0.0.1:80"], "keepalive": "9s" } },
             ],
         });
         let with = |change: &dyn Fn(&mut Json)| {
@@ -555,19 +581,19 @@ mod tests {
             "serve",
         );
         refused(
-            &|after| after["match"][1]["forward"]["secret"] = json!("t"),
-            "match[1].forward.secret",
+            &|after| after["match"][1]["forward"]["keepalive"] = json!("8s"),
+            "match[1].forward.keepalive",
         );
         refused(
             &|after| after["match"][1]["forward"] = json!("@api"),
-            "match[1].forward.secret",
+            "match[1].forward.keepalive",
         );
         // An entry with a key for administrators does not move.
         refused(
             &|after| {
                 after["match"].as_array_mut().unwrap().remove(0);
             },
-            "match[0].forward.secret",
+            "match[0].forward.keepalive",
         );
         refused(
             &|after| {
@@ -615,6 +641,86 @@ mod tests {
             check(None, &served),
             Err(String::from("this needs the admin role: serve"))
         );
+    }
+
+    #[test]
+    fn a_stored_secret_keeps_where_it_is_sent() {
+        let pool = |rest: Json| {
+            let mut pool = json!({ "backends": ["10.0.0.1:80"] });
+            for (key, value) in rest.as_object().unwrap() {
+                pool[key] = value.clone();
+            }
+            pool
+        };
+        let headers = json!({ "headers": { "Authorization": "Bearer s" } });
+        let pools = [
+            pool(json!({ "secret": "s" })),
+            pool(json!({ "fallback": { "secret": "s" } })),
+            pool(json!({ "fallback": { "fallback": { "secret": "s" } } })),
+            pool(json!({ "health": headers })),
+            pool(json!({ "health": headers, "tls": { "server_name": "a.test" } })),
+        ];
+        let targets: &[(&[&str], Json)] = &[
+            (&[], json!("10.0.0.2:80")),
+            (&[], json!("@api")),
+            (&[], json!([{ "pool": "@api", "weight": 1 }])),
+            (&["backends"], json!(["10.0.0.2:80"])),
+            (&["backends"], json!(["10.0.0.1:80", "10.0.0.2:80"])),
+            (&["backends"], json!([{ "address": "10.0.0.2:80" }])),
+            (&["health", "port"], json!(81)),
+            (&["health", "uri"], json!("/debug")),
+            (&["health", "method"], json!("TRACE")),
+            (&["tls"], json!({ "insecure_skip_verify": true })),
+            (&["tls"], json!({ "server_name": "b.test" })),
+        ];
+        for forward in &pools {
+            let single = json!({ "forward": forward });
+            let entries = json!({ "match": [{ "uri": "/a", "forward": "@api" }, single] });
+            for (path, value) in targets {
+                for stored in [&single, &entries] {
+                    let mut after = stored.clone();
+                    let mut at = match after.get("match") {
+                        Some(_) => &mut after["match"][1]["forward"],
+                        None => &mut after["forward"],
+                    };
+                    for step in *path {
+                        at = &mut at[*step];
+                    }
+                    *at = value.clone();
+                    let error = check(Some(stored), &after).unwrap_err();
+                    assert!(
+                        error.contains("only an administrator may redirect")
+                            || error.contains("needs the admin role"),
+                        "{stored} {after}: {error}"
+                    );
+                }
+                // The other entry, and a new one, stay away from it too.
+                let mut after = entries.clone();
+                after["match"][0]["forward"] = json!("10.0.0.2:80");
+                assert!(check(Some(&entries), &after).is_err());
+            }
+            let mut after = single.clone();
+            after["uri"] = json!("/b");
+            after["forward"]["retries"] = json!(3);
+            assert_eq!(check(Some(&single), &after), Ok(()));
+        }
+
+        // An empty `tls` comes and goes with the encryption.
+        let plain = json!({ "forward": pools[3] });
+        let mut encrypted = plain.clone();
+        encrypted["forward"]["tls"] = json!({});
+        assert!(check(Some(&plain), &encrypted).is_err());
+        assert!(check(Some(&encrypted), &plain).is_err());
+
+        // Without a secret, or with an empty one, all of it changes.
+        for health in [json!({}), json!({ "headers": { "X-A": "" } })] {
+            let stored = json!({ "forward": pool(json!({ "health": health })) });
+            let mut after = stored.clone();
+            after["forward"]["backends"] = json!(["10.0.0.2:80"]);
+            after["forward"]["health"]["port"] = json!(81);
+            after["forward"]["tls"] = json!({});
+            assert_eq!(check(Some(&stored), &after), Ok(()));
+        }
     }
 
     #[test]

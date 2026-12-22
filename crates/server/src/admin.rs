@@ -95,7 +95,7 @@ use hyper::body::Incoming;
 use hyper::header;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rxh_core::config::{AdminListen, Backend, Config};
+use rxh_core::config::{AdminListen, Backend, Config, Server};
 use rxh_core::pool::{BackendState, PoolError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -109,6 +109,7 @@ use tokio_rustls::server::TlsStream;
 
 use crate::access::{Access, Host, Scope, Store};
 use crate::acme;
+use crate::admin_connections::{Connection, Connections, MAX_CONNECTIONS, Slot, Standing};
 use crate::auth_api;
 use crate::change::{self, Change, Section};
 use crate::config_api;
@@ -121,6 +122,7 @@ use crate::secret;
 use crate::server::{ShutdownState, State};
 use crate::session::{self, Session, Sessions};
 use crate::systemd;
+use crate::timeout::Timed;
 use crate::tls::{self, AdminTls, CertificateInfo};
 
 /// The web UI, built from `ui/` by `build.rs` when its sources change. The
@@ -227,6 +229,9 @@ pub(crate) struct Current {
     pub(crate) config: Arc<Config>,
     pub(crate) registry: Arc<Registry>,
     pub(crate) servers: Vec<ServerInfo>,
+    /// The servers made by the providers (Docker, Consul...), which `config`
+    /// does not have.
+    pub(crate) provided: Arc<[Server]>,
 }
 
 impl Current {
@@ -314,6 +319,17 @@ const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 /// sends nothing, or a byte now and then, does not hold a task and a
 /// descriptor for ever.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time a client has to send the body of a request, so one that announces a
+/// body and does not send it does not hold a task and a descriptor for ever.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time a client may take nothing of what is written to it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Pause after a connection could not be accepted: with no descriptor left
+/// the next try fails at once as well.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// What a TLS listener does with a connection, from its first byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,27 +526,52 @@ async fn bind_unix(path: &Path, mode: u32) -> io::Result<Listener> {
 /// Serves the admin API until the task is dropped.
 pub(crate) async fn serve(listener: Listener, state: Arc<AdminState>) {
     crate::history::global().start(&state);
+    let connections = Arc::new(Connections::default());
+    // A connection that was closed for another one keeps its descriptor until
+    // its task ends: the next is not accepted before that.
+    let room = Arc::new(Semaphore::new(MAX_CONNECTIONS + 1));
+    let mut is_failing = false;
     loop {
-        match &listener {
-            Listener::Tcp(listener) => {
-                if let Ok((stream, address)) = listener.accept().await {
-                    tokio::task::spawn(serve_tcp(stream, address.ip(), Arc::clone(&state)));
+        let permit = Arc::clone(&room).acquire_owned().await;
+        let permit = permit.expect("the semaphore is never closed");
+        let accepted: io::Result<()> = match &listener {
+            Listener::Tcp(listener) => listener.accept().await.map(|(stream, address)| {
+                let address = address.ip();
+                if let Some(connection) = connections.admit(Some(address)) {
+                    let serve = serve_tcp(stream, address, Arc::clone(&state), connection);
+                    tokio::task::spawn(async move {
+                        serve.await;
+                        drop(permit);
+                    });
                 }
-            }
+            }),
             #[cfg(unix)]
-            Listener::Unix(listener, _) => {
-                if let Ok((stream, _)) = listener.accept().await {
-                    let peer = Peer {
-                        local: true,
-                        tls: false,
-                        address: None,
-                    };
+            Listener::Unix(listener, _) => listener.accept().await.map(|(stream, _)| {
+                let peer = Peer {
+                    local: true,
+                    tls: false,
+                    address: None,
+                };
+                if let Some(connection) = connections.admit(None) {
                     let state = Arc::clone(&state);
-                    let serve = serve_connection(stream, peer, state, HEADER_TIMEOUT, None);
-                    tokio::task::spawn(serve);
+                    let serve = connection.run(move |slot| {
+                        serve_connection(stream, peer, state, HEADER_TIMEOUT, None, slot)
+                    });
+                    tokio::task::spawn(async move {
+                        serve.await;
+                        drop(permit);
+                    });
                 }
+            }),
+        };
+        if let Err(err) = &accepted {
+            // Once for each run of failures: they repeat with every try.
+            if !is_failing {
+                eprintln!("Admin => accept failed: {err}");
             }
+            tokio::time::sleep(ACCEPT_PAUSE).await;
         }
+        is_failing = accepted.is_err();
     }
 }
 
@@ -575,11 +616,23 @@ fn tcp_peer(listen: &AdminListen, address: IpAddr, local: Option<IpAddr>) -> (Pe
 /// with a handshake is served over TLS, one from this machine that opens
 /// with anything else as plain HTTP, and one from another machine that
 /// opens with anything else gets redirects to HTTPS: see [`Opening`].
-async fn serve_tcp(stream: TcpStream, address: IpAddr, state: Arc<AdminState>) {
+async fn serve_tcp(
+    stream: TcpStream,
+    address: IpAddr,
+    state: Arc<AdminState>,
+    connection: Connection,
+) {
+    connection
+        .run(move |slot| serve_stream(stream, address, state, slot))
+        .await;
+}
+
+/// [`serve_tcp`] for a connection that has the place `slot`.
+async fn serve_stream(stream: TcpStream, address: IpAddr, state: Arc<AdminState>, slot: Arc<Slot>) {
     let local: Option<SocketAddr> = stream.local_addr().ok();
     let (peer, from_machine) = tcp_peer(&state.listen, address, local.map(|local| local.ip()));
     let Some(acceptor) = state.tls.as_ref().map(|tls| tls.acceptor.clone()) else {
-        return serve_connection(stream, peer, state, HEADER_TIMEOUT, None).await;
+        return serve_connection(stream, peer, state, HEADER_TIMEOUT, None, slot).await;
     };
     // `local` is the address the client connected to, for a redirect
     // without a usable `Host`. A plain connection without one is not from
@@ -590,10 +643,10 @@ async fn serve_tcp(stream: TcpStream, address: IpAddr, state: Arc<AdminState>) {
     ) {
         (Some(Opened::Tls(stream)), _) => {
             let peer = Peer { tls: true, ..peer };
-            serve_connection(stream, peer, state, HEADER_TIMEOUT, None).await;
+            serve_connection(stream, peer, state, HEADER_TIMEOUT, None, slot).await;
         }
         (Some(Opened::Plain(stream)), Some(local)) => {
-            serve_connection(stream, peer, state, HEADER_TIMEOUT, Some(local)).await;
+            serve_connection(stream, peer, state, HEADER_TIMEOUT, Some(local), slot).await;
         }
         (Some(Opened::Redirect(stream)), Some(local)) => {
             serve_redirects(stream, local, HEADER_TIMEOUT).await;
@@ -612,16 +665,18 @@ async fn serve_connection<S>(
     state: Arc<AdminState>,
     header_timeout: Duration,
     https: Option<SocketAddr>,
+    slot: Arc<Slot>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let service = service_fn(move |request| {
         let state = Arc::clone(&state);
+        let slot = Arc::clone(&slot);
         async move {
             let hsts = peer.tls && sends_hsts(&request);
             let response = match https {
                 Some(local) if sends_to_https(&request, peer) => https_redirect(&request, local),
-                _ => handle(request, state, peer).await,
+                _ => handle(request, state, peer, &slot).await,
             };
             Ok::<_, Infallible>(finish(response, hsts))
         }
@@ -629,8 +684,20 @@ async fn serve_connection<S>(
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
-        .serve_connection(TokioIo::new(stream), service)
+        .serve_connection(
+            TokioIo::new(Timed::new(stream, None, Some(WRITE_TIMEOUT))),
+            service,
+        )
         .await;
+}
+
+/// What `caller` counts for when connections have to be closed.
+fn standing(caller: &Caller) -> Standing {
+    match caller {
+        Caller::Nobody => Standing::Unknown,
+        caller if caller.is_admin() => Standing::Admin,
+        _ => Standing::User,
+    }
 }
 
 /// Answers plain HTTP from another machine to a TLS listener accepted on
@@ -648,7 +715,10 @@ where
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
         .keep_alive(false)
-        .serve_connection(TokioIo::new(stream), service)
+        .serve_connection(
+            TokioIo::new(Timed::new(stream, None, Some(WRITE_TIMEOUT))),
+            service,
+        )
         .await;
 }
 
@@ -766,6 +836,7 @@ async fn handle(
     request: Request<Incoming>,
     state: Arc<AdminState>,
     peer: Peer,
+    slot: &Arc<Slot>,
 ) -> Response<Full<Bytes>> {
     // The page calls the API with relative URLs, which only resolve to the
     // API routes from this exact path.
@@ -793,7 +864,10 @@ async fn handle(
         return method_not_allowed(&method, &path, &allowed);
     }
 
+    // Asked once for each request: a session that is over ends here, and the
+    // next answer would be about a request without one.
     let caller = caller(&request, &state, peer);
+    let _busy = slot.request(standing(&caller));
     if let Some(refused) = gate(&request, &state, peer, &caller, audience(&method, &path)) {
         return refused;
     }
@@ -1727,8 +1801,26 @@ pub(crate) async fn read_json<T: for<'de> Deserialize<'de>>(
 /// and its `Content-Length` says so, before it gets that and sends the body.
 /// A client that sends the body without waiting is read up to the limit
 /// first: one that is still writing when the connection closes may never
-/// read the answer.
+/// read the answer. `408` when it is not there within [`BODY_TIMEOUT`].
 pub(crate) async fn read_body(
+    request: Request<Incoming>,
+    limit: usize,
+) -> Result<Bytes, Box<Response<Full<Bytes>>>> {
+    tokio::time::timeout(BODY_TIMEOUT, collect_body(request, limit))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Box::new(error(
+                StatusCode::REQUEST_TIMEOUT,
+                &format!(
+                    "the body did not arrive within {} seconds",
+                    BODY_TIMEOUT.as_secs()
+                ),
+            )))
+        })
+}
+
+/// [`read_body`] without a time limit.
+async fn collect_body(
     request: Request<Incoming>,
     limit: usize,
 ) -> Result<Bytes, Box<Response<Full<Bytes>>>> {
@@ -2149,6 +2241,56 @@ pub(crate) mod tests {
         assert_eq!(Opening::of(TLS_HANDSHAKE, from_machine), Opening::Tls);
     }
 
+    /// A place in a table of its own.
+    fn slot() -> Arc<Slot> {
+        let connection = Arc::new(Connections::default()).admit(None);
+        connection.expect("the table is empty").into_slot()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_does_not_arrive_is_408() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = Arc::new(state(None, PathBuf::new()));
+        for uri in ["/auth/login", "/load", "/config/edit"] {
+            for body in ["", "{"] {
+                let (mut client, server) = tokio::io::duplex(4096);
+                let peer = LOCAL;
+                let state = Arc::clone(&state);
+                let serve = serve_connection(server, peer, state, HEADER_TIMEOUT, None, slot());
+                tokio::task::spawn(serve);
+                let request = format!(
+                    "POST {uri} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{body}"
+                );
+                client.write_all(request.as_bytes()).await.unwrap();
+                // Closed after the answer, though the client keeps it open.
+                let mut answer = String::new();
+                let start = tokio::time::Instant::now();
+                client.read_to_string(&mut answer).await.unwrap();
+                assert!(answer.starts_with("HTTP/1.1 408"), "{uri}: {answer}");
+                assert!(answer.contains("did not arrive"), "{uri}: {answer}");
+                assert!(start.elapsed() >= BODY_TIMEOUT);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_read_its_answer_is_cut() {
+        use tokio::io::AsyncWriteExt;
+
+        let state = Arc::new(state(None, PathBuf::new()));
+        // Smaller than the answer.
+        let (mut client, server) = tokio::io::duplex(1024);
+        let serve = serve_connection(server, LOCAL, state, HEADER_TIMEOUT, None, slot());
+        let serve = tokio::task::spawn(serve);
+        client
+            .write_all(b"GET /dashboard/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(3 * WRITE_TIMEOUT, serve).await;
+        ended.expect("cut in time").unwrap();
+    }
+
     #[tokio::test]
     async fn a_connection_that_does_not_send_its_request_head_is_closed() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2156,7 +2298,7 @@ pub(crate) mod tests {
         let state = Arc::new(state(None, PathBuf::new()));
         let serve = |timeout: Duration| {
             let (client, server) = tokio::io::duplex(4096);
-            let serve = serve_connection(server, LOCAL, Arc::clone(&state), timeout, None);
+            let serve = serve_connection(server, LOCAL, Arc::clone(&state), timeout, None, slot());
             tokio::task::spawn(serve);
             client
         };
@@ -2189,7 +2331,14 @@ pub(crate) mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (client, server) = tokio::io::duplex(4096);
-        let serve = serve_connection(server, peer, Arc::clone(state), HEADER_TIMEOUT, None);
+        let serve = serve_connection(
+            server,
+            peer,
+            Arc::clone(state),
+            HEADER_TIMEOUT,
+            None,
+            slot(),
+        );
         tokio::task::spawn(serve);
         let (mut reader, mut writer) = tokio::io::split(client);
         tokio::task::spawn(async move { writer.write_all(&raw).await });
@@ -2496,6 +2645,7 @@ pub(crate) mod tests {
                 config: Arc::new(config),
                 registry: Arc::new(registry),
                 servers: Vec::new(),
+                provided: Arc::new([]),
             }),
             control,
             saving: tokio::sync::Mutex::new(()),

@@ -3295,6 +3295,28 @@ fn tunnel_config(
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_signal_as_soon_as_the_daemon_serves_stops_it_in_order() {
+    // The first per core runtime serves while the others still start.
+    for _ in 0..5 {
+        let addresses = [free_address(), free_address(), free_address()];
+        let [_, web, _] = addresses;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let config = tunnel_config(addresses, "per_core", "", "");
+        std::fs::write(directory.path().join("rxh.toml"), config).expect("write");
+        let mut daemon = start_daemon(directory.path());
+        while TcpStream::connect(web).await.is_err() {
+            tokio::time::sleep(Duration::from_micros(500)).await;
+        }
+        let pid = daemon.0.id().to_string();
+        let sent = kill_command().args(["-TERM", &pid]).status();
+        assert!(sent.expect("kill runs").success());
+        let status = daemon.0.wait().expect("the daemon exits");
+        assert!(status.success(), "{status}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
 async fn stop_and_upgrade_give_tunnels_their_time() {
     let limits = [
         ("", "stream_close_delay = \"1500ms\""),

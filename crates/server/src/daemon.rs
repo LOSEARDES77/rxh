@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use rxh_core::config::{
     Admin, AdminListen, Catalog, CatalogKind, Config, ConfigError, Docker, IncludedConfig,
-    Protocol, Runtime, Tls,
+    Protocol, Runtime, Server, Tls,
 };
 use rxh_core::placeholder::{self, Lookup};
 use tokio::net::UdpSocket;
@@ -54,9 +54,13 @@ fn read_file(path: &Path) -> Result<String, Error> {
 
 /// Reads a configuration file and, when `expand` is true, replaces its
 /// `{env.NAME}` and `{file.PATH}` placeholders. Relative secret file paths
-/// start at the directory of `path`.
-fn read_config(path: &Path, expand: bool) -> Result<String, Error> {
-    let text = read_file(path)?;
+/// start at the directory of `path`. `edited` is the text of a file that is
+/// not written yet.
+fn read_config(path: &Path, expand: bool, edited: Option<(&Path, &str)>) -> Result<String, Error> {
+    let text = match edited {
+        Some((file, text)) if file == path => text.to_owned(),
+        _ => read_file(path)?,
+    };
     if !expand {
         return Ok(text);
     }
@@ -79,11 +83,15 @@ fn read_config(path: &Path, expand: bool) -> Result<String, Error> {
 }
 
 /// Reads the main file and every file it includes, merged but not validated.
-fn read_merged(path: &Path, expand: bool) -> Result<(Config, Vec<PathBuf>), Error> {
-    let mut config = Config::parse(&read_config(path, expand)?)?;
+fn read_merged(
+    path: &Path,
+    expand: bool,
+    edited: Option<(&Path, &str)>,
+) -> Result<(Config, Vec<PathBuf>), Error> {
+    let mut config = Config::parse(&read_config(path, expand, edited)?)?;
     let included = include::expand(path, &config.include)?;
     for file in &included {
-        let part = IncludedConfig::from_toml(&read_config(file, expand)?)
+        let part = IncludedConfig::from_toml(&read_config(file, expand, edited)?)
             .map_err(|err| ConfigError::Invalid(format!("{}: {err}", file.display())))?;
         config.merge(part, &file.display().to_string())?;
     }
@@ -97,9 +105,19 @@ fn read_merged(path: &Path, expand: bool) -> Result<(Config, Vec<PathBuf>), Erro
 /// Servers keep the order of the main file first, then the included files
 /// sorted by path. The returned `include` list is empty, it is merged.
 pub fn load_config(path: &Path) -> Result<Config, Error> {
-    let (config, _) = read_merged(path, /* expand= */ true)?;
+    let (config, _) = read_merged(path, /* expand= */ true, None)?;
     config.validate()?;
     Ok(config)
+}
+
+/// The configuration at `path` as it would be with the text of one file
+/// replaced, `edited`, which is not written. Merged but not validated.
+pub(crate) fn preview_config(
+    path: &Path,
+    expand: bool,
+    edited: Option<(&Path, &str)>,
+) -> Result<Config, Error> {
+    Ok(read_merged(path, expand, edited)?.0)
 }
 
 /// The main configuration file followed by the files it includes, sorted by
@@ -107,7 +125,7 @@ pub fn load_config(path: &Path) -> Result<Config, Error> {
 /// placeholders are not replaced, so the CLI can edit the files without the
 /// secrets of the daemon.
 pub fn config_files(path: &Path) -> Result<Vec<PathBuf>, Error> {
-    Ok(read_merged(path, /* expand= */ false)?.1)
+    Ok(read_merged(path, /* expand= */ false, None)?.1)
 }
 
 /// Whether the `[admin]` table `next` of a reload differs in any key from
@@ -139,6 +157,8 @@ struct Generation {
     config: Arc<Config>,
     registry: Arc<Registry>,
     servers: Vec<ServerInfo>,
+    /// The servers made from `routes`.
+    provided: Arc<[Server]>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<(), Error>>,
     /// Health checks, DNS refreshes and the ACME manager.
@@ -244,6 +264,15 @@ impl Generation {
         if let Some(geoip) = &mut effective.geoip {
             geoip.database = base.join(&geoip.database);
         }
+        // After the servers of the files, one for each route, and before the
+        // redirects.
+        let provided: Arc<[Server]> = effective
+            .servers
+            .iter()
+            .skip(config.servers.len())
+            .take(plan.routes.len())
+            .cloned()
+            .collect();
         let registry = Arc::new(Registry::build(&effective)?.with_cluster(cluster.cloned()));
         if let Some(cluster) = cluster {
             cluster.follow(&registry);
@@ -309,6 +338,7 @@ impl Generation {
             config: Arc::new(config),
             registry,
             servers,
+            provided,
             stop: Some(stop),
             task,
             health_checks,
@@ -327,6 +357,7 @@ impl Generation {
             config: Arc::clone(&self.config),
             registry: Arc::clone(&self.registry),
             servers: self.servers.clone(),
+            provided: Arc::clone(&self.provided),
         }
     }
 
@@ -523,6 +554,9 @@ impl Daemon {
             }
             None => (None, None),
         };
+        // Before anything listens: a signal sent as soon as the daemon serves
+        // must stop it in order, not kill it.
+        let mut signals = Signals::new()?;
         let mut generation = Generation::start(
             config,
             None,
@@ -565,7 +599,6 @@ impl Daemon {
         // Before the admin API answers `/healthz` and the previous process
         // of an upgrade is told to stop: the routes of the providers are
         // part of being ready.
-        let mut signals = Signals::new()?;
         let (updates, mut containers) = mpsc::channel(1);
         let mut providers = Providers::new(updates);
         providers.follow(&generation.config);

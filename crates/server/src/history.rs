@@ -232,6 +232,7 @@ mod tests {
                 registry: Arc::new(Registry::build(&config).unwrap()),
                 config: Arc::new(config),
                 servers: Vec::new(),
+                provided: Arc::new([]),
             }),
             control: mpsc::channel(1).0,
             saving: tokio::sync::Mutex::new(()),

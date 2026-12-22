@@ -166,7 +166,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
 - **Done when:** a slow upload works, and a backend that never answers still
   gives `504`. Do T35 (`read_timeout`) with it: same kind of bug.
 
-### [ ] T07. A user limited to some hosts can steal masked health-check credentials `[run]`
+### [x] T07. A user limited to some hosts can steal masked health-check credentials `[run]`
 
 - **Problem:** a user with `view` and `modify` sees
   `health.headers.Authorization = "***"`. They can save the table with their own
@@ -178,7 +178,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
   headers are not masked.
 - **Done when:** the save gives `403` in both the `value` and `toml` forms.
 
-### [ ] T08. A user limited to one group can take over another group's host `[run]`
+### [x] T08. A user limited to one group can take over another group's host `[run]`
 
 - **Problem:** a user with rights only on group `web` can create or edit a server
   with `host = "payroll.test"`, which belongs to group `fin`. If it comes first
@@ -190,7 +190,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
   modify.
 - **Done when:** tests for create, edit, `match[].host` and wildcard give `403`.
 
-### [ ] T09. Unauthenticated clients can exhaust the admin API and stop the proxy `[run]`
+### [x] T09. Unauthenticated clients can exhaust the admin API and stop the proxy `[run]`
 
 - **Problem:** `read_body` has no timeout and there is no connection limit. 150
   connections sending `POST /auth/login` with an incomplete body stay open. With

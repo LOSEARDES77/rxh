@@ -8,6 +8,7 @@
 pub mod access;
 mod acme;
 mod admin;
+mod admin_connections;
 mod admin_guard;
 mod auth_api;
 mod catalog;
@@ -29,6 +30,7 @@ mod geoip;
 mod health;
 mod history;
 mod hooks;
+mod host_claims;
 mod host_keys;
 mod http;
 mod http3;
