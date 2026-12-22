@@ -3,6 +3,7 @@
 
 use hyper::{Method, Request, Response, StatusCode};
 use rxh_core::config::HandleResponse;
+use rxh_core::path::has_parent_segment;
 use rxh_core::template::Template;
 
 use crate::files::Files;
@@ -94,6 +95,10 @@ impl ResponseHandler {
                     None => request.uri().path().to_owned(),
                 };
                 let path = target.split_once('?').map_or(&*target, |(path, _)| path);
+                // The client must not leave the directory the rewrite names.
+                if rewrite.as_ref().is_some_and(Template::uses_target) && has_parent_segment(path) {
+                    return Some(response::not_found());
+                }
                 // The file answers the request whatever its method was, like
                 // Caddy's `method * GET` in the `X-Accel-Redirect` recipe.
                 let method = match *request.method() {

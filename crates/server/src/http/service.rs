@@ -1,6 +1,7 @@
 //! Per-connection HTTP service: routes each request to the proxy or the file
 //! server according to the server's `match` list.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -17,8 +18,9 @@ use hyper::{HeaderMap, Method, Request, StatusCode, Uri};
 use rxh_core::config::{
     self, Action, ConfigError, Encoding, RequestHeaders, ResponseHeaders, SecurityHeaders,
 };
-use rxh_core::matcher::{MatchInput, RequestMatcher};
+use rxh_core::matcher::{self, MatchInput, RequestMatcher};
 use rxh_core::net::{self, IpNet};
+use rxh_core::path;
 use rxh_core::pool::Upstream;
 use rxh_core::template::Template;
 use serde_json::Value;
@@ -186,6 +188,14 @@ impl Route {
             .find_map(|limiter| limiter.check(client, headers).err())
     }
 
+    /// Whether the route can handle the path of `uri`. With `forward_auth`,
+    /// one with a `..` segment could be authorized as another resource than
+    /// the one the backend serves.
+    fn accepts_path(&self, uri: &Uri) -> bool {
+        let authorized = self.forward_auth.is_some() || self.site.forward_auth.is_some();
+        !(authorized && path::has_parent_segment(uri.path()))
+    }
+
     /// Returns true if both the site and the route accept `client`, by its
     /// address and by its country.
     fn permits(&self, client: IpAddr) -> bool {
@@ -211,13 +221,29 @@ pub(crate) enum RouteAction {
 
 /// URI of a request for `uri` on `host` after `rewrite`: scheme and
 /// authority are kept, and so is the query unless the rewrite has its own.
-/// `None` if the result is not a valid URI.
+/// `None` if the result is not a valid URI, or if its path has a `..` segment:
+/// the request would leave the directory the rewrite puts it in.
 fn rewritten(rewrite: &Template, host: &str, uri: &Uri) -> Option<Uri> {
     let mut target = rewrite.render(host, uri);
     if let Some(query) = uri.query()
         && !target.contains('?')
     {
         target = format!("{target}?{query}");
+    }
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(target.parse().ok()?);
+    let uri = Uri::from_parts(parts).ok()?;
+    (!path::has_parent_segment(uri.path())).then_some(uri)
+}
+
+/// `uri` with its path in the canonical form, or `None` if it already is.
+fn canonical_uri(uri: &Uri) -> Option<Uri> {
+    let Cow::Owned(mut target) = path::canonical_path(uri.path()) else {
+        return None;
+    };
+    if let Some(query) = uri.query() {
+        target.push('?');
+        target.push_str(query);
     }
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(target.parse().ok()?);
@@ -551,6 +577,10 @@ impl Service {
             replace: &route.request_replace,
         };
         let mut headers = request_headers.clone();
+        // One spelling per path, so the rules of the service cannot be
+        // avoided with another one.
+        let canonical = canonical_uri(uri);
+        let uri = canonical.as_ref().unwrap_or(uri);
         headers::prepare_auth_request(&mut headers, method, uri, client_ip, &forwarding);
         forward_auth.check(headers, request_headers).await
     }
@@ -577,11 +607,13 @@ impl Service {
             headers: request.headers(),
             peer: self.peer.ip(),
         };
-        let route = self
-            .routes
-            .iter()
-            .filter(|_| host_ok)
-            .find(|route| route.matcher.matches(&input));
+        let route = if host_ok {
+            matcher::find_route(&self.routes, |route| &route.matcher, &input)
+        } else {
+            Ok(None)
+        };
+        let route_ok = route.is_ok_and(|route| route.is_none_or(|route| route.accepts_path(&uri)));
+        let route = route.unwrap_or_default().filter(|_| route_ok);
 
         let server = route.map_or(&*self.log_name, |route| &*route.site.by);
         // Only computed when an IP list, a rate limit or a JSON line needs it.
@@ -632,7 +664,7 @@ impl Service {
             .and_then(Route::cors)
             .filter(|_| Cors::is_preflight(&method, request.headers()));
 
-        // The auth service gets the method and URI the client sent.
+        // The auth service gets the method and URI from before the rewrite.
         let mut denied = match route {
             Some(route) if !forbidden && retry_after.is_none() && preflight.is_none() => {
                 self.authenticate(route, &method, &uri, request.headers_mut())
@@ -648,7 +680,9 @@ impl Service {
             .is_some_and(|limit| declared > limit as u64);
 
         let mut response = match route {
-            None if !host_ok => response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST"),
+            None if !host_ok || !route_ok => {
+                response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST")
+            }
             None => response::not_found(),
             Some(_) if forbidden => response::forbidden(),
             Some(_) if retry_after.is_some() => {

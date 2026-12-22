@@ -11,6 +11,7 @@ use http::{HeaderMap, HeaderName, Method, Uri};
 
 use crate::config::Pattern;
 use crate::net::IpNet;
+use crate::path::{self, Reading};
 
 /// A host name pattern: exact (`example.com`) or leading wildcard
 /// (`*.example.com`, one or more labels, never the bare domain).
@@ -175,12 +176,86 @@ impl MatchInput<'_> {
     }
 }
 
+/// `uri` and `path` of a `match` entry, in the canonical form of
+/// [`path::canonical_path`].
+#[derive(Debug, Clone)]
+struct PathRules {
+    uri: String,
+    paths: Vec<PathPattern>,
+}
+
+impl PathRules {
+    fn new(pattern: &Pattern, slashes: bool) -> Result<Self, String> {
+        let paths = pattern.path.iter().map(|text| {
+            // Errors show the pattern as it was written.
+            PathPattern::new(text)?;
+            PathPattern::new(&path::pattern_for(text, slashes))
+        });
+        Ok(Self {
+            uri: path::prefix_for(&pattern.uri, slashes),
+            paths: paths.collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        path.starts_with(self.uri.as_str())
+            && (self.paths.is_empty() || self.paths.iter().any(|pattern| pattern.matches(path)))
+    }
+}
+
+/// Backends may read the path of a request in several ways, and those lead
+/// to different routes. See [`find_route`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbiguousPath;
+
+/// Returns the first of `routes` whose matcher, given by `matcher`, accepts
+/// `request`.
+///
+/// # Errors
+///
+/// Fails if the path has a `..` segment, an encoded slash or a backslash, and
+/// a backend that treats them in another way could serve something that
+/// belongs to another route: the request would get around its rules.
+pub fn find_route<'r, R>(
+    routes: &'r [R],
+    matcher: impl Fn(&R) -> &RequestMatcher,
+    request: &MatchInput<'_>,
+) -> Result<Option<&'r R>, AmbiguousPath> {
+    let path = request.uri.path();
+    let find = |reading: Reading| {
+        let path = reading.apply(path);
+        routes
+            .iter()
+            .position(|route| matcher(route).matches_path(request, &path, reading.slashes))
+    };
+    let Some(index) = find(Reading::CANONICAL) else {
+        return Ok(None);
+    };
+    if path::ambiguous(path) && Reading::OTHERS.into_iter().any(|r| find(r) != Some(index)) {
+        return Err(AmbiguousPath);
+    }
+    Ok(Some(&routes[index]))
+}
+
+/// Returns true if `a` and `b`, parts of a query, are equal once decoded:
+/// `%XX` escapes, and `+` for a space.
+fn query_eq(a: &str, b: &str) -> bool {
+    let decoded = |text| {
+        path::unescape(text).map(|decoded| match decoded {
+            (b'+', false) => b' ',
+            (byte, _) => byte,
+        })
+    };
+    decoded(a).eq(decoded(b))
+}
+
 /// Compiled matchers of one `match` entry.
 #[derive(Debug, Clone)]
 pub struct RequestMatcher {
-    uri: String,
+    path: PathRules,
+    /// `path` for a request path whose encoded slashes were decoded.
+    path_slashes: PathRules,
     hosts: Vec<HostPattern>,
-    paths: Vec<PathPattern>,
     methods: Vec<Method>,
     headers: Vec<(HeaderName, String)>,
     query: Vec<(String, String)>,
@@ -219,15 +294,11 @@ impl RequestMatcher {
             .collect::<Result<_, String>>()?;
 
         Ok(Self {
-            uri: pattern.uri.clone(),
+            path: PathRules::new(pattern, /* slashes= */ false)?,
+            path_slashes: PathRules::new(pattern, /* slashes= */ true)?,
             hosts: hosts
                 .iter()
                 .map(|host| HostPattern::new(host))
-                .collect::<Result<_, _>>()?,
-            paths: pattern
-                .path
-                .iter()
-                .map(|path| PathPattern::new(path))
                 .collect::<Result<_, _>>()?,
             methods,
             headers,
@@ -240,16 +311,28 @@ impl RequestMatcher {
         })
     }
 
-    /// Returns true if every configured matcher accepts the request.
+    /// Returns true if every configured matcher accepts the request. The path
+    /// is compared in its [canonical form](path::canonical_path). To choose a
+    /// route use [`find_route`], which also refuses ambiguous paths.
     #[must_use]
     pub fn matches(&self, request: &MatchInput<'_>) -> bool {
-        let path = request.uri.path();
-        path.starts_with(self.uri.as_str())
+        let path = path::canonical_path(request.uri.path());
+        self.matches_path(request, &path, /* slashes= */ false)
+    }
+
+    /// [`RequestMatcher::matches`] with `path` in place of the request path.
+    /// `slashes` tells whether its encoded slashes were decoded.
+    fn matches_path(&self, request: &MatchInput<'_>, path: &str, slashes: bool) -> bool {
+        let rules = if slashes {
+            &self.path_slashes
+        } else {
+            &self.path
+        };
+        rules.matches(path)
             && (self.hosts.is_empty()
                 || request
                     .host()
                     .is_some_and(|host| self.hosts.iter().any(|pattern| pattern.matches(host))))
-            && (self.paths.is_empty() || self.paths.iter().any(|pattern| pattern.matches(path)))
             && (self.methods.is_empty() || self.methods.contains(request.method))
             && self.headers.iter().all(|(name, want)| {
                 let mut values = request.headers.get_all(name).iter();
@@ -260,18 +343,17 @@ impl RequestMatcher {
                 }
             })
             && self.query.iter().all(|(key, want)| {
-                // ponytail: no percent decoding of query keys and values.
                 let mut pairs = request
                     .uri
                     .query()
                     .unwrap_or("")
                     .split('&')
                     .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
-                    .filter(|(name, _)| name == key);
+                    .filter(|(name, _)| query_eq(name, key));
                 if want == "*" {
                     pairs.next().is_some()
                 } else {
-                    pairs.any(|(_, value)| value == want)
+                    pairs.any(|(_, value)| query_eq(value, want))
                 }
             })
             && (self.remote_ip.is_empty()
@@ -410,6 +492,121 @@ mod tests {
         assert!(check(&m, "GET", "/p?debug=0&v=1&v=2", &[]));
         assert!(!check(&m, "GET", "/?v=1&debug", &[]));
         assert!(!check(&m, "GET", "/", &[]));
+    }
+
+    #[test]
+    fn query_is_compared_decoded() {
+        let m = matcher("query = { admin = \"a b\" }");
+        for query in ["admin=a%20b", "%61dmin=a+b", "x=1&admin=%61%20%62"] {
+            assert!(check(&m, "GET", &format!("/?{query}"), &[]), "{query}");
+        }
+        for query in ["admin=a%2Bb", "admin=a%2520b", "admin=ab", "admin"] {
+            assert!(!check(&m, "GET", &format!("/?{query}"), &[]), "{query}");
+        }
+        // Written encoded, as it had to be before.
+        let m = matcher("query = { v = \"a%20b\" }");
+        assert!(check(&m, "GET", "/?v=a%20b", &[]));
+    }
+
+    /// Index of the route of `target` among entries with these matchers.
+    fn route(entries: &[&str], target: &str) -> Result<Option<usize>, AmbiguousPath> {
+        let routes: Vec<(usize, RequestMatcher)> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (index, matcher(entry)))
+            .collect();
+        let request = MatchInput {
+            method: &Method::GET,
+            uri: &target.parse().expect("uri"),
+            headers: &HeaderMap::new(),
+            peer: "10.1.2.3".parse().expect("ip"),
+        };
+        find_route(&routes, |(_, matcher)| matcher, &request)
+            .map(|found| found.map(|(index, _)| *index))
+    }
+
+    #[test]
+    fn every_spelling_of_a_path_has_the_same_route() {
+        for admin in [
+            "uri = \"/admin\"",
+            "path = \"/admin*\"",
+            "uri = \"/%61dmin\"",
+            "path = [\"/x\", \"/%61dmin*\"]",
+            "uri = \"//admin\"",
+        ] {
+            let entries = [admin, "uri = \"/\""];
+            for path in [
+                "/admin",
+                "/admin/users",
+                "/%61dmin",
+                "/%61%64%6d%69%6E",
+                "//admin",
+                "/./admin",
+                "/%2e/admin",
+                "/.//%61dmin/",
+                "http://a.test//admin",
+            ] {
+                assert_eq!(route(&entries, path), Ok(Some(0)), "{admin}: {path}");
+            }
+            for path in ["/", "/public", "/%2561dmin", "/x/admin"] {
+                assert_eq!(route(&entries, path), Ok(Some(1)), "{admin}: {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn paths_that_backends_read_as_another_route_are_refused() {
+        // Whichever of the two is protected, and in either order.
+        let orders = [
+            ["uri = \"/admin\"", "uri = \"/\""],
+            ["uri = \"/public\"", "uri = \"/\""],
+            ["path = \"/admin/*\"", "uri = \"/\""],
+        ];
+        for (order, path) in [
+            (0, "/x/../admin"),
+            (0, "/x/%2e%2e/admin"),
+            (0, "/../admin"),
+            (0, "/admin/../public"),
+            (0, "/admin/x%2F..%2F..%2Fpublic"),
+            (0, "/x%2F..%2Fadmin"),
+            (0, "/x%2f%2e%2e%2fadmin"),
+            (0, "/%2Fadmin"),
+            (0, "/x\\..\\admin"),
+            (0, "/x%5C..%5Cadmin"),
+            (1, "/public/../admin"),
+            (1, "/public%2F..%2Fadmin"),
+            (1, "/public/..%2Fadmin"),
+            (2, "/admin%2Fusers"),
+            (2, "/admin%5cusers"),
+        ] {
+            let entries = &orders[order];
+            assert_eq!(route(entries, path), Err(AmbiguousPath), "{path}");
+        }
+        // RFC 3986 removes the empty segment and leaves `/a/admin`.
+        let entries = ["uri = \"/a/admin\"", "uri = \"/\""];
+        assert_eq!(route(&entries, "/x/../a//../admin"), Err(AmbiguousPath));
+    }
+
+    #[test]
+    fn ambiguous_paths_with_one_possible_route_are_accepted() {
+        let entries = ["uri = \"/api\"", "uri = \"/\""];
+        for (path, index) in [
+            ("/api/projects/group%2Fname", 0),
+            ("/api/a/../b", 0),
+            ("/@scope%2Fpkg", 1),
+            ("/a/../b", 1),
+        ] {
+            assert_eq!(route(&entries, path), Ok(Some(index)), "{path}");
+        }
+        // A pattern can name an encoded slash.
+        let entries = ["path = \"/@scope%2F*\"", "uri = \"/\""];
+        assert_eq!(route(&entries, "/@scope%2fpkg"), Ok(Some(0)));
+        // Without a route there is nothing to protect.
+        assert_eq!(route(&["uri = \"/api\""], "/x%2Fy"), Ok(None));
+        assert_eq!(
+            route(&["uri = \"/api\""], "/api/..%2Fsecret"),
+            Err(AmbiguousPath)
+        );
     }
 
     #[test]

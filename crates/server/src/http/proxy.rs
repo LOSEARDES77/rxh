@@ -228,7 +228,7 @@ pub(crate) async fn forward(
         site,
         preface,
         // Like Caddy, HTTPS backends get their own host as `Host` unless the user sets it.
-        rewrite_host: group.dialer.is_tls() && !sets_host(route),
+        rewrite_host: !sets_host(route),
         response_header_timeout: route.response_header_timeout,
     };
 
@@ -517,6 +517,7 @@ struct Exchange<'a> {
     group: &'a Group,
     site: &'a Site,
     preface: &'a [u8],
+    /// Whether a TLS backend gets its own host as `Host`.
     rewrite_host: bool,
     /// Route-level override of `response_header_timeout`, or `None` to use
     /// the pool setting.
@@ -534,7 +535,7 @@ impl Exchange<'_> {
         mut request: Request<body::Body>,
     ) -> Attempt {
         let address = selection.upstream.address();
-        if self.rewrite_host {
+        if self.rewrite_host && self.group.dialer.is_tls(address) {
             set_backend_host(&mut request, address);
         }
         let started = Instant::now();

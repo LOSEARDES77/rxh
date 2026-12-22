@@ -13,6 +13,7 @@ pub mod deprecation;
 pub mod duration;
 pub mod matcher;
 pub mod net;
+pub mod path;
 pub mod placeholder;
 pub mod pool;
 pub mod size;

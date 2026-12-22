@@ -838,11 +838,25 @@ impl Members {
     }
 }
 
+fn is_https(address: &str) -> bool {
+    address.starts_with("https://")
+}
+
+/// `address`, of a member from DNS, with or without `https://`.
+fn with_https(address: &str, https: bool) -> String {
+    let bare = address.strip_prefix("https://").unwrap_or(address);
+    format!("{}{bare}", if https { "https://" } else { "" })
+}
+
 /// Live load balancing group.
 #[derive(Debug)]
 pub struct Pool {
     name: String,
     settings: UpstreamGroup,
+    /// The configuration has `https://` backends and no `tls` table: the
+    /// members from DNS, which have no scheme of their own, are `https://`
+    /// too.
+    https: bool,
     members: RwLock<Arc<Members>>,
     cursor: AtomicUsize,
     allow_unix: bool,
@@ -857,6 +871,7 @@ impl Pool {
     /// Builds a pool from its configuration.
     pub fn new(name: impl Into<String>, group: &UpstreamGroup) -> Result<Self, PoolError> {
         let mut settings = group.clone();
+        let https = settings.tls.is_none() && settings.uses_tls();
         let backends = settings
             .expanded_backends()
             .map_err(PoolError::InvalidAddress)?;
@@ -865,6 +880,7 @@ impl Pool {
         let pool = Self {
             name: name.into(),
             settings,
+            https,
             members: RwLock::new(Arc::default()),
             cursor: AtomicUsize::new(0),
             allow_unix: true,
@@ -984,13 +1000,12 @@ impl Pool {
 
         // Same rules as config validation: no unix sockets for UDP, and no
         // mixing of https:// and plain backends unless `tls` makes them all TLS.
-        let is_https = |address: &str| address.starts_with("https://");
-        let pool_https = self
-            .settings
-            .tls
-            .is_none()
-            .then(|| upstreams.first().map(|u| is_https(&u.address)))
-            .flatten();
+        let pool_https = match upstreams.first() {
+            _ if self.settings.tls.is_some() => None,
+            // The next members from DNS will be `https://`.
+            None if self.https && self.settings.dynamic.is_some() => Some(true),
+            first => first.map(|upstream| is_https(&upstream.address)),
+        };
         for backend in &expanded {
             let address = &backend.address;
             if !self.allow_unix && address.starts_with("unix/") {
@@ -1009,6 +1024,11 @@ impl Pool {
                     }
                 )));
             }
+        }
+        if self.settings.tls.is_none() && expanded.iter().any(|b| is_https(&b.address)) {
+            self.settings
+                .validate_https()
+                .map_err(PoolError::InvalidAddress)?;
         }
         for backend in expanded.drain(..) {
             if upstreams
@@ -1029,8 +1049,15 @@ impl Pool {
     /// members are never touched, and members present in both lists keep
     /// their health and counters. Addresses equal to a static member are
     /// ignored.
-    pub fn sync_dynamic(&self, addresses: Vec<Backend>) {
+    ///
+    /// In a pool of `https://` backends without a `tls` table the addresses,
+    /// which come without a scheme, become `https://` ones.
+    pub fn sync_dynamic(&self, mut addresses: Vec<Backend>) {
         let mut guard = self.members.write().unwrap_or_else(PoisonError::into_inner);
+        let https = self.dynamic_https(&guard.upstreams);
+        for backend in &mut addresses {
+            backend.address = with_https(&backend.address, https);
+        }
         let mut upstreams: Vec<Arc<Upstream>> = Vec::new();
         for upstream in &guard.upstreams {
             let keep = !upstream.dynamic
@@ -1063,6 +1090,12 @@ impl Pool {
         }
     }
 
+    /// Whether members from DNS are `https://` addresses next to `upstreams`.
+    fn dynamic_https(&self, upstreams: &[Arc<Upstream>]) -> bool {
+        self.settings.tls.is_none()
+            && (self.https || upstreams.iter().any(|u| is_https(&u.address)))
+    }
+
     /// Takes over the DNS members of `previous`, the same pool in the
     /// generation being replaced, so a reload does not start with an empty
     /// pool. Members keep their health and counters. Does nothing unless both
@@ -1087,15 +1120,17 @@ impl Pool {
 
         let mut guard = self.members.write().unwrap_or_else(PoisonError::into_inner);
         let mut upstreams = guard.upstreams.clone();
+        let https = self.dynamic_https(&upstreams);
         for upstream in &previous.members().upstreams {
-            if !upstream.dynamic || upstreams.iter().any(|u| u.address == upstream.address) {
+            let address = with_https(&upstream.address, https);
+            if !upstream.dynamic || upstreams.iter().any(|u| u.address == address) {
                 continue;
             }
-            if reusable {
+            if reusable && address == upstream.address {
                 upstreams.push(Arc::clone(upstream));
             } else {
                 let mut rebuilt = self.make_upstream(Backend {
-                    address: upstream.address.clone(),
+                    address,
                     weight: upstream.weight,
                 });
                 rebuilt.dynamic = true;
@@ -2829,5 +2864,67 @@ mod tests {
         second.record_response(200, Duration::ZERO);
         assert_eq!(second.circuit(), Some(CircuitState::Closed));
         assert_eq!(picks_of(&pool, "10.0.0.2:80"), 0);
+    }
+
+    #[test]
+    fn dns_members_get_the_scheme_of_the_pool() {
+        let addresses = |pool: &Pool| -> Vec<String> {
+            pool.upstreams()
+                .iter()
+                .map(|upstream| upstream.address().to_owned())
+                .collect()
+        };
+        let config = |backends: &str| {
+            let text = format!(
+                "[upstream.p]\nbackends = [{backends}]\ndynamic = {{ srv = \"_a._tcp.x.test\" }}\n"
+            );
+            let config = crate::config::Config::from_toml(&text).expect("valid config");
+            Pool::new("p", &config.upstreams["p"]).expect("valid pool")
+        };
+        let found = || vec![Backend::new("s:1")];
+
+        let secure = config("\"https://a\"");
+        secure.sync_dynamic(found());
+        assert_eq!(addresses(&secure), ["https://a", "https://s:1"]);
+        // The same answer again changes nothing, and the scheme outlives
+        // the backend it comes from.
+        let member = Arc::clone(&secure.upstreams()[1]);
+        assert!(secure.remove("https://a"));
+        secure.sync_dynamic(found());
+        assert!(Arc::ptr_eq(&member, &secure.upstreams()[0]));
+        secure.sync_dynamic(Vec::new());
+        assert!(secure.add(Backend::new("b:1")).is_err());
+        secure.sync_dynamic(found());
+        assert_eq!(addresses(&secure), ["https://s:1"]);
+        assert!(secure.to_group().tls.is_none());
+
+        // A reload that adds or removes the scheme.
+        let plain = config("");
+        plain.inherit_dynamic(&secure);
+        assert_eq!(addresses(&plain), ["s:1"]);
+        let secure = config("\"https://a\"");
+        secure.inherit_dynamic(&plain);
+        assert_eq!(addresses(&secure), ["https://a", "https://s:1"]);
+
+        // The first `https://` backend added live.
+        let empty = config("");
+        empty.add(Backend::new("https://a")).expect("empty pool");
+        empty.sync_dynamic(found());
+        assert_eq!(addresses(&empty), ["https://a", "https://s:1"]);
+    }
+
+    #[test]
+    fn https_backend_added_live_needs_what_the_configuration_needs() {
+        for (settings, message) in [
+            ("dynamic = { a = \"x.test:80\" }", "tls.server_name"),
+            ("health = { grpc = true }", "h2c = true"),
+        ] {
+            let text = format!("[upstream.p]\nbackends = []\n{settings}\n");
+            let config = crate::config::Config::from_toml(&text).expect("valid config");
+            let pool = Pool::new("p", &config.upstreams["p"]).expect("valid pool");
+            let err = pool.add(Backend::new("https://a")).unwrap_err().to_string();
+            assert!(err.contains(message), "{err}");
+            assert!(pool.add(Backend::new("a:1")).is_ok());
+        }
     }
 }

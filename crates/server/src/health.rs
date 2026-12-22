@@ -100,14 +100,14 @@ async fn check(group: &Group, settings: &ActiveHealth, address: &str) -> Result<
 
     let attempt = async {
         match &settings.uri {
-            _ if settings.grpc => grpc_check(group, settings, &target).await,
+            _ if settings.grpc => grpc_check(group, settings, &target, address).await,
             None => group
                 .dialer
-                .dial(&target)
+                .dial_check(&target, address)
                 .await
                 .map(drop)
                 .map_err(|err| err.to_string()),
-            Some(uri) => http_check(group, settings, &target, uri).await,
+            Some(uri) => http_check(group, settings, &target, address, uri).await,
         }
     };
 
@@ -120,6 +120,7 @@ async fn http_check(
     group: &Group,
     settings: &ActiveHealth,
     target: &str,
+    address: &str,
     uri: &str,
 ) -> Result<(), String> {
     let method = Method::from_bytes(settings.method.as_bytes()).map_err(|err| err.to_string())?;
@@ -134,7 +135,7 @@ async fn http_check(
     for _ in 0..=MAX_REDIRECTS {
         let stream = group
             .dialer
-            .dial(target)
+            .dial_check(target, address)
             .await
             .map_err(|err| err.to_string())?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -208,7 +209,12 @@ async fn http_check(
 }
 
 /// Calls `grpc.health.v1.Health/Check` over HTTP/2 and passes on `SERVING`.
-async fn grpc_check(group: &Group, settings: &ActiveHealth, target: &str) -> Result<(), String> {
+async fn grpc_check(
+    group: &Group,
+    settings: &ActiveHealth,
+    target: &str,
+    address: &str,
+) -> Result<(), String> {
     let authority = match BackendAddress::parse(target) {
         Ok(address) => address
             .host_port()
@@ -217,7 +223,7 @@ async fn grpc_check(group: &Group, settings: &ActiveHealth, target: &str) -> Res
     };
     let stream = group
         .dialer
-        .dial(target)
+        .dial_check(target, address)
         .await
         .map_err(|err| err.to_string())?;
     let (mut sender, connection) =

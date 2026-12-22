@@ -11,7 +11,7 @@ on.
 |---|---|---|
 | `config` | Any UTF-8 text | `Config::from_toml` and `IncludedConfig::from_toml` return an error instead of panicking; a valid configuration expands its pools, adds HTTPS redirects and compiles every request matcher. |
 | `proxy_protocol` | Raw bytes, or a source, a destination and trailing bytes | The v1/v2 parser never panics, never waits for more than the longest header, a header ends inside its input and parses the same without the bytes after it, a truncated header waits for more; every header RXH writes reads back to the same client address. |
-| `matchers` | Host and path patterns and candidates | Compiling and matching never panic; `*.example.com` matches a subdomain but not `example.com`; an exact host matches itself in upper case and with a port; a path pattern matches every path that fills its `*`, and without `*` only itself. |
+| `matchers` | Host and path patterns and candidates, request paths | Compiling and matching never panic; `*.example.com` matches a subdomain but not `example.com`; an exact host matches itself in upper case and with a port; a path pattern matches every path that fills its `*`, and without `*` only itself; a canonical path is a valid URI path without empty or dot segments, does not change when made canonical again, and is the same whichever characters of the path are escaped; a request that gets a route gets it for every spelling. |
 | `l4_detect` | Raw bytes | Sniffing a TLS ClientHello, an HTTP/1 request head or an SSH banner never panics. |
 | `cache_key` | Two (pool, host, URI) triples | Two requests share a response cache key only when pool, host and URI are equal. |
 

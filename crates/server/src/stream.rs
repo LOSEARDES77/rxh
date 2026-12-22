@@ -6,7 +6,7 @@ use std::io;
 #[cfg(unix)]
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -136,13 +136,27 @@ struct Tls {
     server_name: Option<String>,
 }
 
+impl Tls {
+    fn new(settings: &UpstreamTls, h2: bool) -> io::Result<Self> {
+        Ok(Self {
+            config: Arc::new(client_config(settings, h2)?),
+            server_name: settings.server_name.clone(),
+        })
+    }
+}
+
 /// Opens connections to the backends of one pool.
 #[derive(Debug)]
 pub(crate) struct Dialer {
     timeout: Duration,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    /// TLS of every connection, from the `tls` table.
     tls: Option<Tls>,
+    /// TLS of the `https://` addresses of a group without a `tls` table.
+    /// Built when the first one is dialed: a pool can get it at any time.
+    https: OnceLock<Tls>,
+    h2c: bool,
     guard: AdminGuard,
 }
 
@@ -150,20 +164,18 @@ impl Dialer {
     /// Dialer for `group`, loading its TLS files. It refuses the connections
     /// that lead to the admin API `guard` stands for.
     pub(crate) fn new(group: &UpstreamGroup, guard: AdminGuard) -> io::Result<Self> {
-        let tls = if group.uses_tls() {
-            let settings = group.tls.clone().unwrap_or_default();
-            Some(Tls {
-                config: Arc::new(client_config(&settings, group.h2c)?),
-                server_name: settings.server_name,
-            })
-        } else {
-            None
-        };
+        let tls = group
+            .tls
+            .as_ref()
+            .map(|settings| Tls::new(settings, group.h2c))
+            .transpose()?;
         Ok(Self {
             timeout: group.dial_timeout,
             read_timeout: group.read_timeout,
             write_timeout: group.write_timeout,
             tls,
+            https: OnceLock::new(),
+            h2c: group.h2c,
             guard,
         })
     }
@@ -173,13 +185,26 @@ impl Dialer {
         &self.guard
     }
 
-    /// True when connections are wrapped in TLS.
-    pub(crate) fn is_tls(&self) -> bool {
-        self.tls.is_some()
+    /// True when connections to `address` are wrapped in TLS: always with a
+    /// `tls` table, else when it is an `https://` address.
+    pub(crate) fn is_tls(&self, address: &str) -> bool {
+        self.tls.is_some() || address.starts_with("https://")
+    }
+
+    /// Connects to `target`, where the health of the backend at `address` is
+    /// checked, like [`Dialer::dial`]. The connection uses TLS when those to
+    /// the backend do, also if `target` has no scheme.
+    pub(crate) async fn dial_check(
+        &self,
+        target: &str,
+        address: &str,
+    ) -> io::Result<Timed<UpstreamStream>> {
+        let tls = self.is_tls(target) || self.is_tls(address);
+        self.dial_within_timeout(target, &[], tls).await
     }
 
     /// Connects to `address` (any backend address form) within `dial_timeout`,
-    /// including the TLS handshake when the pool uses TLS. The stream fails
+    /// including the TLS handshake when it uses TLS. The stream fails
     /// reads and writes that make no progress for `read_timeout` and
     /// `write_timeout`.
     pub(crate) async fn dial(&self, address: &str) -> io::Result<Timed<UpstreamStream>> {
@@ -193,13 +218,28 @@ impl Dialer {
         address: &str,
         preface: &[u8],
     ) -> io::Result<Timed<UpstreamStream>> {
-        let stream = tokio::time::timeout(self.timeout, self.connect(address, preface))
+        self.dial_within_timeout(address, preface, self.is_tls(address))
+            .await
+    }
+
+    async fn dial_within_timeout(
+        &self,
+        address: &str,
+        preface: &[u8],
+        tls: bool,
+    ) -> io::Result<Timed<UpstreamStream>> {
+        let stream = tokio::time::timeout(self.timeout, self.connect(address, preface, tls))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dial timeout"))??;
         Ok(Timed::new(stream, self.read_timeout, self.write_timeout))
     }
 
-    async fn connect(&self, address: &str, preface: &[u8]) -> io::Result<UpstreamStream> {
+    async fn connect(
+        &self,
+        address: &str,
+        preface: &[u8],
+        tls: bool,
+    ) -> io::Result<UpstreamStream> {
         let parsed = BackendAddress::parse(address)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
@@ -231,13 +271,19 @@ impl Dialer {
             raw.write_all(preface).await?;
         }
 
-        let Some(tls) = &self.tls else {
+        if !tls {
             return Ok(match raw {
                 Raw::Tcp(stream) => UpstreamStream::Tcp(stream),
                 #[cfg(unix)]
                 Raw::Unix(stream) => UpstreamStream::Unix(stream),
             });
-        };
+        }
+        let tls = self.tls.as_ref().unwrap_or_else(|| {
+            self.https.get_or_init(|| {
+                Tls::new(&UpstreamTls::default(), self.h2c)
+                    .expect("default TLS settings read no files")
+            })
+        });
 
         let name = tls
             .server_name

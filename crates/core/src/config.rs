@@ -3724,6 +3724,32 @@ impl UpstreamGroup {
         Ok(expanded)
     }
 
+    /// Checks what the group needs for backends that use TLS, in the
+    /// configuration or added to a live pool.
+    pub(crate) fn validate_https(&self) -> Result<(), String> {
+        let has_name = self
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.server_name.is_some());
+        if self
+            .dynamic
+            .as_ref()
+            .is_some_and(|dynamic| dynamic.a.is_some())
+            && !has_name
+        {
+            return Err(String::from(
+                "dynamic upstreams with TLS need tls.server_name, resolved addresses are IPs",
+            ));
+        }
+        // The TLS handshake of a pool offers one ALPN protocol.
+        if self.health.as_ref().is_some_and(|health| health.grpc) && !self.h2c {
+            return Err(String::from(
+                "health.grpc on TLS backends needs h2c = true, to negotiate HTTP/2",
+            ));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), String> {
         let backends = self.expanded_backends()?;
 
@@ -3751,17 +3777,9 @@ impl UpstreamGroup {
 
         if let Some(dynamic) = &self.dynamic {
             dynamic.validate()?;
-            let needs_name = dynamic.a.is_some() && self.uses_tls();
-            if needs_name
-                && self
-                    .tls
-                    .as_ref()
-                    .is_none_or(|tls| tls.server_name.is_none())
-            {
-                return Err(String::from(
-                    "dynamic upstreams with TLS need tls.server_name, resolved addresses are IPs",
-                ));
-            }
+        }
+        if self.uses_tls() {
+            self.validate_https()?;
         }
 
         if self.choose == 0 {
@@ -3854,12 +3872,6 @@ impl UpstreamGroup {
             if health.grpc && (health.uri.is_some() || health.body.is_some()) {
                 return Err(String::from(
                     "health.grpc cannot be combined with health.uri or health.body",
-                ));
-            }
-            // The TLS handshake of a pool offers one ALPN protocol.
-            if health.grpc && self.uses_tls() && !self.h2c {
-                return Err(String::from(
-                    "health.grpc on TLS backends needs h2c = true, to negotiate HTTP/2",
                 ));
             }
             if health.grpc_service.is_some() && !health.grpc {

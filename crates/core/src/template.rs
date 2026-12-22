@@ -97,6 +97,15 @@ impl Template {
         Ok(Self { parts })
     }
 
+    /// Returns true if the text depends on the path or the query of the
+    /// request, which the client chooses.
+    #[must_use]
+    pub fn uses_target(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, Part::Path | Part::Query | Part::Uri))
+    }
+
     /// Fills the placeholders from a request to `host` (with or without
     /// port) for `uri`. Response placeholders are left empty.
     #[must_use]

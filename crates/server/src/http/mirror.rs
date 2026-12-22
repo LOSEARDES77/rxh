@@ -123,7 +123,7 @@ async fn copy(group: &Group, mut request: Request<Body>, client: &Client) -> Res
 
     let started = Instant::now();
     let address = selection.upstream.address();
-    if group.dialer.is_tls() && !client.sets_host {
+    if group.dialer.is_tls(address) && !client.sets_host {
         proxy::set_backend_host(&mut request, address);
     }
     match group

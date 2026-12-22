@@ -10,6 +10,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use rxh_core::config::{Encoding, FileServer};
 use rxh_core::matcher::PathPattern;
+use rxh_core::path::{canonical_path, canonical_prefix};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -84,7 +85,9 @@ impl Files {
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
             return response;
         }
-        let Some(relative_path) = strip_mount_prefix(path, &mount_uri) else {
+        // The form in which the route matched the path.
+        let path = canonical_path(path);
+        let Some(relative_path) = strip_mount_prefix(&path, &canonical_prefix(&mount_uri)) else {
             return not_found_html(&mount_uri);
         };
         let relative_path = percent_decode(relative_path);

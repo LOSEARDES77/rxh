@@ -3013,6 +3013,13 @@ TLS is pool-wide: with this table an `http://` or `unix//` backend is dialed wit
 Layer 4 pools with this table also connect to the backends over TLS, and
 active health checks use TLS too.
 
+Without this table the scheme decides, however the backend got into the pool
+(configuration, `rxh upstream add`, DNS, a provider): every connection to an
+`https://` backend uses TLS with the defaults below, from `http` and `tcp`
+servers, mirrors and active health checks. That includes health checks sent
+elsewhere with `health.port` or `health.upstream`, and the `srv` members of a
+pool whose `backends` are `https://`.
+
 | Key | Default | Description |
 |---|---|---|
 | `server_name` | backend host | SNI name sent and checked against the certificate. |
@@ -3822,12 +3829,12 @@ match = [
 
 | Key | Description |
 |---|---|
-| `uri` | Path prefix. Default `"/"`. Combined (AND) with the matchers below. |
+| `uri` | Path prefix. Default `"/"`. Combined (AND) with the matchers below. See [How paths are compared](#how-paths-are-compared). |
 | `host` | Host name or list: exact (`"example.com"`) or leading wildcard (`"*.example.com"`, one or more labels, not `example.com` itself). Case insensitive, the port is ignored. Uses the `Host` header, or the `:authority` of HTTP/2. An internationalized name (`"bücher.example"`) matches its ASCII form (`xn--bcher-kva.example`), which clients send. |
-| `path` | Pattern or list; any may match. Exact (`"/health"`), prefix (`"/api/*"`), suffix (`"*.php"`) or with `*` in the middle (`"/user/*/profile"`). Must start with `/` or `*`. `*` matches any run of characters, `/` included. Case sensitive. |
+| `path` | Pattern or list; any may match. Exact (`"/health"`), prefix (`"/api/*"`), suffix (`"*.php"`) or with `*` in the middle (`"/user/*/profile"`). Must start with `/` or `*`. `*` matches any run of characters, `/` included. Case sensitive. See [How paths are compared](#how-paths-are-compared). |
 | `method` | Method or list, case insensitive. |
 | `header` | `{ name = "value" }`: the header must have this exact value (one of its values); `"*"` only requires the header. |
-| `query` | `{ key = "value" }`: same for query parameters (not percent decoded); `"*"` only requires the key. |
+| `query` | `{ key = "value" }`: same for query parameters; `"*"` only requires the key. Names and values are compared decoded, on both sides: `%XX`, and `+` for a space. Write a literal `+` as `%2B`. |
 | `remote_ip` | List of CIDR ranges the directly connected peer must belong to. |
 | `response_header_timeout` | Replaces the [`response_header_timeout`](#upstreamname-load-balancing-pools) of the pool for the requests of this route, like `"2s"`. Entries with `forward` on `http` servers only. |
 | `ip_allow`, `ip_deny` | Client IP lists of this route, on top of the server's; a request the route matches but its lists reject gets `403`, see [IP allow and deny lists](#ip-allow-and-deny-lists). |
@@ -3866,6 +3873,46 @@ match = [
     { forward = "@web" },
 ]
 ```
+
+### How paths are compared
+
+A rule for `/admin` has to hold for every spelling a backend takes for
+`/admin`. `uri` and `path` are compared with a normalized copy of the request
+path, and are normalized themselves:
+
+- `%XX` escapes are decoded once (`/%61dmin` is `/admin`). Characters that
+  cannot be written in a path keep one escaped form, so `"/my files"` and
+  `"/my%20files"` are the same rule.
+- Repeated slashes are merged (`//admin`), and `.` and `..` segments are
+  resolved (`/./admin`), encoded or not.
+
+Backends still get the path as the client wrote it, and so do the access log
+and the `{path}` and `{uri}` placeholders. `serve` looks files up with the
+normalized path.
+
+An encoded slash (`%2F`) is data to some backends and a separator to others,
+and the same goes for backslashes and for `..` segments that a backend does
+not resolve. rxh does not guess: it finds the route for each of these
+readings, and when they do not all lead to the same one, the request gets
+`400`. With `ip_deny` on `/admin` and another route for `/`:
+
+| Request path | Answer |
+|---|---|
+| `/%61dmin`, `//admin`, `/./admin` | Route of `/admin`: `403`. |
+| `/x/../admin`, `/x%2F..%2Fadmin`, `/admin/../public` | `400`: either route could be meant. |
+| `/@scope%2Fpackage`, `/a/../b` | Route of `/`: every reading leads there. |
+
+To give paths with an encoded slash a route of their own, write it in the
+pattern (`path = "/@scope%2F*"`) or put the `*` before it (`"/@scope*"`); a
+`"/@scope/*"` next to a route for `/` makes `/@scope%2Fpackage` ambiguous.
+
+A path with a `..` segment also gets `400` on routes with `forward_auth`,
+which could authorize another resource than the one the backend serves, and
+when it would end up in the path built by a `rewrite`.
+
+Path parameters (`/admin;x=1`) and the case of letters are not normalized:
+for a backend that ignores them, write rules that cover both (`"/admin*"`),
+or allow what is public instead of denying what is not.
 
 ### IP allow and deny lists
 
@@ -4094,7 +4141,7 @@ sends a `GET` without a body to `url` with the headers of the request
 | `X-Forwarded-Method` | Method of the request. |
 | `X-Forwarded-Proto` | `https` or `http`. |
 | `X-Forwarded-Host` | Host the client asked for. |
-| `X-Forwarded-Uri` | Path and query of the request, before `rewrite`. |
+| `X-Forwarded-Uri` | Path and query of the request, before `rewrite`. The path is [normalized](#how-paths-are-compared), so `/%61dmin` arrives as `/admin`; an encoded slash stays `%2F`. |
 | `X-Forwarded-For` | Client IP. |
 
 `X-Forwarded-For`, `-Proto` and `-Host` sent by the client are only kept
@@ -4272,7 +4319,8 @@ match = [
   (on a `serve` route with a `uri` prefix, the rewritten path must still
   start with it). Access logs keep the method and URI the client sent. A request
   whose rewrite is not a valid URI (only a malformed `Host` with `{host}`
-  can cause it) gets `400`.
+  can cause it) gets `400`, and so does one that puts a `..` segment in the
+  rewritten path: `/public{path}` never leads out of `/public`.
 - `redirect` answers with an empty body and `Location` set to the rendered
   target, which may be absolute or a path. `status` is `302` by default;
   `301`, `303`, `307` and `308` are accepted. `rewrite` and `request.method`
@@ -4317,7 +4365,8 @@ handle_response = [
 - `rewrite` and `redirect` take the request placeholders (`{host}`,
   `{path}`, `{query}`, `{uri}`) plus `{status}`, the upstream status code,
   and `{header.NAME}`, the first value of an upstream response header
-  (empty when missing).
+  (empty when missing). A `rewrite` with `{path}`, `{query}` or `{uri}` that
+  ends up with a `..` segment is answered `404`.
 - Matching uses the response as the backend sent it, before
   `response.headers` rules. Responses kept by `replace_status` and
   `copy_response` then go through those rules, `cache` and `encode` as
