@@ -16,10 +16,11 @@
 //! `[kubernetes]` is listed by the `kubernetes` module with the same client.
 //!
 //! Catalogs are listed every `refresh`. While one cannot be reached nothing
-//! is sent, so the instances last listed stay routed.
+//! is sent, so the instances last listed stay routed. An entry that makes no
+//! sense is left out and reported, without holding back the others.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::net::{IpAddr, SocketAddr};
 
 use bytes::Bytes;
@@ -28,7 +29,8 @@ use hyper::{Method, Request, header};
 use rxh_core::address::BackendAddress;
 use rxh_core::config::{Catalog, CatalogKind};
 use serde::Deserialize;
-use serde_json::json;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use crate::docker::{self, Container, Provider, Updates};
 use crate::kubernetes;
@@ -209,6 +211,34 @@ fn instance(
     }
 }
 
+/// The instances in `body`, a JSON array whose entries `build` turns into
+/// instances. An entry that is not a `T` is reported under the text at the
+/// JSON pointer `name`, or its position.
+fn instances<T: DeserializeOwned>(
+    kind: CatalogKind,
+    body: &[u8],
+    name: &str,
+    build: impl Fn(T) -> Container,
+) -> Result<Vec<Container>, String> {
+    let entries: Vec<Value> =
+        serde_json::from_slice(body).map_err(|err| format!("instance list: {err}"))?;
+    let entries = entries.into_iter().enumerate().map(|(index, entry)| {
+        let name = match entry.pointer(name).and_then(Value::as_str) {
+            Some(name) => name.to_owned(),
+            None => format!("number {index}"),
+        };
+        serde_json::from_value(entry).map_or_else(|err| rejected(kind, name, &err), &build)
+    });
+    Ok(entries.collect())
+}
+
+/// An instance that is left out, reported as `name` with `reason`.
+fn rejected(kind: CatalogKind, name: String, reason: &impl fmt::Display) -> Container {
+    let mut container = instance(kind, name.clone(), name, BTreeMap::new(), "", 0);
+    container.rejected = Some(format!("its entry is not valid: {reason}"));
+    container
+}
+
 /// Names of the services tagged `rxh.enable=true` in the body of Consul's
 /// `GET /v1/catalog/services`.
 fn parse_consul_services(body: &[u8]) -> Result<Vec<String>, String> {
@@ -250,11 +280,11 @@ struct ConsulService {
 
 /// Body of Consul's `GET /v1/health/service/NAME?passing=1`.
 fn parse_consul_instances(body: &[u8]) -> Result<Vec<Container>, String> {
-    let entries: Vec<ConsulEntry> =
-        serde_json::from_slice(body).map_err(|err| format!("instance list: {err}"))?;
-    Ok(entries
-        .into_iter()
-        .map(|entry| {
+    instances(
+        CatalogKind::Consul,
+        body,
+        "/Service/ID",
+        |entry: ConsulEntry| {
             let service = entry.service;
             // An empty service address means the address of the node.
             let address = if service.address.is_empty() {
@@ -270,8 +300,8 @@ fn parse_consul_instances(body: &[u8]) -> Result<Vec<Container>, String> {
                 address,
                 service.port,
             )
-        })
-        .collect())
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -320,11 +350,11 @@ fn parse_nomad_services(body: &[u8]) -> Result<Vec<(String, String)>, String> {
 
 /// Body of Nomad's `GET /v1/service/NAME`.
 fn parse_nomad_instances(body: &[u8]) -> Result<Vec<Container>, String> {
-    let registrations: Vec<NomadRegistration> =
-        serde_json::from_slice(body).map_err(|err| format!("instance list: {err}"))?;
-    Ok(registrations
-        .into_iter()
-        .map(|registration| {
+    instances(
+        CatalogKind::Nomad,
+        body,
+        "/ServiceName",
+        |registration: NomadRegistration| {
             let allocation: String = registration.alloc_id.chars().take(8).collect();
             // Neither name can have a dot, so no two services get one pool.
             let service = match registration.namespace.as_str() {
@@ -339,8 +369,8 @@ fn parse_nomad_instances(body: &[u8]) -> Result<Vec<Container>, String> {
                 &registration.address,
                 registration.port,
             )
-        })
-        .collect())
+        },
+    )
 }
 
 /// Body of an etcd `POST /v3/kv/range` for every key under `prefix`, which
@@ -383,17 +413,17 @@ fn parse_etcd(body: &[u8], prefix: &str) -> Result<Vec<Container>, String> {
     use base64::Engine;
 
     let engine = base64::engine::general_purpose::STANDARD;
-    let decode = |text: &str| -> Result<String, String> {
-        let bytes = engine
-            .decode(text)
-            .map_err(|err| format!("key range: {err}"))?;
-        String::from_utf8(bytes).map_err(|err| format!("key range: {err}"))
-    };
     let range: EtcdRange =
         serde_json::from_slice(body).map_err(|err| format!("key range: {err}"))?;
     let mut instances: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
+    // Instances with an option that is not text. They are left out whole: the
+    // option could be the one that limits who sees them.
+    let mut invalid: BTreeMap<(String, String), String> = BTreeMap::new();
     for pair in range.kvs {
-        let key = decode(&pair.key)?;
+        let key = engine
+            .decode(&pair.key)
+            .map_err(|err| format!("key range: {err}"))?;
+        let key = String::from_utf8_lossy(&key);
         let Some(path) = key.strip_prefix(prefix) else {
             continue;
         };
@@ -403,13 +433,29 @@ fn parse_etcd(body: &[u8], prefix: &str) -> Result<Vec<Container>, String> {
         else {
             continue;
         };
-        instances
-            .entry((service.to_owned(), name.to_owned()))
-            .or_default()
-            .insert(option.to_owned(), decode(&pair.value)?.trim().to_owned());
+        let id = (service.to_owned(), name.to_owned());
+        if key.contains(char::REPLACEMENT_CHARACTER) {
+            invalid.insert(id, format!("the key {key} is not UTF-8"));
+            continue;
+        }
+        let value = engine.decode(&pair.value).map_err(|err| err.to_string());
+        match value.and_then(|value| String::from_utf8(value).map_err(|err| err.to_string())) {
+            Ok(value) => {
+                let options = instances.entry(id).or_default();
+                options.insert(option.to_owned(), value.trim().to_owned());
+            }
+            Err(reason) => {
+                invalid.insert(id, format!("{option}: {reason}"));
+            }
+        }
     }
+    instances.retain(|id, _| !invalid.contains_key(id));
 
     let mut containers: Vec<Container> = Vec::new();
+    for ((service, name), reason) in invalid {
+        let name = format!("{service}/{name}");
+        containers.push(rejected(CatalogKind::Etcd, name, &reason));
+    }
     for ((service, name), options) in instances {
         let mut labels: BTreeMap<String, String> = BTreeMap::new();
         labels.insert(String::from("rxh.enable"), String::from("true"));
@@ -590,6 +636,63 @@ mod tests {
         // An empty range has no `kvs`.
         assert!(parse_etcd(b"{\"header\":{}}", "rxh/").unwrap().is_empty());
         assert!(parse_etcd(b"{\"kvs\":[{\"key\":\"!\"}]}", "rxh/").is_err());
+    }
+
+    #[test]
+    fn a_bad_entry_does_not_hold_back_the_others() {
+        use base64::Engine;
+
+        let consul = br#"[
+          {"Node":{"Node":"n1","Address":"10.0.0.1"},"Service":{"ID":"web-1","Service":"web",
+            "Tags":["rxh.enable=true","rxh.http.host=app.test"],"Port":70000}},
+          {"Node":{"Node":"n1","Address":"10.0.0.1"},"Service":{"ID":"web-2","Service":"web",
+            "Tags":["rxh.enable=true","rxh.http.host=app.test"],"Port":80}},
+          {"Node":null}]"#;
+        let nomad = br#"[
+          {"ServiceName":"api","AllocID":"1","Tags":["rxh.enable=true"],"Port":-1},
+          {"ServiceName":"web","AllocID":"2","Address":"10.0.0.1","Port":80,
+           "Tags":["rxh.enable=true","rxh.http.host=app.test"]}]"#;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let pair = |key: &[u8], value: &[u8]| json!({ "key": engine.encode(key), "value": engine.encode(value) });
+        let etcd = json!({ "kvs": [
+            pair(b"rxh/web/a/address", b"10.0.0.1:80"),
+            pair(b"rxh/web/a/http.host", b"app.test"),
+            pair(b"rxh/web/b/address", b"10.0.0.2:80"),
+            pair(b"rxh/web/b/http.host", b"app.test"),
+            // It could have been `false`.
+            pair(b"rxh/web/b/enable", b"\xff"),
+            pair(b"rxh/web/c\xff/address", b"10.0.0.3:80"),
+        ]})
+        .to_string();
+        let cases = [
+            (
+                "[consul]\n",
+                parse_consul_instances(consul).unwrap(),
+                vec!["ignored instance number 2:", "ignored instance web-1:"],
+            ),
+            (
+                "[nomad]\n",
+                parse_nomad_instances(nomad).unwrap(),
+                vec!["ignored instance api:"],
+            ),
+            (
+                "[etcd]\n",
+                parse_etcd(etcd.as_bytes(), "rxh/").unwrap(),
+                vec![
+                    "ignored instance web/b: its entry is not valid: enable:",
+                    "web/c\u{fffd}:",
+                ],
+            ),
+        ];
+        for (section, instances, expected) in cases {
+            let config = Config::from_toml(section).unwrap();
+            let (servers, ignored) = members(&config, &instances);
+            assert_eq!(servers.len(), 1, "{section}: {servers:?}");
+            assert_eq!(ignored.len(), expected.len(), "{section}: {ignored:?}");
+            for (reason, expected) in ignored.iter().zip(expected) {
+                assert!(reason.contains(expected), "{section}: {expected}: {reason}");
+            }
+        }
     }
 
     #[test]

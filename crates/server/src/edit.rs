@@ -6,10 +6,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use rxh_core::address;
 use rxh_core::config::{Config, Policy};
+use rxh_core::toml_error;
 use serde::{Deserialize, Serialize};
 use toml_edit::{
-    Array, ArrayOfTables, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value, value,
+    Array, ArrayOfTables, DocumentMut, InlineTable, Item, RawString, Table, TableLike, TomlError,
+    Value, value,
 };
 
 /// New pool definition.
@@ -55,6 +58,9 @@ pub struct ServiceSpec {
 /// A configuration file loaded for editing.
 pub struct ConfigFile {
     path: PathBuf,
+    /// The file `path` led to when it was opened, links followed: the one
+    /// that is written.
+    target: PathBuf,
     document: DocumentMut,
     /// Text on disk when opened, `None` if the file did not exist.
     original: Option<String>,
@@ -63,18 +69,16 @@ pub struct ConfigFile {
 impl ConfigFile {
     /// Loads `path`. A missing file starts as an empty document.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let original = match fs::read_to_string(path) {
+        let target = link_target(path)?;
+        let original = match fs::read_to_string(&target) {
             Ok(text) => Some(text),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(format!("{}: {err}", path.display())),
         };
-        let document = original
-            .as_deref()
-            .unwrap_or_default()
-            .parse()
-            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let document = parse(path, original.as_deref().unwrap_or_default())?;
         Ok(Self {
             path: path.to_owned(),
+            target,
             document,
             original,
         })
@@ -84,6 +88,7 @@ impl ConfigFile {
     fn from_text(text: &str) -> Self {
         Self {
             path: PathBuf::from("test.toml"),
+            target: PathBuf::from("test.toml"),
             document: text.parse().expect("valid TOML"),
             original: Some(text.to_owned()),
         }
@@ -117,9 +122,7 @@ impl ConfigFile {
     /// Replaces the whole document with `text`. On a parse error the document
     /// is left unchanged and the error names the file.
     pub fn set_text(&mut self, text: &str) -> Result<(), String> {
-        self.document = text
-            .parse()
-            .map_err(|err| format!("{}: {err}", self.path.display()))?;
+        self.document = parse(&self.path, text)?;
         Ok(())
     }
 
@@ -348,6 +351,15 @@ impl ConfigFile {
     }
 }
 
+/// `text`, of the file at `path`. The error names both the file and the
+/// place, and never quotes the text: it can hold secrets.
+pub(crate) fn parse(path: &Path, text: &str) -> Result<DocumentMut, String> {
+    text.parse().map_err(|err: TomlError| {
+        let reason = toml_error::describe(text, err.span(), err.message());
+        format!("{}: {reason}", path.display())
+    })
+}
+
 /// Why [`try_save_all`] did not save.
 #[derive(Debug)]
 #[must_use]
@@ -388,11 +400,21 @@ pub fn try_save_all(files: &[&ConfigFile], main: &Path) -> Result<Config, SaveEr
         })
         .collect();
 
+    // The text was read from one file and must not replace another.
+    for file in files {
+        if link_target(&file.path).as_ref() != Ok(&file.target) {
+            return Err(SaveError::Io(format!(
+                "{} points to another file since it was read, nothing was changed: try again",
+                file.path.display()
+            )));
+        }
+    }
+
     // Files before this index were replaced and are the ones to put back.
     let mut written: usize = 0;
     let mut unwritable: Option<String> = None;
     for file in files {
-        if let Err(err) = write_atomically(&file.path, &file.document.to_string()) {
+        if let Err(err) = write_atomically(&file.target, &file.document.to_string()) {
             unwritable = Some(format!(
                 "the configuration file {} cannot be written, nothing was changed: {err}",
                 file.path.display()
@@ -444,8 +466,8 @@ pub fn restore(files: &[&ConfigFile]) -> Result<(), String> {
     let mut failures: Vec<String> = Vec::new();
     for file in files {
         let restored = match &file.original {
-            Some(text) => write_atomically(&file.path, text),
-            None => match fs::remove_file(&file.path) {
+            Some(text) => write_atomically(&file.target, text),
+            None => match fs::remove_file(&file.target) {
                 Err(err) if err.kind() != io::ErrorKind::NotFound => {
                     Err(format!("{}: {err}", file.path.display()))
                 }
@@ -463,13 +485,22 @@ pub fn restore(files: &[&ConfigFile]) -> Result<(), String> {
     }
 }
 
+/// The file `path` leads to, `path` itself when nothing is there. Fails for
+/// a link to nothing: a file renamed to `path` would replace the link.
+fn link_target(path: &Path) -> Result<PathBuf, String> {
+    match fs::canonicalize(path) {
+        Ok(target) => Ok(target),
+        Err(_) if !path.is_symlink() => Ok(path.to_owned()),
+        Err(err) => Err(format!("the link {}: {err}", path.display())),
+    }
+}
+
 /// Replaces `path` with `text` through a temporary file and a rename, so a
 /// reader sees the old text or the new one. The text is on disk before the
 /// rename: a power loss cannot leave an empty file under the name.
 pub(crate) fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     // A link stays a link: the file it points to is the one replaced.
-    let resolved = fs::canonicalize(path);
-    let path = resolved.as_deref().unwrap_or(path);
+    let path = &link_target(path)?;
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory).map_err(|err| format!("{}: {err}", directory.display()))?;
     }
@@ -582,11 +613,14 @@ fn service_matches(server: &Table, service: &str) -> bool {
     if server.get("name").and_then(Item::as_str) == Some(service) {
         return true;
     }
+    // `:8080` and `0.0.0.0:8080` are the same address.
+    let wanted = address::parse_listen(service).ok();
+    let is_service = |listen: &str| {
+        listen == service || (wanted.is_some() && address::parse_listen(listen).ok() == wanted)
+    };
     match server.get("listen").and_then(Item::as_value) {
-        Some(Value::String(listen)) => listen.value() == service,
-        Some(Value::Array(listen)) => listen
-            .iter()
-            .any(|address| address.as_str() == Some(service)),
+        Some(Value::String(listen)) => is_service(listen.value()),
+        Some(Value::Array(listen)) => listen.iter().filter_map(Value::as_str).any(is_service),
         _ => false,
     }
 }
@@ -955,6 +989,21 @@ forward = "@api"
     }
 
     #[test]
+    fn a_service_is_found_by_any_spelling_of_its_address() {
+        let service = |listen: &str| format!("[[server]]\nlisten = {listen}\nserve = \"/srv\"\n");
+        for (listen, wanted) in [
+            ("\":8080\"", "0.0.0.0:8080"),
+            ("[\"127.0.0.1:1\", \"0.0.0.0:8080\"]", ":8080"),
+            ("\":8080\"", ":8080"),
+        ] {
+            let mut file = ConfigFile::from_text(&service(listen));
+            assert_eq!(file.remove_service(wanted), Ok(1), "{listen} {wanted}");
+        }
+        let mut file = ConfigFile::from_text(&service("\":8080\""));
+        assert!(file.remove_service("127.0.0.1:8080").is_err());
+    }
+
+    #[test]
     fn empty_file_gets_tables_created() {
         let mut file = ConfigFile::from_text("");
         file.add_pool(
@@ -1032,6 +1081,39 @@ forward = "@api"
         let new = dir.path().join("new.toml");
         write_atomically(&new, "a = 1").unwrap();
         assert_eq!(mode(&new), 0o600, "a new file is private");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_moves_between_reading_and_saving_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (v1, v2) = (dir.path().join("v1.toml"), dir.path().join("v2.toml"));
+        fs::write(&v1, BASE).unwrap();
+        fs::write(&v2, "# v2\n").unwrap();
+        let main = dir.path().join("rxh.toml");
+        let point_to = |name: &str| {
+            let _ = fs::remove_file(&main);
+            std::os::unix::fs::symlink(name, &main).unwrap();
+        };
+        point_to("v1.toml");
+        let mut file = ConfigFile::open(&main).unwrap();
+        file.add_backend("api", "127.0.0.1:8081", 1).unwrap();
+
+        point_to("v2.toml");
+        let err = save_all(&[&file], &main).unwrap_err();
+        assert!(err.contains("points to another file"), "{err}");
+        // Nor does putting the old text back touch the new file.
+        fs::write(&v1, "broken").unwrap();
+        restore(&[&file]).unwrap();
+        assert_eq!(fs::read_to_string(&v1).unwrap(), BASE);
+        assert_eq!(fs::read_to_string(&v2).unwrap(), "# v2\n");
+
+        // A link to nothing is not replaced by a file.
+        point_to("missing.toml");
+        let err = ConfigFile::open(&main).err().expect("a dangling link");
+        assert!(err.contains("the link "), "{err}");
+        write_atomically(&main, "").unwrap_err();
+        assert!(main.is_symlink());
     }
 
     #[cfg(unix)]

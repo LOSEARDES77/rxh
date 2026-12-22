@@ -398,7 +398,7 @@ in this order:
       backend comes back on every reload, and Prometheus counters restart. Check
       the circuit breaker and active health too. Carry them over for unchanged
       members.
-- [ ] **T32. `rxh status | head` panics.** `[run]` `failed printing to stdout:
+- [x] **T32. `rxh status | head` panics.** `[run]` `failed printing to stdout:
       Broken pipe`. Affects every command that prints. Handle `EPIPE` in one place
       and exit quietly.
 - [x] **T33. The backend's HTTP version leaks to the client.** `[run]` A backend
@@ -427,7 +427,7 @@ in this order:
   - [ ] `[run]` `:106` `health` without `uri` on a UDP pool tries TCP and takes the
         service down. Reject it in validation, or require `port`.
   - [ ] `[run]` `:177` A relative `Location` fails with `follow_redirects`.
-- [ ] **T40. `rxh validate` accepts configurations that cannot work.** `[run]` All
+- [x] **T40. `rxh validate` accepts configurations that cannot work.** `[run]` All
       of these say `OK`:
   - errors: certificate or key file missing, `uri = "api"` without `/` (never
     matches), health `uri` without `/`, `serve` directory missing;
@@ -437,7 +437,7 @@ in this order:
     `cache = { ttl_seconds = 30 }` without `enabled`, `passive` without
     `fail_duration`, health `timeout` above `interval`.
   - Checking files must be possible to skip, for CI on another machine.
-- [ ] **T41. `listen` errors say nothing useful.** `[run]` `listen = "8080"`,
+- [x] **T41. `listen` errors say nothing useful.** `[run]` `listen = "8080"`,
       `":8080"` and `"localhost:8080"` give `data did not match any variant of
       untagged enum OneOrMany`. Fix `one_or_many` (`core/src/config.rs:5697`) for
       every key that uses it. Accept `:8080` as all addresses, also in `--listen`,
@@ -469,20 +469,20 @@ in this order:
 - [x] **T48. A hung HTTP/2 connection is reused forever.** `[audit]`
       `transport.rs:182`. 15 requests in a row got `504` though a new connection
       worked. Use HTTP/2 keep-alive pings, or drop it after a timeout.
-- [ ] **T49. One bad catalog entry freezes the catalog.** `[audit]`, Nomad `[code]`.
+- [x] **T49. One bad catalog entry freezes the catalog.** `[audit]`, Nomad `[code]`.
       `catalog.rs:371`, `:128`, `:142`. Skip and report that entry.
-- [ ] **T50. A silent Docker API is not noticed.** `[audit]` `docker.rs:928`. Add a
+- [x] **T50. A silent Docker API is not noticed.** `[audit]` `docker.rs:928`. Add a
       timeout and list again every 30 to 60s.
-- [ ] **T51. The API writes the wrong file after a symlink change.** `[audit]`
+- [x] **T51. The API writes the wrong file after a symlink change.** `[audit]`
       `daemon.rs:468` resolves the path once. After pointing `rxh.toml` to `v2` and
       reloading, saves go to `v1` and answer `saved: true`.
-- [ ] **T52. `rxh stop` fails when the file has a syntax error.** `[audit]`
+- [x] **T52. `rxh stop` fails when the file has a syntax error.** `[audit]`
       `commands.rs:74`. Fall back to the PID file, and mention `--admin`.
-- [ ] **T53. The CLI cannot use a remote HTTPS admin API.** `[audit]` `client.rs`
+- [x] **T53. The CLI cannot use a remote HTTPS admin API.** `[audit]` `client.rs`
       always speaks plain HTTP, so it sends the token in clear text and then
       prints `unknown error (308)`. Support `--admin https://host:port` with a CA
       option, and never send the token unencrypted to another machine.
-- [ ] **T54. TOML errors show secrets.** `[audit]` The source line, with the token,
+- [x] **T54. TOML errors show secrets.** `[audit]` The source line, with the token,
       goes to the log and to the answer of `POST /reload` (`admin.rs:1304`,
       `daemon.rs:752`). Use `without_source` in `Daemon::reload`.
 

@@ -11,6 +11,7 @@ pub mod config;
 pub mod country;
 pub mod deprecation;
 pub mod duration;
+pub mod lint;
 pub mod matcher;
 pub mod net;
 pub mod path;
@@ -19,6 +20,7 @@ pub mod pool;
 pub mod size;
 pub mod status;
 pub mod template;
+pub mod toml_error;
 
 mod random;
 

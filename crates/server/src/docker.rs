@@ -82,6 +82,11 @@ pub(crate) type Updates = mpsc::Sender<(Provider, Option<Vec<Container>>)>;
 /// Wait before connecting again to a Docker daemon that failed.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// Longest time without an event before the containers are listed again. An
+/// engine that hangs keeps its connections open and sends nothing, and an
+/// event can be lost on the way.
+const RELIST: Duration = Duration::from_secs(30);
+
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_LIST_BODY: usize = 16 * 1024 * 1024;
@@ -945,7 +950,7 @@ struct Actor {
 
 /// Sends the routable containers of the engine `settings` point at to
 /// `updates`: once after connecting, then after every container that starts
-/// or dies, or every `refresh` for Swarm. While the engine cannot be reached
+/// or dies and every [`RELIST`] without one, or every `refresh` for Swarm. While the engine cannot be reached
 /// no container is sent, so the last ones stay routed, and the connection is
 /// retried forever.
 pub(crate) async fn watch(settings: Docker, updates: Updates) {
@@ -954,7 +959,7 @@ pub(crate) async fn watch(settings: Docker, updates: Updates) {
     loop {
         let outcome = match settings.provider {
             ContainerProvider::Swarm => poll_swarm(endpoint, settings.refresh, &updates).await,
-            provider => follow(endpoint, provider, &updates).await,
+            provider => follow(endpoint, provider, RELIST, &updates).await,
         };
         match outcome {
             Ok(()) => return,
@@ -993,11 +998,14 @@ async fn poll_swarm(endpoint: &str, refresh: Duration, updates: &Updates) -> Res
 async fn follow(
     endpoint: &str,
     provider: ContainerProvider,
+    relist: Duration,
     updates: &Updates,
 ) -> Result<(), String> {
     // Subscribed before listing, so a container that starts in between is
     // listed again instead of missed.
-    let mut events = send(endpoint, docker_request(EVENTS)).await?.into_body();
+    let events = tokio::time::timeout(LIST_TIMEOUT, send(endpoint, docker_request(EVENTS)));
+    let events = events.await.map_err(|_| "event stream: timeout")?;
+    let mut events = events?.into_body();
     let mut buffered: Vec<u8> = Vec::new();
     // Docker can announce a death while it still lists the container as
     // running: those are left out until they start again.
@@ -1014,7 +1022,14 @@ async fn follow(
             return Ok(());
         }
 
-        let line = next_line(&mut events, &mut buffered).await?;
+        let next = next_line(&mut events, &mut buffered);
+        let Ok(line) = tokio::time::timeout(relist, next).await else {
+            // The engine had time to take the dead ones off its list; one
+            // still there may have started without its event arriving.
+            dead.clear();
+            continue;
+        };
+        let line = line?;
         let event: Event =
             serde_json::from_slice(&line).map_err(|err| format!("event stream: {err}"))?;
         if event.action == "die" {
@@ -1120,6 +1135,70 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine that answers the first `answered` connections: the event
+    /// stream without any event, and lists without containers. Later ones
+    /// stay open without an answer.
+    async fn quiet_engine(answered: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open: Vec<TcpStream> = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if open.len() < answered {
+                    let mut request = [0_u8; 1024];
+                    let read = stream.read(&mut request).await.unwrap();
+                    let answer: &[u8] = if request[..read].starts_with(b"GET /events") {
+                        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]"
+                    };
+                    stream.write_all(answer).await.unwrap();
+                }
+                open.push(stream);
+            }
+        });
+        endpoint
+    }
+
+    #[tokio::test]
+    async fn containers_are_listed_again_without_events() {
+        let endpoint = quiet_engine(usize::MAX).await;
+        let (updates, mut received) = mpsc::channel(1);
+        let relist = Duration::from_millis(50);
+        let provider = ContainerProvider::Docker;
+        let follower =
+            tokio::spawn(async move { follow(&endpoint, provider, relist, &updates).await });
+        for _ in 0..3 {
+            let update = tokio::time::timeout(Duration::from_secs(20), received.recv()).await;
+            assert!(update.expect("listed again").is_some());
+        }
+        drop(received);
+        assert_eq!(follower.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_goes_silent_is_an_error() {
+        // The list hangs, or already the event stream.
+        let outcome = async |answered: usize| {
+            let endpoint = quiet_engine(answered).await;
+            let (updates, _received) = mpsc::channel(4);
+            let relist = Duration::from_millis(50);
+            let followed = follow(&endpoint, ContainerProvider::Docker, relist, &updates);
+            let outcome = tokio::time::timeout(3 * LIST_TIMEOUT, followed).await;
+            outcome.expect("noticed").expect_err("silent")
+        };
+        assert_eq!(
+            tokio::join!(outcome(2), outcome(0)),
+            (
+                String::from("container list: timeout"),
+                String::from("event stream: timeout")
+            )
+        );
+    }
 
     fn container(name: &str, address: &str, ports: &[u16], labels: &[(&str, &str)]) -> Container {
         let mut labels: BTreeMap<String, String> = labels

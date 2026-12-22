@@ -4,6 +4,13 @@
 
 ### Added
 
+- `rxh --admin https://host[:port]` drives a daemon on another machine, with
+  `--admin-ca FILE` (`RXH_ADMIN_CA`) for a private authority.
+- `rxh validate` reports missing certificates and directories, paths that never
+  match, hidden routes, unused and empty pools and settings without effect.
+  `--skip-files` leaves the files out.
+- `listen = ":8080"` means every IPv4 address, in all `listen` keys and CLI
+  options.
 - Header rules take placeholders: `{client_ip}`, `{remote_ip}`, `{host}`,
   `{path}`, `{query}`, `{uri}`, `{scheme}` and `{request_id}` in the values of
   `set` and `add`, for requests and responses. `rxh adapt` translates the ones
@@ -112,6 +119,9 @@
 
 ### Changed
 
+- `rxh validate` fails on files with a part that can never work, which it
+  accepted before. The daemon still loads them.
+- The CLI refuses to send a token to another machine without encryption.
 - An unknown `{name}` in the value of a header rule is a configuration error; it
   was sent as text. Write `{{name}}` for the literal text.
 - Access lines are written when the response ends: `duration_ms` and
@@ -206,6 +216,14 @@
 
 ### Fixed
 
+- The admin API saves the file a symbolic link points to now, not the one it
+  pointed to when the daemon started.
+- `rxh stop` works with a broken configuration file, through the PID file.
+- The CLI no longer panics when nobody reads its output (`rxh status | head`).
+- One invalid entry no longer freezes the routes of a whole Consul, etcd or
+  Nomad catalog: it is left out and reported.
+- A Docker API that hangs is noticed, and containers are listed again after 30
+  seconds without an event.
 - Trailers of a response reach HTTP/1.1 clients that send `TE: trailers`.
 - With `Expect: 100-continue`, an HTTP/1.1 backend decides whether the client
   sends the body, and a backend that rejects the request never gets it.
@@ -304,6 +322,8 @@
 
 ### Security
 
+- Errors about TOML files no longer quote the line or the value, which could be
+  a token or a password, in the log, the CLI and the admin API.
 - A user without the `admin` role can no longer send the masked secrets of a host
   (health check headers, cookie secrets) to another backend, port or path, or
   over weaker TLS: `403`.

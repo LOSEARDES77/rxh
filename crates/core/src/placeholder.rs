@@ -101,7 +101,8 @@ where
         let tail = &rest[start..];
         let end = tail
             .find('}')
-            .ok_or_else(|| format!("placeholder in {value:?} has no closing }}"))?;
+            // The value is not told: it can be a secret.
+            .ok_or("a {env.NAME} or {file.PATH} placeholder has no closing }")?;
         let placeholder = &tail[..=end];
         let lookup = if let Some(name) = tail[..end].strip_prefix("{env.") {
             let valid = !name.is_empty()

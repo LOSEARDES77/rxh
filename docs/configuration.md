@@ -1,9 +1,8 @@
 # Configuration reference
 
 RXH reads one TOML file (`rxh.toml` by default, `-c` or `RXH_CONFIG` to
-change it). `rxh validate` checks a file without starting anything and
-warns about deprecated keys (see [Configuration migration](migration.md)),
-and [`examples/full.toml`](../examples/full.toml) shows every option at
+change it). `rxh validate` checks a file without starting anything (see
+[Checking a file](#checking-a-file)), and [`examples/full.toml`](../examples/full.toml) shows every option at
 once. Step by step guides per use case are listed on the
 [documentation home](README.md).
 
@@ -11,6 +10,34 @@ Durations are strings like `250ms`, `5s`, `1m30s` or `2h` (units `ns`, `us`,
 `ms`, `s`, `m`, `h`, `d`), or plain integers meaning seconds. Durations
 longer than 100 years (`36500d`) are read as 100 years. Unknown keys are
 errors, so typos do not go unnoticed.
+
+## Checking a file
+
+`rxh validate -c rxh.toml` loads the file and what it includes as the daemon
+does, then looks for what the daemon would accept without doing what the
+file says. An error makes the command fail; a warning does not.
+
+| Result | Reported |
+|---|---|
+| error | Everything the daemon refuses to load. |
+| error | A certificate, key or CA file that does not exist, a `serve` directory that does not exist or is not a directory. |
+| error | A `uri` that does not start with `/`, in a route (it never matches) or in `health` (every check fails). |
+| warning | A route or server that never gets a request, because an earlier one takes everything it matches. |
+| warning | A pool without `backends` or `dynamic`, a pool no server uses. Not reported with `[docker]` or a service catalog, which bring their own. |
+| warning | `cache` settings without `enabled = true`, `passive` with a `fail_duration` of zero, a `health.timeout` longer than its `interval`. |
+| warning | A file the user of the command may not look for. |
+| warning | [Deprecated keys](migration.md). |
+
+- Only this command makes these checks. The daemon, `rxh reload` and the
+  admin API load what they loaded before.
+- The daemon looks for a relative certificate or `serve` path in its working
+  directory. The command cannot know that one, so it accepts a file next to
+  the configuration file or in the current directory.
+- `--skip-files` leaves the files out, to check a configuration on another
+  machine, in CI for instance.
+- An error in the TOML names the line, the column and the key, and never
+  shows the line itself or the value: it could be a password, and these
+  messages end up in logs and in answers of the admin API.
 
 The file has seven parts, and top level keys must come before the first table:
 
@@ -453,6 +480,9 @@ so no connection is refused and nothing waiting in a backlog is lost.
   write to it. A daemon started by 0.3.0 or earlier, with its file in
   `/tmp/rxh`, is still found if nobody else could have made that file; else
   name it with `--pid-file`.
+- `rxh stop` uses the same PID file when the configuration file has an error
+  and so cannot tell where the admin API is. The other commands need the
+  address then: `--admin`, and `--admin-token` if it has a token.
 - A daemon started with `rxh start` keeps its log file, and its PID file
   names the new process once the old one has exited.
 - Refused while rxh runs as PID 1, as in a container without an init
@@ -753,7 +783,13 @@ users = "/var/lib/rxh/users.toml"
 
 ```sh
 curl -H "Authorization: Bearer kq3Zp0uX7mV9cR2tLw8yHs4d" http://10.0.0.5:2019/status
-rxh --admin 10.0.0.5:2019 --admin-token kq3Zp0uX7mV9cR2tLw8yHs4d status
+```
+
+From another machine, `rxh` needs `tls` on the admin API to send its token:
+
+```sh
+rxh --admin https://admin.example.com:2019 --admin-token kq3Zp0uX7mV9cR2tLw8yHs4d status
+rxh --admin https://10.0.0.5:2019 --admin-ca admin-ca.pem status   # a private CA
 ```
 
 - On a `listen` that is not a loopback address (`0.0.0.0` and `::`
@@ -900,11 +936,20 @@ rxh --admin 10.0.0.5:2019 --admin-token kq3Zp0uX7mV9cR2tLw8yHs4d status
     the network (a published container port, a forward on another
     machine) travels in clear on the way. Set `tls` and send it to
     `https://` there.
-- The CLI finds the address in `--admin` / `RXH_ADMIN` (`ip:port` or
-  `unix//path`), else in `[admin] listen` of its configuration file. The
+- The CLI finds the address in `--admin` / `RXH_ADMIN` (`ip:port`,
+  `unix//path` or `https://host[:port]`, port 443 by default), else in `[admin] listen` of its configuration file. The
   token comes from `--admin-token` / `RXH_ADMIN_TOKEN`, else from `[admin]
   token` of that file, which is only sent to the `listen` address of the
   same file.
+- The CLI never sends a token to another machine without encryption: an
+  `ip:port` there is refused before anything is sent. Use `https://`, or a
+  tunnel (`ssh -L 2019:127.0.0.1:2019 host`). Redirects are not followed.
+- With `https://` the certificate must be valid for the name or address in
+  `--admin`. It is checked against the public CAs, or only against the PEM
+  file in `--admin-ca` / `RXH_ADMIN_CA`; no option skips the check. For a
+  self-signed certificate give the certificate itself, made as one that is
+  not a CA (`openssl req -x509 ... -addext
+  "basicConstraints=critical,CA:FALSE" -addext "subjectAltName=IP:10.0.0.5"`).
 - `GET /config` shows the token and the other secrets as `***`. Keep the
   configuration file readable by the daemon's user only.
 - Every answer has `Cache-Control: no-store` (the dashboard files
@@ -2031,7 +2076,8 @@ What a save does, in order:
    `rxh validate` does. If it is not valid the file is put back and the
    answer is `400` with the reason. A configuration file that is a symbolic
    link stays one: the file it points to is replaced, with the temporary
-   file next to that file.
+   file next to that file. The link is followed again at every save and
+   reload, so a link that moved is saved where it points now.
 4. The daemon reloads. If the reload is refused (a port in use, a
    certificate that does not load), the file is put back and the answer is
    `400` with the reason.
@@ -2611,7 +2657,7 @@ configuration file.
 |---|---|---|
 | `provider` | `"docker"` | Engine that runs the containers: `"docker"`, `"podman"` or `"swarm"`, see [Podman](#podman) and [Docker Swarm](#docker-swarm). |
 | `endpoint` | `"unix:///var/run/docker.sock"`, `"unix:///run/podman/podman.sock"` with Podman | Engine API: `unix:///path/to/docker.sock` or `tcp://host:port` (plain TCP, for a socket proxy; TLS is not supported). |
-| `refresh` | `"15s"` | How often the Swarm services and tasks are listed. Unused by Docker and Podman, whose events are followed. |
+| `refresh` | `"15s"` | How often the Swarm services and tasks are listed. Unused by Docker and Podman, whose events are followed; their containers are also listed after 30 seconds without an event. |
 | `listen` | `"0.0.0.0:80"` | Address of the HTTP servers made from `rxh.http.host` labels. Servers of the file can listen on the same address. |
 | `tls_listen` | `"0.0.0.0:443"` | Address of the HTTPS servers made from `rxh.http.host` labels with `rxh.http.tls=auto`. On the address of `listen`, such routes are ignored. |
 
@@ -2779,7 +2825,9 @@ after the section: `consul-web`. Instances that come and go change the
 members of the pool; the listeners are swapped only when the routes change.
 While a catalog cannot be reached, or answers something that cannot be
 read, the instances last listed stay routed and the catalog is retried
-every `refresh`. The tables can be used together and with `[docker]`, but a
+every `refresh`. An instance whose entry is not valid (a port above 65535, an
+etcd value that is not text) is left out and reported, and the others are
+routed. The tables can be used together and with `[docker]`, but a
 pool belongs to one of them: an instance of a pool already routed by
 another provider is ignored and reported. Busy addresses and the start of
 the daemon are handled as for the containers of `[docker]`.
@@ -3457,7 +3505,7 @@ socket, except that `http` servers listing the same address share one socket
 
 | Key | Default | Description |
 |---|---|---|
-| `listen` | required | `"ip:port"` or a list of them. Port `0` picks a free port. |
+| `listen` | required | `"ip:port"`, `":port"` or a list of them. `":8080"` is `"0.0.0.0:8080"`: every IPv4 address of the machine, without IPv6. `"[::]:8080"` takes IPv6 and, on Linux with its default settings, IPv4 too, whose clients then show up as `::ffff:1.2.3.4`. Port `0` picks a free port. Every other `listen` and `tls_listen` accepts `":port"` as well, with the same meaning. |
 | `protocol` | `"http"` | `http`, `tcp` or `udp`. |
 | `name` | | Name shown in logs, in `rxh status`, and in `Forwarded: by=` and `Via`. Must be unique: inline pools, metrics labels and `rxh service` use it. |
 | `forward` | | Proxy target: `"@pool"`, `"host:port"`, a list of backends, an inline pool table, or a weighted split between pools, see [Traffic splitting and canary releases](#traffic-splitting-and-canary-releases). |

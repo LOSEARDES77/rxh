@@ -29,15 +29,16 @@ rcgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
+webpki-roots.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-tokio-rustls.workspace = true
 rxh-test-util = { path = "../util" }
 tempfile.workspace = true
 serde_json.workspace = true

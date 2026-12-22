@@ -1,11 +1,13 @@
 //! Implementation of the client side commands (everything except `run` and
 //! `start`).
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rxh_core::config::{Action, Admin, AdminListen, Config, Forward, Policy};
 use rxh_core::deprecation;
+use rxh_core::lint::{self, FileKind, Finding, RequiredFile, Severity};
 use rxh_core::pool::BackendState;
 use rxh_server::edit::{Edit, PoolSpec, SaveError, ServiceSpec};
 use serde_json::{Value, json};
@@ -14,7 +16,7 @@ use crate::cli::{
     CertCommand, Cli, Command, ConfigCommand, Member, PoolCommand, ServiceCommand, ServiceProtocol,
     UpstreamCommand,
 };
-use crate::client::{AdminClient, ClientError};
+use crate::client::{AdminAddress, AdminClient, ClientError};
 use crate::process::{self, DaemonSignal};
 
 /// Default configuration file.
@@ -132,27 +134,34 @@ fn client_of(cli: &Cli, admin: Admin) -> AdminClient {
         // files.
         .filter(|socket| !matches!(socket.try_exists(), Ok(false)))
         .map(|socket| AdminListen::Unix(socket.clone()));
-    let own = socket.clone().unwrap_or_else(|| admin.listen.clone());
+    let socket = socket.map(AdminAddress::Local);
+    let listen = AdminAddress::Local(admin.listen);
+    let own = socket.clone().unwrap_or_else(|| listen.clone());
     let address = cli.admin.clone().unwrap_or(own);
     let token = cli.admin_token.clone().or_else(|| {
-        let same_daemon = address == admin.listen || Some(&address) == socket.as_ref();
+        let same_daemon = address == listen || Some(&address) == socket.as_ref();
         admin.token.filter(|_| same_daemon)
     });
-    AdminClient::new(address, token)
+    AdminClient::new(address, token, cli.admin_ca.clone())
 }
 
 /// Runs a client command.
 pub(crate) async fn execute(cli: &Cli, command: Command) -> Result<(), String> {
     // Commands that only read the file report its errors themselves.
     match command {
-        Command::Validate => return validate(&config_path(cli)),
+        Command::Validate { skip_files } => return validate(&config_path(cli), skip_files),
         Command::Policies => {
             policies();
             return Ok(());
         }
         _ => {}
     }
-    let client = admin_client(cli)?;
+    let client = match admin_client(cli) {
+        Ok(client) => client,
+        // The file need not be right to stop a daemon that already read it.
+        Err(err) if matches!(command, Command::Stop) => return stop_by_pid_file(cli, &err),
+        Err(err) => return Err(format!("{err}\n{WITHOUT_FILE}")),
+    };
 
     match command {
         Command::Run
@@ -173,13 +182,27 @@ pub(crate) async fn execute(cli: &Cli, command: Command) -> Result<(), String> {
         Command::Status { json } => status(&client, json).await,
         Command::Health => health(&client).await,
         Command::Top { interval, count } => crate::top::run(&client, interval, count).await,
-        Command::Validate | Command::Policies => unreachable!("handled above"),
+        Command::Validate { .. } | Command::Policies => unreachable!("handled above"),
         Command::Cert(CertCommand::List { json }) => cert_list(&client, json).await,
         Command::Cert(CertCommand::Reload) => cert_reload(&client).await,
         Command::Upstream(command) => upstream(cli, &client, command).await,
         Command::Pool(command) => pool(cli, &client, command).await,
         Command::Service(command) => service(cli, &client, command).await,
     }
+}
+
+/// What to do about a broken configuration file.
+const WITHOUT_FILE: &str = "The file says where the daemon listens: fix it, or give the address \
+                            with --admin (and --admin-token)";
+
+/// Stops the daemon of the PID file: the configuration file, broken as
+/// `broken` says, does not tell where its admin API is.
+fn stop_by_pid_file(cli: &Cli, broken: &str) -> Result<(), String> {
+    let pid = process::signal_daemon(cli.pid_file.as_deref(), DaemonSignal::Terminate)
+        .map_err(|err| format!("{broken}\nNo usable PID file either: {err}\n{WITHOUT_FILE}"))?;
+    eprintln!("rxh: warning: {broken}");
+    println!("Sent SIGTERM to {pid}, the daemon of the PID file");
+    Ok(())
 }
 
 async fn stop(cli: &Cli, client: &AdminClient) -> Result<(), String> {
@@ -195,14 +218,8 @@ async fn stop(cli: &Cli, client: &AdminClient) -> Result<(), String> {
             println!("rxh is stopping, still draining connections");
             Ok(())
         }
-        Err(ClientError::Unreachable(_)) => {
-            let pid = process::signal_daemon(cli.pid_file.as_deref(), DaemonSignal::Terminate)
-                .map_err(|err| {
-                    format!(
-                        "no daemon on {} and no usable PID file: {err}",
-                        client.address()
-                    )
-                })?;
+        Err(err @ ClientError::Unreachable(_)) => {
+            let pid = signal_instead(cli, client, DaemonSignal::Terminate, &err)?;
             println!("Sent SIGTERM to {pid}");
             Ok(())
         }
@@ -216,14 +233,8 @@ async fn reload(cli: &Cli, client: &AdminClient) -> Result<(), String> {
             println!("Configuration reloaded");
             Ok(())
         }
-        Err(ClientError::Unreachable(_)) => {
-            let pid = process::signal_daemon(cli.pid_file.as_deref(), DaemonSignal::Reload)
-                .map_err(|err| {
-                    format!(
-                        "no daemon on {} and no usable PID file: {err}",
-                        client.address()
-                    )
-                })?;
+        Err(err @ ClientError::Unreachable(_)) => {
+            let pid = signal_instead(cli, client, DaemonSignal::Reload, &err)?;
             println!("Sent SIGHUP to {pid}");
             Ok(())
         }
@@ -231,19 +242,40 @@ async fn reload(cli: &Cli, client: &AdminClient) -> Result<(), String> {
     }
 }
 
+/// Signals the daemon of the PID file, for a daemon that does not answer on
+/// the admin address of `client`. When `--admin` names another machine, only
+/// with `--pid-file`: the default one is of a daemon of this machine.
+fn signal_instead(
+    cli: &Cli,
+    client: &AdminClient,
+    signal: DaemonSignal,
+    unreachable: &ClientError,
+) -> Result<i32, String> {
+    let is_elsewhere = match &cli.admin {
+        Some(AdminAddress::Https { .. }) => true,
+        Some(AdminAddress::Local(AdminListen::Tcp(address))) => {
+            !address.ip().is_loopback() && !address.ip().is_unspecified()
+        }
+        Some(AdminAddress::Local(AdminListen::Unix(_))) | None => false,
+    };
+    if is_elsewhere && cli.pid_file.is_none() {
+        return Err(format!("{}: {unreachable}", client.address()));
+    }
+    process::signal_daemon(cli.pid_file.as_deref(), signal).map_err(|err| {
+        format!(
+            "no daemon on {} and no usable PID file: {err}",
+            client.address()
+        )
+    })
+}
+
 /// Asks the daemon to hand its sockets to a new process and waits until
 /// that process answers on the admin API.
 async fn upgrade(cli: &Cli, client: &AdminClient) -> Result<(), String> {
     let old = match client.get("/status").await {
         Ok(status) => status["pid"].clone(),
-        Err(ClientError::Unreachable(_)) => {
-            let pid = process::signal_daemon(cli.pid_file.as_deref(), DaemonSignal::Upgrade)
-                .map_err(|err| {
-                    format!(
-                        "no daemon on {} and no usable PID file: {err}",
-                        client.address()
-                    )
-                })?;
+        Err(err @ ClientError::Unreachable(_)) => {
+            let pid = signal_instead(cli, client, DaemonSignal::Upgrade, &err)?;
             println!("Sent SIGUSR2 to {pid}");
             return Ok(());
         }
@@ -457,7 +489,10 @@ fn print_pool(pool: &Value) {
     }
 }
 
-fn validate(path: &Path) -> Result<(), String> {
+/// `rxh validate`: loads the file at `path` as the daemon does, then reports
+/// what it would not do. The files it names are looked for unless
+/// `skip_files`.
+fn validate(path: &Path, skip_files: bool) -> Result<(), String> {
     let config = rxh_server::load_config(path).map_err(|err| err.to_string())?;
     let files: Vec<PathBuf> = rxh_server::config_files(path).map_err(|err| err.to_string())?;
     for file in &files {
@@ -466,6 +501,28 @@ fn validate(path: &Path) -> Result<(), String> {
         for warning in deprecation::scan(&text) {
             eprintln!("warning: {}: {warning}", file.display());
         }
+    }
+    let mut errors: usize = 0;
+    let mut findings = lint::lint(&config);
+    if !skip_files {
+        let base = path.parent().unwrap_or(Path::new(""));
+        findings.extend(missing_files(&config, base));
+    }
+    for finding in findings {
+        let kind = match finding.severity {
+            Severity::Error => {
+                errors += 1;
+                "error"
+            }
+            Severity::Warning => "warning",
+        };
+        eprintln!("{kind}: {}: {}", path.display(), finding.message);
+    }
+    if errors > 0 {
+        return Err(format!(
+            "{}: {errors} error(s), part of it can never work",
+            path.display()
+        ));
     }
     let listeners: usize = config
         .servers
@@ -479,6 +536,42 @@ fn validate(path: &Path) -> Result<(), String> {
         config.upstreams.len()
     );
     Ok(())
+}
+
+/// The certificates, keys and directories `config` needs that are not there.
+/// The daemon looks for relative ones where it runs, which this command
+/// cannot know: `base`, the directory of the file, or the current one will
+/// do.
+fn missing_files(config: &Config, base: &Path) -> Vec<Finding> {
+    let mut findings: Vec<Finding> = Vec::new();
+    for RequiredFile {
+        key, path, kind, ..
+    } in lint::required_files(config)
+    {
+        let mut problem = None;
+        for candidate in [base.join(path), PathBuf::from(path)] {
+            let (is_right, wanted) = match (std::fs::metadata(&candidate), kind) {
+                (Ok(found), FileKind::File) => (!found.is_dir(), "is a directory, not a file"),
+                (Ok(found), FileKind::Directory) => (found.is_dir(), "is not a directory"),
+                (Err(err), _) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    // It may well be there for the user of the daemon.
+                    let message = format!("{key}: cannot look for {path}: {err}");
+                    problem = Some(Finding::warning(message));
+                    break;
+                }
+                (Err(_), _) => (false, "does not exist"),
+            };
+            if is_right {
+                problem = None;
+                break;
+            }
+            problem.get_or_insert_with(|| {
+                Finding::error(format!("{key}: {} {wanted}", candidate.display()))
+            });
+        }
+        findings.extend(problem);
+    }
+    findings
 }
 
 fn policies() {
@@ -531,11 +624,12 @@ async fn editable_config(cli: &Cli, client: &AdminClient) -> PathBuf {
 /// The configuration file of the running daemon, `None` when no daemon
 /// answers, it refuses this caller (the files are edited then, the way back
 /// in without a password) or it runs without one. An error when the admin
-/// socket exists and this user may not open it.
+/// socket exists and this user may not open it, or the connection to another
+/// machine is not secure.
 pub(crate) async fn daemon_config(client: &AdminClient) -> Result<Option<PathBuf>, String> {
     match client.get("/status").await {
         Ok(status) => Ok(status["config_path"].as_str().map(PathBuf::from)),
-        Err(err @ ClientError::Denied(_)) => Err(err.to_string()),
+        Err(err @ (ClientError::Denied(_) | ClientError::Insecure(_))) => Err(err.to_string()),
         Err(_) => Ok(None),
     }
 }
@@ -1034,7 +1128,7 @@ serve = "/srv/www"
     #[test]
     fn validate_rejects_a_missing_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let err = validate(&dir.path().join("absent.toml")).expect_err("missing");
+        let err = validate(&dir.path().join("absent.toml"), false).expect_err("missing");
         assert!(err.contains("absent.toml"), "{err}");
     }
 

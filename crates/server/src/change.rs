@@ -10,6 +10,7 @@
 //! the next reload or restart goes back to it.
 
 use rxh_core::config::Config;
+use rxh_core::toml_error;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -144,17 +145,25 @@ fn server_index(config: &Config, key: &str) -> Option<usize> {
 pub(crate) fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
     let text = str::from_utf8(body).map_err(|err| format!("body is not UTF-8: {err}"))?;
     if text.trim_start().starts_with('{') {
-        serde_json::from_str(text).map_err(|err| format!("invalid JSON body: {err}"))
+        serde_json::from_str(text).map_err(|err| {
+            let reason = toml_error::without_values(&err.to_string());
+            format!("invalid JSON body: {reason}")
+        })
     } else {
-        toml::from_str(text).map_err(|err| format!("invalid TOML body: {err}"))
+        toml::from_str(text).map_err(|err| {
+            let reason = toml_error::describe(text, err.span(), err.message());
+            format!("invalid TOML body: {reason}")
+        })
     }
 }
 
 fn patched<T: Serialize + DeserializeOwned>(current: &T, patch: Value) -> Result<T, String> {
     let mut value = serde_json::to_value(current).map_err(|err| err.to_string())?;
     merge(&mut value, patch);
-    serde_json::from_value(value)
-        .map_err(|err| format!("invalid patch: {err} (use the keys GET /config shows)"))
+    serde_json::from_value(value).map_err(|err| {
+        let reason = toml_error::without_values(&err.to_string());
+        format!("invalid patch: {reason} (use the keys GET /config shows)")
+    })
 }
 
 /// JSON merge patch (RFC 7396): objects merge key by key, `null` removes a

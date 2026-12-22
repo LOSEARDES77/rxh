@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Write as _};
+use std::io::{self, IsTerminal};
 use std::time::{Duration, Instant};
 
 use crate::client::AdminClient;
+use crate::output;
 
 /// Clears the terminal and moves the cursor to the top left corner.
 const CLEAR: &str = "\x1b[H\x1b[2J";
@@ -57,11 +58,10 @@ pub(crate) async fn run(
             rxh_core::duration::format(interval)
         );
         frame.push_str(&render(&previous, &current, now - then));
-        let mut stdout = io::stdout().lock();
-        stdout
-            .write_all(frame.as_bytes())
-            .and_then(|()| stdout.flush())
-            .map_err(|err| format!("cannot write the table: {err}"))?;
+        print!("{frame}");
+        if output::is_closed() {
+            break;
+        }
         (then, previous) = (now, current);
         frames += 1;
     }

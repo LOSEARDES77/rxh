@@ -1,5 +1,9 @@
 //! `rxh` binary: runs the proxy daemon and manages it from the command line.
 
+// First: its macros replace the ones of the standard library below.
+#[macro_use]
+mod output;
+
 mod adapt;
 mod cli;
 mod client;
@@ -67,7 +71,7 @@ fn main() -> ExitCode {
             .and_then(|runtime| runtime.block_on(commands::execute(&cli, command))),
     };
 
-    match result {
+    match result.and_then(|()| output::finish()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("rxh: {message}");
@@ -218,14 +222,11 @@ fn hash_password() -> Result<(), String> {
 
 /// `rxh completions`: prints the completion script of `shell`.
 fn completions(shell: clap_complete::Shell) -> Result<(), String> {
-    use std::io::Write;
-
     // `generate` panics on write errors (a closed pipe), so render to memory.
     let mut script: Vec<u8> = Vec::new();
     clap_complete::generate(shell, &mut Cli::command(), "rxh", &mut script);
-    io::stdout()
-        .write_all(&script)
-        .map_err(|err| format!("cannot write the completions: {err}"))
+    print!("{}", String::from_utf8_lossy(&script));
+    Ok(())
 }
 
 /// `rxh man`: prints `rxh.1`, or writes every page into `dir`.
@@ -233,7 +234,12 @@ fn man(dir: Option<&Path>) -> Result<(), String> {
     let mut command = Cli::command().disable_help_subcommand(true);
     command.build();
     let result = match dir {
-        None => man_page(command).render(&mut io::stdout()),
+        None => {
+            let mut page: Vec<u8> = Vec::new();
+            man_page(command)
+                .render(&mut page)
+                .map(|()| print!("{}", String::from_utf8_lossy(&page)))
+        }
         Some(dir) => std::fs::create_dir_all(dir).and_then(|()| write_man_pages(command, dir)),
     };
     result.map_err(|err| format!("cannot write the man pages: {err}"))

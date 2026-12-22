@@ -21,13 +21,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
 use schemars::JsonSchema;
-use serde::de::IntoDeserializer;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, DeserializeOwned, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::address::{self, BackendAddress, Scheme};
@@ -38,12 +40,14 @@ use crate::net::IpNet;
 use crate::size::{self, SizeSchema};
 use crate::status::StatusMatcher;
 use crate::template::{HeaderTemplate, Template};
+use crate::toml_error;
 
 /// Error produced while loading a configuration file.
 #[derive(Debug)]
 pub enum ConfigError {
-    /// The file is not valid TOML or does not match the schema.
-    Toml(toml::de::Error),
+    /// The file is not valid TOML or does not match the schema: where and
+    /// why, without the text of the file, see [`toml_error`].
+    Toml(String),
 
     /// The file parses but describes an impossible setup.
     Invalid(String),
@@ -52,18 +56,17 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConfigError::Toml(err) => write!(f, "{err}"),
-            ConfigError::Invalid(message) => f.write_str(message),
+            ConfigError::Toml(message) | ConfigError::Invalid(message) => f.write_str(message),
         }
     }
 }
 
 impl std::error::Error for ConfigError {}
 
-impl From<toml::de::Error> for ConfigError {
-    fn from(value: toml::de::Error) -> Self {
-        ConfigError::Toml(value)
-    }
+/// `text` as a `T`. The error never quotes the document.
+fn from_toml<T: DeserializeOwned>(text: &str) -> Result<T, ConfigError> {
+    toml::from_str(text)
+        .map_err(|err| ConfigError::Toml(toml_error::describe(text, err.span(), err.message())))
 }
 
 /// Entire configuration file.
@@ -181,7 +184,7 @@ impl IncludedConfig {
     /// Parses an included file. Any table other than `upstream` and `server`
     /// is an error.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        Ok(toml::from_str(text)?)
+        from_toml(text)
     }
 }
 
@@ -208,7 +211,7 @@ impl Config {
     /// Parses a TOML document without validating it, so included files can
     /// be merged first.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        Ok(toml::from_str(text)?)
+        from_toml(text)
     }
 
     /// Adds the pools and servers of an included file, named `origin` in
@@ -1027,8 +1030,11 @@ impl FromStr for AdminListen {
                 ))
             };
         }
-        text.parse().map(Self::Tcp).map_err(|_| {
-            format!("invalid admin address {text:?}, expected ip:port or unix//absolute/path")
+        address::parse_listen(text).map(Self::Tcp).map_err(|_| {
+            format!(
+                "invalid admin address {text:?}, expected ip:port, :port for every IPv4 address \
+                 or unix//absolute/path"
+            )
         })
     }
 }
@@ -1497,12 +1503,20 @@ pub struct Docker {
     pub endpoint: Option<String>,
 
     /// Address of the HTTP servers made from `rxh.http.host` labels.
-    #[serde(default = "default::docker_listen")]
+    #[serde(
+        default = "default::docker_listen",
+        deserialize_with = "address::deserialize_listen"
+    )]
+    #[schemars(with = "SocketAddr")]
     pub listen: SocketAddr,
 
     /// Address of the HTTPS servers made from `rxh.http.host` labels with
     /// `rxh.http.tls=auto`.
-    #[serde(default = "default::docker_tls_listen")]
+    #[serde(
+        default = "default::docker_tls_listen",
+        deserialize_with = "address::deserialize_listen"
+    )]
+    #[schemars(with = "SocketAddr")]
     pub tls_listen: SocketAddr,
 
     /// How often the Swarm services and tasks are listed. Docker and Podman
@@ -1611,12 +1625,20 @@ pub struct Catalog {
     pub ingress_class: Option<String>,
 
     /// Address of the HTTP servers made from `rxh.http.host` options.
-    #[serde(default = "default::docker_listen")]
+    #[serde(
+        default = "default::docker_listen",
+        deserialize_with = "address::deserialize_listen"
+    )]
+    #[schemars(with = "SocketAddr")]
     pub listen: SocketAddr,
 
     /// Address of the HTTPS servers made from `rxh.http.host` options with
     /// `rxh.http.tls=auto`.
-    #[serde(default = "default::docker_tls_listen")]
+    #[serde(
+        default = "default::docker_tls_listen",
+        deserialize_with = "address::deserialize_listen"
+    )]
+    #[schemars(with = "SocketAddr")]
     pub tls_listen: SocketAddr,
 
     /// How often the catalog is listed.
@@ -1747,7 +1769,11 @@ const MIN_CLUSTER_SECRET_LENGTH: usize = 16;
 #[serde(deny_unknown_fields)]
 pub struct Cluster {
     /// UDP address the messages of the peers arrive at.
-    #[serde(default = "default::cluster_listen")]
+    #[serde(
+        default = "default::cluster_listen",
+        deserialize_with = "address::deserialize_listen"
+    )]
+    #[schemars(with = "SocketAddr")]
     pub listen: SocketAddr,
 
     /// Other instances, as `host:port`. A host name is resolved every
@@ -2166,7 +2192,7 @@ pub fn is_group_name(name: &str) -> bool {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawServer {
-    #[serde(deserialize_with = "one_or_many")]
+    #[serde(deserialize_with = "listen_addresses")]
     #[schemars(with = "OneOrMany<SocketAddr>")]
     listen: Vec<SocketAddr>,
     #[serde(default)]
@@ -5755,23 +5781,79 @@ fn is_zero(value: &usize) -> bool {
 }
 
 /// A single value or a list of values; the schema of `one_or_many` fields.
-#[derive(Deserialize, JsonSchema)]
+#[derive(JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "OneOrMany_{T}")]
+#[expect(dead_code, reason = "only its schema is used")]
 enum OneOrMany<T> {
     One(T),
     Many(Vec<T>),
 }
 
+/// Deserializes a single value or a list of values. Unlike an untagged enum,
+/// it tells what is wrong with a value.
 fn one_or_many<'de, T, D>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Ok(match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(item) => vec![item],
-        OneOrMany::Many(items) => items,
-    })
+    struct OneOrManyVisitor<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for OneOrManyVisitor<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a value or a list of values")
+        }
+
+        fn visit_bool<E: de::Error>(self, value: bool) -> Result<Vec<T>, E> {
+            T::deserialize(value.into_deserializer()).map(|value| vec![value])
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Vec<T>, E> {
+            T::deserialize(value.into_deserializer()).map(|value| vec![value])
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Vec<T>, E> {
+            T::deserialize(value.into_deserializer()).map(|value| vec![value])
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<Vec<T>, E> {
+            T::deserialize(value.into_deserializer()).map(|value| vec![value])
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Vec<T>, E> {
+            T::deserialize(value.into_deserializer()).map(|value| vec![value])
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Vec<T>, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map)).map(|value| vec![value])
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut values: Vec<T> = Vec::new();
+            while let Some(value) = seq.next_element()? {
+                values.push(value);
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_any(OneOrManyVisitor(PhantomData))
+}
+
+/// [`one_or_many`] for the addresses of a server, see
+/// [`address::parse_listen`].
+fn listen_addresses<'de, D>(deserializer: D) -> Result<Vec<SocketAddr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct ListenAddress(#[serde(deserialize_with = "address::deserialize_listen")] SocketAddr);
+
+    let addresses: Vec<ListenAddress> = one_or_many(deserializer)?;
+    Ok(addresses.into_iter().map(|address| address.0).collect())
 }
 
 mod default {
@@ -6027,6 +6109,74 @@ mod default {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_value_in_one_or_many_is_explained() {
+        let server = |lines: &str| format!("[[server]]\n{lines}\nforward = \"127.0.0.1:1\"\n");
+        for listen in ["\"8080\"", "\"localhost:8080\"", "[\":80\", \"8080\"]"] {
+            let err = Config::from_toml(&server(&format!("listen = {listen}")))
+                .expect_err(listen)
+                .to_string();
+            assert!(err.contains("line 2, column "), "{err}");
+            assert!(
+                err.contains("server.listen: invalid listen address"),
+                "{err}"
+            );
+            assert!(err.contains("or :8080 for every IPv4 address"), "{err}");
+        }
+        let listen = "listen = \":8080\"\n";
+        for (lines, reason) in [
+            (
+                "listen = 8080",
+                "server.listen: invalid type: integer, expected a string",
+            ),
+            (
+                "listen = \":80\"\nhost = 5",
+                "server.host: invalid type: integer",
+            ),
+            (
+                "listen = \":80\"\nhost = [\"a.test\", 5]",
+                "server.host: invalid type: integer",
+            ),
+            (
+                "listen = \":80\"\nmirror = { to = \"127.0.0.1:2\", nope = 1 }",
+                "server.mirror.nope: unknown field `nope`",
+            ),
+        ] {
+            let err = Config::from_toml(&server(lines))
+                .expect_err(lines)
+                .to_string();
+            assert!(err.contains(reason), "{lines}: {err}");
+        }
+        let config = Config::from_toml(&server(listen)).expect("valid");
+        assert_eq!(config.servers[0].listen, ["0.0.0.0:8080".parse().unwrap()]);
+    }
+
+    #[test]
+    fn every_listen_key_takes_a_port_alone() {
+        let config = Config::from_toml(
+            "[admin]\nlisten = \":2019\"\ntoken = \"0123456789abcdef\"\n\
+             [docker]\nlisten = \":8080\"\ntls_listen = \":8443\"\n\
+             [consul]\nlisten = \":8081\"\ntls_listen = \":8444\"\n\
+             [cluster]\nlisten = \":7000\"\npeers = [\"a:7000\"]\nsecret = \"0123456789abcdef0123456789abcdef\"\n",
+        )
+        .expect("valid");
+        assert_eq!(config.admin.listen.to_string(), "0.0.0.0:2019");
+        let docker = config.docker.expect("docker");
+        assert_eq!(docker.listen.to_string(), "0.0.0.0:8080");
+        assert_eq!(docker.tls_listen.to_string(), "0.0.0.0:8443");
+        assert_eq!(
+            config.consul.expect("consul").listen.to_string(),
+            "0.0.0.0:8081"
+        );
+        assert_eq!(
+            config.cluster.expect("cluster").listen.to_string(),
+            "0.0.0.0:7000"
+        );
+
+        // Every address is not loopback only: the token is still required.
+        assert!(Config::from_toml("[admin]\nlisten = \":2019\"\n").is_err());
+    }
 
     #[test]
     fn port_ranges_keep_the_scheme() {

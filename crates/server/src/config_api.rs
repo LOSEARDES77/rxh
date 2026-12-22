@@ -24,6 +24,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
+use rxh_core::address;
 use rxh_core::config::Config;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -129,7 +130,7 @@ fn listens(table: &Json) -> Option<Vec<SocketAddr>> {
     };
     texts
         .into_iter()
-        .map(|text| text.as_str()?.parse().ok())
+        .map(|text| address::parse_listen(text.as_str()?).ok())
         .collect()
 }
 
@@ -183,11 +184,8 @@ fn check_claims(
     let main: PathBuf = main_path(state)?;
     let text: String = file.text();
     let preview = |expand: bool, edited: Option<(&Path, &str)>| {
-        crate::daemon::preview_config(&main, expand, edited).map_err(|err| {
-            bad_request(without_source(&format!(
-                "the change would break the configuration: {err}"
-            )))
-        })
+        crate::daemon::preview_config(&main, expand, edited)
+            .map_err(|err| bad_request(format!("the change would break the configuration: {err}")))
     };
     let edited: Option<(&Path, &str)> = Some((file.path(), &text));
     let after: Config = preview(/* expand= */ true, edited)?;
@@ -398,31 +396,7 @@ pub(crate) fn revision(text: &str) -> String {
 
 /// The main file and the files it includes.
 fn paths(main: &Path) -> Result<Vec<PathBuf>, String> {
-    crate::config_files(main)
-        .map_err(|err| format!("{}: {}", main.display(), place(&err.to_string())))
-}
-
-/// What is told about a file on disk that cannot be read: the first line of
-/// the error, which names the file, the line and the column. The lines after
-/// it quote the file, and the broken line could hold a secret.
-fn place(message: &str) -> &str {
-    message.lines().next().unwrap_or_default()
-}
-
-/// `message` without the lines of the file a TOML error quotes. After a save
-/// they are lines of the file with its secrets put back and its placeholders
-/// replaced.
-fn without_source(message: &str) -> String {
-    let lines: Vec<&str> = message
-        .lines()
-        .filter(|line| {
-            let gutter = line
-                .trim_start()
-                .trim_start_matches(|c: char| c.is_ascii_digit());
-            !gutter.trim_start().starts_with('|')
-        })
-        .collect();
-    lines.join("\n")
+    crate::config_files(main).map_err(|err| format!("{}: {err}", main.display()))
 }
 
 fn read(path: &Path, scope: &Scope) -> Result<Files, String> {
@@ -433,9 +407,7 @@ fn read(path: &Path, scope: &Scope) -> Result<Files, String> {
     for (index, path) in paths.into_iter().enumerate() {
         let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
         let revision = revision(&text);
-        let mut document: DocumentMut = text.parse().map_err(|err: toml_edit::TomlError| {
-            format!("{}: {}", path.display(), place(&err.to_string()))
-        })?;
+        let mut document: DocumentMut = edit::parse(&path, &text)?;
         secret::mask(&mut document);
         for entity in entity::list(index, &document) {
             entities.extend(Listed::of(entity, scope));
@@ -520,10 +492,8 @@ pub(crate) async fn edit(
             let _saving = state.saving.lock().await;
             let (message, files) = blocking(move || {
                 change.save(&main).map_err(|err| match err {
-                    SaveError::Invalid(message) => {
-                        (StatusCode::BAD_REQUEST, without_source(&message))
-                    }
-                    SaveError::Io(message) => internal(without_source(&message)),
+                    SaveError::Invalid(message) => bad_request(message),
+                    SaveError::Io(message) => internal(message),
                 })
             })
             .await?;
@@ -794,7 +764,7 @@ async fn blocking<T: Send + 'static>(
 
 /// Opens a file for a change. An error says where the file is broken.
 fn open(path: &Path) -> Result<ConfigFile, Failure> {
-    ConfigFile::open(path).map_err(|err| internal(place(&err)))
+    ConfigFile::open(path).map_err(internal)
 }
 
 /// [`locate`] for an administrator. For anybody else, who writes servers
@@ -883,7 +853,7 @@ async fn reload_or_restore(state: &AdminState, files: Vec<ConfigFile>) -> Result
             .map_err(|err| internal(format!("the reload failed and {err} was not put back")))
     })
     .await?;
-    Err((status, without_source(&message)))
+    Err((status, message))
 }
 
 /// Writes file `index` with `change` applied. An error leaves it as it was.
@@ -903,41 +873,7 @@ fn write(
     change(&mut file)?;
     match edit::try_save_all(&[&file], main) {
         Ok(_) => Ok(file),
-        Err(SaveError::Invalid(message)) => {
-            Err((StatusCode::BAD_REQUEST, without_source(&message)))
-        }
-        Err(SaveError::Io(message)) => Err(internal(without_source(&message))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SECRET: &str = "s3cret-of-the-pool";
-
-    #[test]
-    fn errors_lose_the_lines_of_the_file() {
-        let text: String = format!("[upstream.api]\nsecret = \"{SECRET}\", polcy = 1\n");
-        let parse: String = text.parse::<DocumentMut>().unwrap_err().to_string();
-        assert!(
-            parse.contains(SECRET),
-            "the test needs a quoted line: {parse}"
-        );
-        assert!(!without_source(&parse).contains(SECRET));
-        assert_eq!(place(&parse), "TOML parse error at line 2, column 30");
-
-        let text: String = format!(
-            "upstream.api = {{ backends = [\"127.0.0.1:1\"], secret = \"{SECRET}\", polcy = 1 }}\n"
-        );
-        let schema: String = Config::from_toml(&text).unwrap_err().to_string();
-        assert!(
-            schema.contains(SECRET),
-            "the test needs a quoted line: {schema}"
-        );
-        let told: String = without_source(&format!("the change would break it: {schema}"));
-        assert!(!told.contains(SECRET), "{told}");
-        assert!(told.contains("line 1"), "{told}");
-        assert!(told.contains("polcy"), "the reason is kept: {told}");
+        Err(SaveError::Invalid(message)) => Err(bad_request(message)),
+        Err(SaveError::Io(message)) => Err(internal(message)),
     }
 }

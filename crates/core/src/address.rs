@@ -1,6 +1,42 @@
 //! Backend address forms: `host:port`, `http://host[:port]`, `https://host[:port]`
 //! and `unix//absolute/path.sock` (Caddy syntax).
 
+use std::net::{Ipv4Addr, SocketAddr};
+
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+
+/// Parses an address to listen on: `ip:port`, or `:port` for every IPv4
+/// address, `0.0.0.0:port`.
+///
+/// # Errors
+///
+/// Returns a message with the accepted forms when `text` is neither.
+pub fn parse_listen(text: &str) -> Result<SocketAddr, String> {
+    if let Ok(address) = text.parse() {
+        return Ok(address);
+    }
+    let port = text.strip_prefix(':').and_then(|port| {
+        // `u16` also takes a `+` in front.
+        let is_number = port.bytes().all(|byte| byte.is_ascii_digit());
+        port.parse().ok().filter(|_| is_number)
+    });
+    match port {
+        Some(port) => Ok(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
+        None => Err(format!(
+            "invalid listen address {text:?}, expected an IP address and a port like \
+             127.0.0.1:8080 or [::1]:8080, or :8080 for every IPv4 address"
+        )),
+    }
+}
+
+/// Deserializes with [`parse_listen`].
+pub(crate) fn deserialize_listen<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SocketAddr, D::Error> {
+    parse_listen(&String::deserialize(deserializer)?).map_err(D::Error::custom)
+}
+
 /// URL scheme written in front of a backend address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
@@ -133,6 +169,33 @@ mod tests {
             BackendAddress::parse("unix//run/app.sock"),
             Ok(BackendAddress::Unix("/run/app.sock"))
         );
+    }
+
+    #[test]
+    fn listen_addresses() {
+        for (text, address) in [
+            ("127.0.0.1:8080", "127.0.0.1:8080"),
+            ("[::]:8080", "[::]:8080"),
+            (":8080", "0.0.0.0:8080"),
+            (":0", "0.0.0.0:0"),
+        ] {
+            let address: SocketAddr = address.parse().expect(address);
+            assert_eq!(parse_listen(text), Ok(address), "{text}");
+        }
+        for text in [
+            "",
+            ":",
+            "8080",
+            ":+80",
+            ":99999",
+            "localhost:8080",
+            "::1:80x",
+            "*:80",
+        ] {
+            let err = parse_listen(text).expect_err(text);
+            assert!(err.contains(":8080 for every IPv4 address"), "{err}");
+            assert!(err.contains(&format!("{text:?}")), "{err}");
+        }
     }
 
     #[test]

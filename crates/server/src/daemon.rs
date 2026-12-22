@@ -574,7 +574,9 @@ impl Daemon {
             started: Instant::now(),
             config_path: self
                 .config_path()
-                .and_then(|path| std::fs::canonicalize(path).ok()),
+                // Links are kept: a reload follows them again, so where they
+                // point now is not where a later save belongs.
+                .and_then(|path| std::path::absolute(path).ok()),
             listen: admin_settings.listen.clone(),
             socket: admin_settings.socket.clone(),
             token: admin_settings.token.clone(),

@@ -258,7 +258,7 @@ and [layer 4 (TCP and UDP)](docs/guides/layer4.md).
 | `rxh status [--json]` | Listeners, pools, health and request counters. |
 | `rxh health` | Exit 0 while the daemon serves, 1 otherwise, for container health checks. |
 | `rxh top [-i 1s] [-n N]` | Live requests per second, errors, latency and health per pool, from `/metrics`. |
-| `rxh validate` | Check a configuration file. |
+| `rxh validate [--skip-files]` | Check a configuration file and the certificates and directories it names. |
 | `rxh fmt [--check] [FILE...]` | Rewrite configuration files in one layout, keeping comments. |
 | `rxh schema` | Print the JSON schema of the configuration file, for completion in editors. |
 | `rxh adapt FILE` | Convert a Caddyfile or an nginx configuration into RXH TOML. |
@@ -276,7 +276,7 @@ and [layer 4 (TCP and UDP)](docs/guides/layer4.md).
 | `rxh user list\|add\|passwd\|rm` | Manage admin API accounts in `[admin] users`, with or without a daemon: the way back in when every password is lost. |
 
 Global flags: `-c/--config` (`RXH_CONFIG`), `--admin` (`RXH_ADMIN`),
-`--pid-file`. The PID file and the log of `rxh start` go to `/run/rxh` for
+`--admin-ca` (`RXH_ADMIN_CA`), `--pid-file`. The PID file and the log of `rxh start` go to `/run/rxh` for
 root and to `$XDG_RUNTIME_DIR/rxh` for other users.
 
 ## Admin API

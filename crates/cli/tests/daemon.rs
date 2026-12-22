@@ -378,6 +378,84 @@ fn validate_reports_errors() {
 }
 
 #[test]
+fn validate_tells_what_cannot_work_and_what_looks_wrong() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path();
+    let validate = |config: &str, arguments: &[&str]| {
+        std::fs::write(path.join("rxh.toml"), config).expect("write");
+        let output = Command::new(RXH)
+            // Files are looked for next to the configuration, too.
+            .current_dir("/")
+            .arg("validate")
+            .arg("-c")
+            .arg(path.join("rxh.toml"))
+            .args(arguments)
+            .output()
+            .expect("rxh runs");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), stderr)
+    };
+
+    let config = "[upstream.idle]\nbackends = [\"127.0.0.1:2\"]\n\
+                  [[server]]\nlisten = \"127.0.0.1:1\"\n\
+                  tls = { cert = \"web.pem\", key = \"web.key\" }\nserve = \"www\"\n";
+    let warning = "upstream.idle: no server uses the pool";
+    let (ok, stderr) = validate(config, &[]);
+    assert!(!ok, "{stderr}");
+    for expected in [
+        "server[0]: tls.cert: ",
+        "web.pem does not exist",
+        "web.key does not exist",
+        "www does not exist",
+        warning,
+        "3 error(s)",
+    ] {
+        assert!(stderr.contains(expected), "{expected}\n{stderr}");
+    }
+
+    let (ok, stderr) = validate(config, &["--skip-files"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains(warning), "{stderr}");
+
+    std::fs::write(path.join("web.pem"), "").expect("write");
+    std::fs::write(path.join("web.key"), "").expect("write");
+    std::fs::write(path.join("www"), "").expect("write");
+    let (ok, stderr) = validate(config, &[]);
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("www is not a directory"), "{stderr}");
+
+    std::fs::remove_file(path.join("www")).expect("remove");
+    std::fs::create_dir(path.join("www")).expect("mkdir");
+    let (ok, stderr) = validate(config, &[]);
+    assert!(ok, "{stderr}");
+
+    let config = "[[server]]\nlisten = \"127.0.0.1:1\"\n\
+                  [[server.match]]\nuri = \"api\"\nserve = \"www\"\n";
+    let (ok, stderr) = validate(config, &["--skip-files"]);
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("uri \"api\" never matches"), "{stderr}");
+}
+
+#[test]
+fn validate_accepts_every_example() {
+    let examples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    for name in [
+        "full.toml",
+        "http-load-balancer.toml",
+        "tcp-udp.toml",
+        "includes/rxh.toml",
+    ] {
+        let output = Command::new(RXH)
+            .args(["validate", "--skip-files", "-c"])
+            .arg(format!("{examples}/{name}"))
+            .output()
+            .expect("rxh runs");
+        assert_success(&output);
+    }
+}
+
+#[test]
 fn validate_warns_about_deprecated_keys_in_every_file() {
     let directory = tempfile::tempdir().expect("temp dir");
     let main = "include = [\"conf.d/*.toml\"]\n\n[[server]]\nlisten = \"127.0.0.1:1\"\n\

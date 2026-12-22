@@ -1152,3 +1152,57 @@ async fn a_file_put_refuses_masks_in_servers_that_look_alike() {
         assert_eq!(proxy.text(), original);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_goes_where_the_link_points_now() {
+    let admin = free_address();
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let main = dir.join("rxh.toml");
+    // An include is looked up next to the link, as the daemon does.
+    fs::create_dir(dir.join("conf.d")).expect("mkdir");
+    let shared = "[upstream.shared]\nbackends = [\"127.0.0.1:1\"]\n";
+    fs::write(dir.join("conf.d/shared.toml"), shared).expect("write");
+    for version in ["v1", "v2"] {
+        fs::create_dir(dir.join(version)).expect("mkdir");
+        fs::write(
+            dir.join(version).join("rxh.toml"),
+            format!(
+                "include = [\"conf.d/*.toml\"]\n[admin]\nlisten = \"{admin}\"\n\
+                 [upstream.{version}]\nbackends = [\"127.0.0.1:1\"]\n"
+            ),
+        )
+        .expect("write");
+    }
+    let point_to = |version: &str| {
+        let next = dir.join("next");
+        std::os::unix::fs::symlink(format!("{version}/rxh.toml"), &next).expect("link");
+        fs::rename(&next, &main).expect("rename");
+    };
+    let read = |version: &str| {
+        fs::read_to_string(dir.join(version).join("rxh.toml")).expect("read configuration")
+    };
+    let add = |pool: &str| {
+        let backend = "127.0.0.1:2";
+        json!({ "op": "add_backend", "pool": pool, "address": backend, "weight": 1 }).to_string()
+    };
+    let route = "/config/edit?reload=true";
+    point_to("v1");
+    let _daemon = start(&main, admin).await;
+
+    let first = read("v1");
+    point_to("v2");
+    let (status, json) = send(admin, Method::POST, "/reload", "").await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (status, json) = send(admin, Method::POST, route, &add("v2")).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(read("v2").contains("127.0.0.1:2"), "{}", read("v2"));
+    assert_eq!(read("v1"), first, "the file of before is left alone");
+    assert!(main.is_symlink(), "the link is still one");
+
+    let (status, json) = send(admin, Method::POST, route, &add("shared")).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let saved = fs::read_to_string(dir.join("conf.d/shared.toml")).expect("read");
+    assert!(saved.contains("127.0.0.1:2"), "{saved}");
+}

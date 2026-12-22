@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use rxh_core::config;
+use rxh_core::toml_error;
 use serde::{Deserialize, Serialize};
 
 use crate::edit;
@@ -407,8 +408,9 @@ impl Access {
 /// Where and why the users file does not parse. Never the source line, which
 /// can hold a password hash.
 fn parse_error(path: &Path, text: &str, err: &toml::de::Error) -> String {
+    let message = toml_error::without_values(err.message());
     let Some(span) = err.span() else {
-        return format!("{}: {}", path.display(), err.message());
+        return format!("{}: {message}", path.display());
     };
     let before = &text[..span.start];
     let line = before.matches('\n').count() + 1;
@@ -417,7 +419,7 @@ fn parse_error(path: &Path, text: &str, err: &toml::de::Error) -> String {
         .next()
         .map_or(0, |last| last.chars().count())
         + 1;
-    format!("{}:{line}:{column}: {}", path.display(), err.message())
+    format!("{}:{line}:{column}: {message}", path.display())
 }
 
 /// Whether `name` is a valid user name: a role name that may also have `.`

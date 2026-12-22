@@ -1,11 +1,15 @@
 //! Command line definition.
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rxh_core::config::AdminListen;
+
+use rxh_core::address;
+
+use crate::client::AdminAddress;
 
 /// RXH: reverse proxy and layer 4 load balancer (HTTP, TCP, UDP) with a
 /// daemon and live upstream management.
@@ -17,14 +21,22 @@ pub(crate) struct Cli {
     #[arg(short, long, global = true, value_name = "FILE", env = "RXH_CONFIG")]
     pub(crate) config: Option<PathBuf>,
 
-    /// Admin API address of the running daemon, `ip:port` or
-    /// `unix//path/to/admin.sock`. Defaults to `[admin] listen` from the
-    /// configuration file, or 127.0.0.1:2019.
+    /// Admin API address of the running daemon: `ip:port` or
+    /// `unix//path/to/admin.sock` on this machine, `https://host:port` on
+    /// another one. Defaults to `[admin] listen` from the configuration
+    /// file, or 127.0.0.1:2019.
     #[arg(long, global = true, value_name = "ADDR", env = "RXH_ADMIN")]
-    pub(crate) admin: Option<AdminListen>,
+    pub(crate) admin: Option<AdminAddress>,
+
+    /// PEM file with the certificate authorities to trust for an
+    /// `https://` admin address, instead of the public ones: a private CA,
+    /// or the self-signed certificate of the daemon.
+    #[arg(long, global = true, value_name = "FILE", env = "RXH_ADMIN_CA")]
+    pub(crate) admin_ca: Option<PathBuf>,
 
     /// Token of the admin API. Defaults to `[admin] token` from the
-    /// configuration file when the address is the one of that file.
+    /// configuration file when the address is the one of that file. Never
+    /// sent to another machine without HTTPS.
     #[arg(
         long,
         global = true,
@@ -37,7 +49,13 @@ pub(crate) struct Cli {
     /// Admin address of the configuration `rxh run` writes when the file
     /// does not exist: the admin API over HTTPS with a self-signed
     /// certificate, and no server. Without it a missing file is an error.
-    #[arg(long, global = true, value_name = "ADDR", env = "RXH_INIT_ADMIN")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "ADDR",
+        env = "RXH_INIT_ADMIN",
+        value_parser = address::parse_listen
+    )]
     pub(crate) init_admin: Option<SocketAddr>,
 
     /// PID file of a daemon started with `rxh start`, which locks it while it
@@ -102,8 +120,15 @@ pub(crate) enum Command {
         count: Option<u32>,
     },
 
-    /// Check the configuration file and exit.
-    Validate,
+    /// Check the configuration file and exit. What can never work is an
+    /// error, what is probably a mistake a warning. The daemon starts with
+    /// both: only what it refuses to load stops it.
+    Validate {
+        /// Do not look for the certificates, keys and directories the file
+        /// names, for a check on another machine.
+        #[arg(long)]
+        skip_files: bool,
+    },
 
     /// Rewrite configuration files in canonical layout: no indentation, one
     /// space around `=`, one blank line before each table, comments kept.
@@ -193,8 +218,14 @@ pub(crate) enum Command {
 
     /// Serve a directory over HTTP right now, without a configuration file.
     FileServer {
-        /// Address to listen on.
-        #[arg(short, long, default_value = "127.0.0.1:8080", value_name = "ADDR")]
+        /// Address to listen on, `:port` for every IPv4 address.
+        #[arg(
+            short,
+            long,
+            default_value = "127.0.0.1:8080",
+            value_name = "ADDR",
+            value_parser = address::parse_listen
+        )]
         listen: SocketAddr,
 
         /// Directory to serve.
@@ -212,12 +243,20 @@ pub(crate) enum Command {
 
     /// Proxy an address to backends right now, without a configuration file.
     ReverseProxy {
-        /// Address to listen on.
-        #[arg(short, long, value_name = "ADDR")]
+        /// Address to listen on, `:port` for every IPv4 address.
+        #[arg(short, long, value_name = "ADDR", value_parser = address::parse_listen)]
         from: SocketAddr,
 
-        /// Backend `host:port`. Repeatable, or several after one `--to`.
-        #[arg(short, long, required = true, num_args = 1.., value_name = "BACKEND")]
+        /// Backend `host:port`, `:port` for this machine. Repeatable, or
+        /// several after one `--to`.
+        #[arg(
+            short,
+            long,
+            required = true,
+            num_args = 1..,
+            value_name = "BACKEND",
+            value_parser = target
+        )]
         to: Vec<String>,
 
         /// Load balancing policy (see `rxh policies`).
@@ -441,16 +480,30 @@ pub(crate) enum ServiceCommand {
 
     /// Add a listener and reload the daemon.
     Add {
-        /// Address to listen on, like `0.0.0.0:8080`. Repeatable.
-        #[arg(short, long, required = true, value_name = "ADDR")]
+        /// Address to listen on, like `127.0.0.1:8080`, or `:8080` for every
+        /// IPv4 address. Repeatable.
+        #[arg(
+            short,
+            long,
+            required = true,
+            value_name = "ADDR",
+            value_parser = address::parse_listen
+        )]
         listen: Vec<SocketAddr>,
 
         /// Protocol.
         #[arg(short, long, value_enum, default_value = "http")]
         protocol: ServiceProtocol,
 
-        /// Forward target: `@pool` or backend addresses. Repeatable.
-        #[arg(short, long, value_name = "TARGET", conflicts_with = "serve")]
+        /// Forward target: `@pool` or backend addresses, `:port` for this
+        /// machine. Repeatable.
+        #[arg(
+            short,
+            long,
+            value_name = "TARGET",
+            conflicts_with = "serve",
+            value_parser = target
+        )]
         to: Vec<String>,
 
         /// Serve static files from this directory (http only).
@@ -482,6 +535,16 @@ pub(crate) enum ServiceCommand {
         /// Service name or one of its listen addresses.
         service: String,
     },
+}
+
+/// A forward target. `:port` is the port of this machine: there is no
+/// connecting to every address, as there is listening on them.
+#[expect(clippy::unnecessary_wraps, reason = "the signature clap takes")]
+fn target(input: &str) -> Result<String, Infallible> {
+    Ok(match input.strip_prefix(':') {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => input.to_owned(),
+    })
 }
 
 /// A duration like `500ms`, rejecting zero.
@@ -566,6 +629,20 @@ mod tests {
             panic!("unexpected parse: {cli:?}");
         };
         assert_eq!(to, ["a:1", "b:2"]);
+
+        let cli = Cli::parse_from(["rxh", "reverse-proxy", "--from", ":80", "--to", ":9000"]);
+        let Some(Command::ReverseProxy { from, to, .. }) = cli.command else {
+            panic!("unexpected parse: {cli:?}");
+        };
+        assert_eq!(from.to_string(), "0.0.0.0:80");
+        assert_eq!(to, ["127.0.0.1:9000"]);
+
+        for listen in ["8080", "localhost:8080"] {
+            let err = Cli::try_parse_from(["rxh", "file-server", "--listen", listen])
+                .expect_err(listen)
+                .to_string();
+            assert!(err.contains("or :8080 for every IPv4 address"), "{err}");
+        }
     }
 
     #[test]
