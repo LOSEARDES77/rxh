@@ -102,6 +102,30 @@
 
 ### Changed
 
+- A path with `..`, `%2F` or a backslash that could belong to more than one
+  route gets `400`. So does a `..` segment on routes with `forward_auth` or in a
+  rewritten path. `X-Forwarded-Uri` sent to `forward_auth` carries the
+  normalized path.
+- In `query` matchers `+` means a space; write `%2B` for a plus.
+- Adding an `https://` backend live is rejected when the pool needs
+  `tls.server_name` or `h2c` for it.
+- `response_header_timeout` counts from the moment the backend has the whole
+  request.
+- `rxh stop` and `rxh upgrade` give WebSocket tunnels their
+  `stream_close_delay`, or `grace_period`, before the process exits.
+- WebSocket tunnels count against `max_connections` and
+  `max_connections_per_ip` until they end.
+- Responses from the cache carry `Age`. `s-maxage`, `max-age` and `Expires` win
+  over `ttl_seconds`.
+- Default pool names of providers no longer join their parts with `-`, so two
+  tenants cannot share a pool by accident: `PROJECT.SERVICE` for Compose,
+  `NAMESPACE.SERVICE.PORT` for Kubernetes, `NAMESPACE.SERVICE` for Nomad outside
+  the `default` namespace. Update dashboards and scripts that use the old names.
+  `rxh.pool` works as before.
+- A starting daemon routes to the containers and catalog instances before it
+  reports ready and opens the admin API, for 10 seconds at most.
+- `POST /config/edit?reload=true` reloads too, and puts the files back if the
+  reload is refused.
 - The Linux release binaries (musl tarballs, `.deb`, `.rpm`) and the Docker
   images are built with profile-guided optimization (`dist/pgo.sh`, trained
   with `rxh-bench --quick`); the macOS binaries are not. Measured on x86_64
@@ -163,6 +187,21 @@
 
 ### Fixed
 
+- A reload with a `udp` server, or onto a busy port, no longer stops all traffic
+  until open connections end. UDP sockets are handed to the new configuration,
+  and a busy port fails the reload at once.
+- A failed reload keeps the backends added or removed live, and open HTTP/3
+  connections.
+- `rxh service` and `rxh pool` put the configuration file back when the daemon
+  refuses the change. A daemon that does not answer in time is reported as
+  "result unknown", not as a rejected reload.
+- A container that asks for a busy port no longer blocks the routes of the
+  others; its route is tried again every 5 seconds.
+- `rxh upgrade` no longer drops provider routes while the new process lists them.
+- `read_timeout` no longer cuts uploads in progress, on `http` and `tcp` servers.
+- A `runtime = "per_core"` reload no longer cuts open WebSockets.
+- Requests an `h2c` backend refuses with `GOAWAY` or `REFUSED_STREAM` are sent
+  again instead of answered with `502`.
 - The images build the dashboard from `crates/server/ui` in a `ui` stage
   (`oven/bun`), instead of embedding the `ui/dist` of the build context,
   which was stale when the sources had changed since its last build. The
@@ -203,6 +242,19 @@
 
 ### Security
 
+- `https://` backends without a `tls` table were sent plain text, credentials
+  included, and their certificate was not checked. They now always get TLS: in
+  named and inline pools, `tcp` servers, mirrors, health checks, backends added
+  live and `srv` members. Health checks sent elsewhere with `health.port` or
+  `health.upstream` use TLS too when the backend does.
+- The response cache could give the response of one user to another. It now
+  follows RFC 9111 for shared caches: requests with `Authorization` or on
+  authenticated routes, `Vary`, `private`, `no-cache` and `no-store`.
+- `uri`, `path` and `query` rules could be avoided with another spelling
+  (`/%61dmin`, `//admin`, `/./admin`). They are now compared normalized;
+  backends still get the original path.
+- A client that sent a broken request body could take healthy backends out of
+  rotation. It now gets `400`, and the backend counts no failure.
 - `serde_json` 1.0.157 fixes RUSTSEC-2026-0649 (a `RawValue` read from a map
   skipped JSON validation), RUSTSEC-2026-0650 (deeply nested input could
   overflow the stack) and RUSTSEC-2026-0659 (a `bool` map key could give a

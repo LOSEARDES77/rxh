@@ -234,6 +234,11 @@ A release people can run without reading the source.
       (`eab_kid` / `eab_hmac_key`) and ARI (`ari = true`), strict SNI
       (`tls_options.strict_sni`), `rxh health` command for container
       `HEALTHCHECK`s, ACME order status in the dashboard (`GET /acme`).
+- [x] Second audit, against real processes (`TASKS.md`), first part: TLS to
+      every `https://` backend, normalized path matching, response cache by
+      RFC 9111, client errors that no longer count against backends, reloads
+      that never wait for open connections, tunnels drained on stop and
+      upgrade, provider pools that do not merge tenants.
 
 ## Near future plans
 
