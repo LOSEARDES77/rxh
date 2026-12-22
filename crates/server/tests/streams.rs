@@ -203,3 +203,37 @@ async fn tunnels_outlive_shutdown_without_stream_close_delay() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(echoes(&mut stream).await, "tunnel kept open");
 }
+
+/// Whether a new connection to `proxy` gets an answer.
+async fn answers(proxy: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect(proxy).await else {
+        return false;
+    };
+    let request = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: testproto\r\n\r\n";
+    if stream.write_all(request).await.is_err() {
+        return false;
+    }
+    let mut byte = [0; 1];
+    matches!(
+        tokio::time::timeout(Duration::from_millis(500), stream.read(&mut byte)).await,
+        Ok(Ok(1))
+    )
+}
+
+#[tokio::test]
+async fn tunnels_count_against_the_connection_limits() {
+    let backend = upgrading_echo_backend().await;
+    for limit in ["max_connections", "max_connections_per_ip"] {
+        let proxy = util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\n{limit} = 2\nforward = \"{backend}\""
+        ))[0];
+        let mut first = open_tunnel(proxy).await;
+        let second = open_tunnel(proxy).await;
+        assert!(!answers(proxy).await, "{limit}: third connection served");
+        assert!(echoes(&mut first).await, "{limit}: tunnel still works");
+
+        // A closed tunnel gives its place back.
+        drop(second);
+        util::eventually(async || answers(proxy).await).await;
+    }
+}

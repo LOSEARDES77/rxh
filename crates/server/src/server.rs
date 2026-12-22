@@ -125,7 +125,7 @@ pub(crate) struct ConnectionContext {
     /// accept like the IP lists.
     countries: CountryLists,
     /// `max_connections_per_ip` and the open connections of each client.
-    pub(crate) per_ip: Option<(usize, Mutex<HashMap<IpAddr, usize>>)>,
+    pub(crate) per_ip: Option<(usize, IpCounts)>,
     match_timeout: Duration,
     /// The HTTP/3 listener of the same server, to ask for `Alt-Svc`.
     http3: OnceLock<Weak<http3::Listener>>,
@@ -157,6 +157,7 @@ impl ConnectionContext {
             logger: Arc::clone(&self.log.logger),
             tracer: tracer.clone(),
             alt_svc,
+            places: None,
         })
     }
 
@@ -167,19 +168,18 @@ impl ConnectionContext {
     }
 }
 
+/// Open connections of each client.
+type IpCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
 /// One connection counted against `max_connections_per_ip`, until dropped.
-pub(crate) struct PerIpSlot<'a> {
-    counts: &'a Mutex<HashMap<IpAddr, usize>>,
+pub(crate) struct PerIpSlot {
+    counts: IpCounts,
     ip: IpAddr,
 }
 
-impl<'a> PerIpSlot<'a> {
+impl PerIpSlot {
     /// Counts one more connection of `ip`, or `None` if it already has `max`.
-    pub(crate) fn acquire(
-        max: usize,
-        counts: &'a Mutex<HashMap<IpAddr, usize>>,
-        ip: IpAddr,
-    ) -> Option<Self> {
+    pub(crate) fn acquire(max: usize, counts: &IpCounts, ip: IpAddr) -> Option<Self> {
         let ip = ip.to_canonical();
         let mut map = counts
             .lock()
@@ -189,11 +189,15 @@ impl<'a> PerIpSlot<'a> {
             return None;
         }
         *count += 1;
-        Some(Self { counts, ip })
+        drop(map);
+        Some(Self {
+            counts: Arc::clone(counts),
+            ip,
+        })
     }
 }
 
-impl Drop for PerIpSlot<'_> {
+impl Drop for PerIpSlot {
     fn drop(&mut self) {
         // Dropped during a panic of the connection task too, where a second
         // panic would abort: a poisoned lock is left alone.
@@ -207,6 +211,13 @@ impl Drop for PerIpSlot<'_> {
             }
         }
     }
+}
+
+/// Places of one TCP connection in `max_connections` and
+/// `max_connections_per_ip`, free again once dropped.
+pub(crate) struct Places {
+    _permit: OwnedSemaphorePermit,
+    _slot: Option<PerIpSlot>,
 }
 
 /// What the listeners of the other runtimes share with the [`Server`] they
@@ -455,7 +466,7 @@ impl Server {
                     countries,
                     per_ip: server
                         .max_connections_per_ip
-                        .map(|max| (max, Mutex::default())),
+                        .map(|max| (max, IpCounts::default())),
                     match_timeout: server.match_timeout,
                     http3: OnceLock::new(),
                 };
@@ -873,7 +884,7 @@ async fn handle_connection(
     mut local: SocketAddr,
     context: Arc<ConnectionContext>,
     stop: watch::Receiver<bool>,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 ) {
     let log_name = &context.log.log_name;
     let mut buffer = Vec::new();
@@ -905,13 +916,17 @@ async fn handle_connection(
         return;
     }
     // Closed without a log line: a client over its limit could flood it.
-    let _slot = match &context.per_ip {
+    let slot = match &context.per_ip {
         Some((max, counts)) => match PerIpSlot::acquire(*max, counts, peer.ip()) {
             Some(slot) => Some(slot),
             None => return,
         },
         None => None,
     };
+    let places = Arc::new(Places {
+        _permit: permit,
+        _slot: slot,
+    });
     // The first byte read and the handshake share one deadline.
     let handshake_deadline = tokio::time::Instant::now()
         + context
@@ -972,13 +987,14 @@ async fn handle_connection(
                         stop,
                         Some(handshake),
                         client_subject,
+                        places,
                     )
                     .await;
                 }
                 Ok(Err(err)) => eprintln!("{log_name} => TLS handshake with {peer} failed: {err}"),
             }
         }
-        None => serve(stream, peer, local, &context, stop, None, None).await,
+        None => serve(stream, peer, local, &context, stop, None, None, places).await,
     }
 }
 
@@ -1014,7 +1030,9 @@ async fn reject_plain_http(mut stream: TcpStream) {
 
 /// Runs the handler of `context` on an accepted (and maybe decrypted)
 /// connection. `handshake` holds what the TLS handshake revealed, and
-/// `client_subject` the subject of the client certificate.
+/// `client_subject` the subject of the client certificate. The connection
+/// keeps `places` until it ends.
+#[allow(clippy::too_many_arguments)]
 async fn serve<S>(
     mut stream: S,
     peer: SocketAddr,
@@ -1023,6 +1041,7 @@ async fn serve<S>(
     stop: watch::Receiver<bool>,
     handshake: Option<Detected>,
     client_subject: Option<HeaderValue>,
+    places: Arc<Places>,
 ) where
     S: tcp::Client + Send + 'static,
 {
@@ -1069,9 +1088,10 @@ async fn serve<S>(
             .await;
         }
         Handler::Http { http2, .. } => {
-            let service = context
+            let mut service = context
                 .http_service(peer, local, client_subject, context.alt_svc())
                 .expect("an HTTP handler has a service");
+            service.places = Some(Arc::clone(&places));
             let activity = Arc::clone(&service.activity);
             let stamp = Stamp::new();
             let io = TokioIo::new(Watched::new(stream, Arc::clone(&stamp)));

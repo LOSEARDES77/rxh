@@ -120,9 +120,15 @@ async fn relay<S: Client>(
         tokio::try_join!(
             splice::copy(client, backend, None, write_limit, |sent| stamp
                 .record_read(sent)),
-            splice::copy(backend, client, read_limit, None, |received| {
-                stamp.record_written(received);
-            }),
+            splice::copy(
+                backend,
+                client,
+                read_limit.map(|limit| (limit, stamp)),
+                None,
+                |received| {
+                    stamp.record_written(received);
+                }
+            ),
         )?;
         return Ok((stamp.read(), stamp.written()));
     }

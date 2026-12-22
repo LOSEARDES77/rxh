@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Notify;
 
 /// HTTP/2 cleartext backend answering with the request version and URI.
@@ -268,5 +269,163 @@ async fn idle_pool_keeps_at_most_the_configured_connections() {
         connections.load(Ordering::SeqCst),
         5,
         "only one idle connection was kept for the second burst"
+    );
+}
+
+/// How a [`refusing_backend`] refuses the first request it gets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refusal {
+    /// `GOAWAY` naming no processed stream, as a restarting server.
+    GoAway,
+    /// `RST_STREAM` with `REFUSED_STREAM`. The connection goes on.
+    RefusedStream,
+}
+
+/// HTTP/2 frame.
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len()).expect("small").to_be_bytes();
+    let mut frame = length[1..].to_vec();
+    frame.extend([kind, flags]);
+    frame.extend(stream.to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
+/// Waits for the end of the next request on `stream`, and returns its
+/// stream ID.
+async fn next_request(stream: &mut TcpStream) -> std::io::Result<u32> {
+    loop {
+        let mut head = [0; 9];
+        stream.read_exact(&mut head).await?;
+        let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+        let mut payload = vec![0; length as usize];
+        stream.read_exact(&mut payload).await?;
+        let (kind, flags) = (head[3], head[4]);
+        // HEADERS or DATA with END_STREAM.
+        if matches!(kind, 0 | 1) && flags & 1 != 0 {
+            return Ok(u32::from_be_bytes([head[5], head[6], head[7], head[8]]));
+        }
+    }
+}
+
+/// HTTP/2 cleartext backend that refuses the first request of its first
+/// `refusing` connections, and answers the others with their method and
+/// body. Returns the address and the number of accepted connections.
+async fn refusing_backend(refusal: Refusal, refusing: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::clone(&connections);
+    tokio::task::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if accepted.fetch_add(1, Ordering::SeqCst) >= refusing {
+                let service = service_fn(|request: Request<Incoming>| async move {
+                    let method = request.method().clone();
+                    let body = request.into_body().collect().await?.to_bytes();
+                    let body = format!("{method} {}", String::from_utf8_lossy(&body));
+                    Ok::<_, hyper::Error>(Response::new(Full::<Bytes>::from(body)))
+                });
+                let connection = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service);
+                tokio::task::spawn(connection);
+                continue;
+            }
+            tokio::task::spawn(async move {
+                let mut preface = [0; 24];
+                stream.read_exact(&mut preface).await?;
+                // SETTINGS and WINDOW_UPDATE with room for 1 MiB more, then
+                // the acknowledgement of the client's settings.
+                let settings = frame(4, 0, 0, &[0, 4, 0, 0x10, 0, 0]);
+                stream.write_all(&settings).await?;
+                stream.write_all(&frame(8, 0, 0, &[0, 0x10, 0, 0])).await?;
+                stream.write_all(&frame(4, 1, 0, &[])).await?;
+                let id = next_request(&mut stream).await?;
+                match refusal {
+                    Refusal::GoAway => {
+                        // Last stream 0, NO_ERROR.
+                        stream.write_all(&frame(7, 0, 0, &[0; 8])).await?;
+                    }
+                    Refusal::RefusedStream => {
+                        stream.write_all(&frame(3, 0, id, &[0, 0, 0, 7])).await?;
+                        while let Ok(id) = next_request(&mut stream).await {
+                            // `:status: 200`, END_STREAM and END_HEADERS.
+                            stream.write_all(&frame(1, 5, id, &[0x88])).await?;
+                        }
+                    }
+                }
+                let _ = next_request(&mut stream).await;
+                std::io::Result::Ok(())
+            });
+        }
+    });
+    (address, connections)
+}
+
+/// Proxy to an `h2c` backend taken out for a minute after one failure.
+fn strict_proxy(backend: SocketAddr) -> SocketAddr {
+    proxy(
+        ", h2c = true, passive = { fail_duration = \"1m\", max_fails = 1 }",
+        backend,
+    )
+}
+
+/// `POST` of `body` through `proxy`.
+async fn post(proxy: SocketAddr, body: Bytes) -> (StatusCode, Bytes) {
+    let stream = TcpStream::connect(proxy).await.expect("connect");
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::task::spawn(connection);
+    let request = Request::post("/")
+        .header("host", "localhost")
+        .body(Full::new(body))
+        .expect("request");
+    let response = sender.send_request(request).await.expect("response");
+    let status = response.status();
+    let body = response.into_body().collect().await.expect("body");
+    (status, body.to_bytes())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_an_h2c_backend_refuses_are_sent_again() {
+    for refusal in [Refusal::GoAway, Refusal::RefusedStream] {
+        let (backend, _) = refusing_backend(refusal, 1).await;
+        let proxy = strict_proxy(backend);
+        let (status, _, body) = util::get(proxy, "/").await;
+        assert_eq!(status, StatusCode::OK, "{refusal:?}");
+        if refusal == Refusal::GoAway {
+            assert_eq!(&body[..], b"GET ");
+        }
+
+        let (backend, _) = refusing_backend(refusal, 1).await;
+        let proxy = strict_proxy(backend);
+        let (status, body) = post(proxy, Bytes::from_static(b"payload")).await;
+        assert_eq!(status, StatusCode::OK, "{refusal:?}");
+        if refusal == Refusal::GoAway {
+            assert_eq!(&body[..], b"POST payload");
+        }
+        // No failure was counted.
+        assert_eq!(util::get(proxy, "/").await.0, StatusCode::OK);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_upload_too_long_to_repeat_is_a_502_without_a_failure() {
+    let (backend, _) = refusing_backend(Refusal::GoAway, 1).await;
+    let proxy = strict_proxy(backend);
+    let (status, _) = post(proxy, Bytes::from(vec![b'x'; 200_000])).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(util::get(proxy, "/").await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backend_that_refuses_everything_counts_as_failing() {
+    let (backend, connections) = refusing_backend(Refusal::GoAway, usize::MAX).await;
+    let proxy = strict_proxy(backend);
+    assert_eq!(util::get(proxy, "/").await.0, StatusCode::BAD_GATEWAY);
+    assert!(connections.load(Ordering::SeqCst) <= 4, "bounded attempts");
+    assert_eq!(
+        util::get(proxy, "/").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
     );
 }

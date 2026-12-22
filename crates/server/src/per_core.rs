@@ -33,6 +33,7 @@ use crate::error::Error;
 use crate::master::{Master, ServerInfo, TcpListeners};
 use crate::registry::Registry;
 use crate::server::Replica;
+use crate::tunnels;
 
 thread_local! {
     static INDEX: Cell<usize> = const { Cell::new(0) };
@@ -138,7 +139,12 @@ impl Worker {
                 // An error means the daemon dropped the generation: stop too.
                 let _ = stop.wait_for(|stop| *stop).await;
             });
-            let _ = self.done.send(master.run().await);
+            let done = self.done;
+            let _ = done.send(master.run().await);
+            // The daemon waits for the last sender, but not for the tunnels,
+            // which live on this runtime.
+            drop(done);
+            tunnels::finish_local().await;
         });
     }
 }

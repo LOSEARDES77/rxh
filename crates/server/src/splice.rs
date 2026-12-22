@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 
+use crate::timeout::Stamp;
+
 /// Most bytes asked of one `splice` call: the default capacity of a pipe.
 const CHUNK: usize = 64 * 1024;
 
@@ -18,12 +20,13 @@ const CHUNK: usize = 64 * 1024;
 /// write side of `to`. Returns the bytes copied; `moved` also receives them as
 /// they reach `to`.
 ///
-/// Fails with `TimedOut` when `from` stays unreadable for `read_limit` or `to`
-/// stays unwritable for `write_limit`.
+/// Fails with `TimedOut` when `from` stays unreadable for `read_limit` while
+/// nothing moves in its [`Stamp`] either, or when `to` stays unwritable for
+/// `write_limit`.
 pub(crate) async fn copy(
     from: &TcpStream,
     to: &TcpStream,
-    read_limit: Option<Duration>,
+    read_limit: Option<(Duration, &Stamp)>,
     write_limit: Option<Duration>,
     moved: impl Fn(u64),
 ) -> io::Result<u64> {
@@ -33,7 +36,13 @@ pub(crate) async fn copy(
         // The pipe is empty here, so `WouldBlock` can only mean that the
         // socket has nothing to read.
         let filled = loop {
-            wait(from.readable(), read_limit).await?;
+            match read_limit {
+                Some((limit, stamp)) => tokio::select! {
+                    ready = from.readable() => ready?,
+                    () = stamp.idle_for(limit, || false) => return Err(no_progress()),
+                },
+                None => from.readable().await?,
+            }
             let spliced = from.try_io(Interest::READABLE, || {
                 splice(from.as_fd(), pipe_in.as_fd(), CHUNK)
             });
@@ -67,6 +76,10 @@ pub(crate) async fn copy(
     }
 }
 
+fn no_progress() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "no progress")
+}
+
 fn retry(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -81,7 +94,7 @@ async fn wait(
     match limit {
         Some(limit) => tokio::time::timeout(limit, ready)
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no progress"))?,
+            .map_err(|_| no_progress())?,
         None => ready.await,
     }
 }
@@ -174,7 +187,8 @@ mod tests {
     async fn silent_source_hits_the_read_limit() {
         let (_source, from) = pair().await;
         let (to, _sink) = pair().await;
-        let limit = Some(Duration::from_millis(50));
+        let stamp = Stamp::new();
+        let limit = Some((Duration::from_millis(50), &*stamp));
         let err = copy(&from, &to, limit, None, |_| {}).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }

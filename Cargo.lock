@@ -2364,6 +2364,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "bytes",
+ "h2",
  "h3",
  "h3-quinn",
  "hickory-resolver",

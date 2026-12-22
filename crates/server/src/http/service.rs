@@ -46,6 +46,7 @@ use crate::http::response_handler::ResponseHandler;
 use crate::log::{self, Logger};
 use crate::metrics;
 use crate::registry::{Registry, Split};
+use crate::server::Places;
 use crate::tracer::{self, Span, Trace, Tracer};
 
 /// Settings of one `[[server]]`, shared by its routes. Several sites can
@@ -149,6 +150,14 @@ pub(crate) struct Route {
 }
 
 impl Route {
+    /// Whether clients pass `basic_auth` or `forward_auth` first.
+    pub(crate) fn authenticates(&self) -> bool {
+        self.basic_auth.is_some()
+            || self.forward_auth.is_some()
+            || self.site.basic_auth.is_some()
+            || self.site.forward_auth.is_some()
+    }
+
     fn cors(&self) -> Option<&Cors> {
         self.cors.as_ref().or(self.site.cors.as_ref())
     }
@@ -486,6 +495,9 @@ pub(crate) struct Service {
     /// `Alt-Svc` value to add to responses that have none: set on HTTP/1.1
     /// and HTTP/2 connections of a server that also serves HTTP/3.
     pub(crate) alt_svc: Option<HeaderValue>,
+    /// Places of a TCP connection in the connection limits, for the tunnel
+    /// that outlives it after an upgrade.
+    pub(crate) places: Option<Arc<Places>>,
 }
 
 /// Response extension set by the proxy for JSON access lines: the backend

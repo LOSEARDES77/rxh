@@ -26,16 +26,18 @@ use rxh_core::config::RetryMatch;
 use rxh_core::pool::{RequestGuard, RetryPermit, SelectContext, Selection, Upstream};
 use tokio::sync::watch;
 
-use crate::http::body::{self, Body, BodyError, Guarded};
-use crate::http::cache::{self, Cache};
+use crate::http::body::BodyError;
+use crate::http::body::{self, Body, Guarded, Upload};
+use crate::http::cache::{self, Cache, Lookup};
 use crate::http::grpc_web;
 use crate::http::headers::{self, Forwarding};
 use crate::http::mirror::{self, Mirror};
 use crate::http::response::{self, BoxResponse};
 use crate::http::service::{Route, Service, Site, UpstreamAddress, UpstreamLatency};
-use crate::http::transport::{Connection, Permit, SendError};
+use crate::http::transport::{self, Connection, Permit, SendError};
 use crate::proxy_protocol;
 use crate::registry::Group;
+use crate::tunnels::Tunnel;
 use crate::upstream::{self, DialError};
 
 /// Pooled connections found closed before a request is written are
@@ -71,12 +73,11 @@ pub(crate) async fn forward(
         .as_ref()
         .filter(|_| request.method() == Method::GET && !upgrade)
         .map(|_| cache::key(group.pool.name(), &host(&request), request.uri()));
-
-    if let (Some(cache), Some(key)) = (&route.cache, &cache_key)
-        && let Some(cached) = cache.get(key)
-    {
-        return cached;
-    }
+    // Before the header rules, which can remove the credentials or add those
+    // of the proxy. A certificate counts once the backend is told of it.
+    let authenticated = route.authenticates()
+        || request.headers().contains_key(header::AUTHORIZATION)
+        || (site.client_subject_header.is_some() && connection.client_subject.is_some());
 
     // What `handle_response` entries need from the request once it is gone.
     let handled = (!route.handle_response.is_empty()).then(|| (head(&request), host(&request)));
@@ -117,6 +118,17 @@ pub(crate) async fn forward(
         if let Some(subject) = &connection.client_subject {
             parts.headers.insert(name.clone(), subject.clone());
         }
+    }
+
+    let lookup = cache_key.map(|key| Lookup {
+        key,
+        headers: parts.headers.clone(),
+        authenticated,
+    });
+    if let (Some(cache), Some(lookup)) = (&route.cache, &lookup)
+        && let Some(cached) = cache.get(lookup)
+    {
+        return cached;
     }
 
     let settings = group.pool.settings();
@@ -265,7 +277,7 @@ pub(crate) async fn forward(
 
     // Loops for retries, and when a pooled connection turned out to be closed
     // before the request was written, which is safe for any method.
-    let (selection, guard, started, (mut upstream_response, permit)) = loop {
+    let (selection, guard, started, upload, (mut upstream_response, permit)) = loop {
         let context = SelectContext {
             peer_ip: connection.peer.ip(),
             client_ip,
@@ -330,6 +342,7 @@ pub(crate) async fn forward(
             selection,
             guard,
             started,
+            upload,
             sent,
         } = attempt;
         let address = selection.upstream.address();
@@ -355,13 +368,14 @@ pub(crate) async fn forward(
                 tokio::time::sleep(settings.try_interval).await;
                 outgoing = rebuild(replay.as_ref().expect("guard checked replay"));
             }
-            Ok(sent) => break (selection, guard, started, sent),
+            Ok(sent) => break (selection, guard, started, upload, sent),
             Err(SendError::Stale(request)) if stale_attempts < MAX_STALE_RETRIES => {
                 stale_attempts += 1;
                 transport.forget(address, preface);
                 outgoing = *request;
             }
             Err(SendError::Stale(_)) => {
+                selection.upstream.record_failure();
                 eprintln!(
                     "{} => upstream {address} keeps closing connections",
                     site.log_name
@@ -371,6 +385,27 @@ pub(crate) async fn forward(
             // The backend is not to blame for a request cut short by the limit.
             Err(SendError::Failed(_)) if was_too_large() => {
                 return response::payload_too_large();
+            }
+            Err(SendError::Failed(err)) if client_failed(upload.as_deref()) => {
+                return unreadable_body(site, &err, /* too_large= */ false);
+            }
+            // `read_timeout` passed while the backend waited for the client.
+            Err(SendError::Failed(err))
+                if upload.as_ref().is_some_and(|upload| upload.is_waiting())
+                    && transport::is_idle_timeout(&err) =>
+            {
+                eprintln!(
+                    "{} => the client sent nothing more of the request body within read_timeout",
+                    site.log_name
+                );
+                return response::plain(StatusCode::REQUEST_TIMEOUT, "HTTP 408 REQUEST TIMEOUT");
+            }
+            Err(SendError::Refused(err)) => {
+                eprintln!(
+                    "{} => upstream {address} refused a request too long to send again: {err}",
+                    site.log_name
+                );
+                return response::bad_gateway();
             }
             Err(SendError::Failed(err)) => {
                 selection.upstream.record_failure();
@@ -405,7 +440,11 @@ pub(crate) async fn forward(
         tokio::task::spawn(tunnel(
             client_upgrade,
             server_upgrade,
-            (guard, permit, retry_permit),
+            (
+                Tunnel::open(site.stream_close.is_some()),
+                connection.places.clone(),
+                (guard, permit, retry_permit),
+            ),
             site.stream_timeout,
             site.stream_close.clone(),
         ));
@@ -452,6 +491,9 @@ pub(crate) async fn forward(
         let (parts, body) = client_response.into_parts();
         client_response = match body::buffer(body, settings.response_buffers).await {
             Ok(buffered) => Response::from_parts(parts, buffered),
+            Err(err) if client_failed(upload.as_deref()) => {
+                return unreadable_body(site, &err, was_too_large());
+            }
             Err(err) => {
                 selection.upstream.record_failure();
                 eprintln!(
@@ -475,8 +517,8 @@ pub(crate) async fn forward(
         &site.via,
     );
 
-    if let (Some(cache), Some(key)) = (&route.cache, cache_key) {
-        client_response = store(cache, key, client_response).await;
+    if let (Some(cache), Some(lookup)) = (&route.cache, lookup) {
+        client_response = store(cache, lookup, client_response).await;
     }
 
     if let Some(cookie) = selection.set_cookie
@@ -501,6 +543,8 @@ struct Attempt {
     selection: Selection,
     guard: RequestGuard,
     started: Instant,
+    /// Progress of the request body, if there is one.
+    upload: Option<Arc<Upload>>,
     /// `None` when `response_header_timeout` passed first.
     sent: Option<Result<(Response<Incoming>, Permit), SendError>>,
 }
@@ -526,7 +570,9 @@ struct Exchange<'a> {
 
 impl Exchange<'_> {
     /// Sends `request` on `connection` and waits for the response headers,
-    /// for `response_header_timeout` at most.
+    /// for `response_header_timeout` at most once the body was sent. A
+    /// request the backend refused comes back as [`SendError::Stale`] if it
+    /// can be sent again.
     async fn round_trip(
         self,
         selection: Selection,
@@ -541,28 +587,58 @@ impl Exchange<'_> {
         let started = Instant::now();
 
         let transport = &self.group.transport;
+        // Only HTTP/2 backends can refuse a request.
+        let copy = transport.is_h2c().then(|| head(&request));
+        let mut upload = None;
+        if !hyper::body::Body::is_end_stream(request.body()) {
+            request = request.map(|body| {
+                let (body, progress) = Upload::track(body, /* replayable= */ copy.is_some());
+                upload = Some(progress);
+                body
+            });
+        }
         let sent = transport.send(&selection.upstream, self.preface, connection, request);
         let timeout =
             self.response_header_timeout
                 .or(self.group.pool.settings().response_header_timeout);
-        let sent = match timeout {
-            Some(limit) => match tokio::time::timeout(limit, sent).await {
-                Ok(sent) => Some(sent),
-                Err(_) => {
-                    selection.upstream.record_failure();
-                    eprintln!(
-                        "{} => upstream {address} sent no response headers within {limit:?}",
-                        self.site.log_name
-                    );
-                    None
-                }
-            },
-            None => Some(sent.await),
+        let expired = async {
+            match (timeout, &upload) {
+                (Some(limit), Some(upload)) => upload.unanswered_for(limit).await,
+                (Some(limit), None) => tokio::time::sleep(limit).await,
+                (None, _) => std::future::pending().await,
+            }
+        };
+        let sent = tokio::select! {
+            biased;
+            sent = sent => Some(sent),
+            () = expired => {
+                selection.upstream.record_failure();
+                eprintln!(
+                    "{} => upstream {address} sent no response headers within {:?}",
+                    self.site.log_name,
+                    timeout.unwrap_or_default()
+                );
+                None
+            }
+        };
+        let sent = match (sent, copy) {
+            (Some(Err(SendError::Refused(err))), Some(copy)) => {
+                let body = match &upload {
+                    Some(upload) => upload.rewind(),
+                    None => Some(body::empty()),
+                };
+                Some(Err(match body {
+                    Some(body) => SendError::Stale(Box::new(rebuild(&copy).map(|_| body))),
+                    None => SendError::Refused(err),
+                }))
+            }
+            (sent, _) => sent,
         };
         Attempt {
             selection,
             guard,
             started,
+            upload,
             sent,
         }
     }
@@ -617,8 +693,14 @@ async fn race(
     }
 }
 
+/// Whether a request failed because its body could not be read, which is not
+/// the fault of the backend.
+fn client_failed(upload: Option<&Upload>) -> bool {
+    upload.is_some_and(Upload::failed)
+}
+
 /// Answer to a request whose body could not be read.
-fn unreadable_body(site: &Site, err: &BodyError, too_large: bool) -> BoxResponse {
+fn unreadable_body(site: &Site, err: &dyn std::error::Error, too_large: bool) -> BoxResponse {
     if too_large {
         return response::payload_too_large();
     }
@@ -704,7 +786,7 @@ fn batches(headers: &HeaderMap) -> bool {
 }
 
 /// Buffers and caches the response when it is small and storable.
-async fn store(cache: &Cache, key: String, response: BoxResponse) -> BoxResponse {
+async fn store(cache: &Cache, request: Lookup, response: BoxResponse) -> BoxResponse {
     let (parts, body) = response.into_parts();
 
     let declared_len = parts
@@ -714,14 +796,14 @@ async fn store(cache: &Cache, key: String, response: BoxResponse) -> BoxResponse
         .and_then(|value| value.parse::<usize>().ok());
     let fits = declared_len.is_some_and(|len| len <= cache.max_body_bytes());
 
-    if !Cache::is_storable(&parts) || !fits {
+    let Some(lifetime) = cache.lifetime(&request, &parts).filter(|_| fits) else {
         return Response::from_parts(parts, body);
-    }
+    };
 
     match Limited::new(body, cache.max_body_bytes()).collect().await {
         Ok(collected) => {
             let bytes: Bytes = collected.to_bytes();
-            cache.put(key, &parts, bytes.clone());
+            cache.put(request, &parts, bytes.clone(), lifetime);
             Response::from_parts(parts, body::full(bytes))
         }
         Err(_) => response::bad_gateway(),
@@ -791,10 +873,11 @@ fn host<B>(request: &Request<B>) -> String {
 /// Copies bytes both ways between an upgraded client and backend (WebSocket
 /// or any other protocol). Runs until either side closes, `stream_timeout`
 /// passes, or `stream_close_delay` passes after the listener shut down.
+/// `_guard` is what the tunnel holds meanwhile.
 async fn tunnel(
     client: OnUpgrade,
     server: OnUpgrade,
-    _guard: (RequestGuard, Permit, Option<RetryPermit>),
+    _guard: impl Send,
     stream_timeout: Option<Duration>,
     stream_close: Option<(Duration, watch::Receiver<bool>)>,
 ) {

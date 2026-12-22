@@ -36,7 +36,7 @@ watch = true
 
 | Key | Default | Description |
 |---|---|---|
-| `grace_period` | unset (wait forever) | Time open connections get to finish on stop or reload before they are closed. Idle keep-alive HTTP connections are closed right away. |
+| `grace_period` | unset (wait forever) | Time open connections get to finish on stop or reload before they are closed. Idle keep-alive HTTP connections are closed right away. On stop and upgrade, WebSocket tunnels get this time too (or their `stream_close_delay`, if shorter); a reload never waits for them. |
 | `runtime` | `"shared"` | Threading model of the listeners: `"shared"` or `"per_core"`, see [Runtime](#runtime). |
 | `watch` | `false` | Reload when the file or one of its included files changes, see [Watching the files](#watching-the-files). |
 | `include` | `[]` | Files merged into this one, see [Includes](#includes). Must come before the first `[table]`. |
@@ -397,7 +397,8 @@ servers and the admin API. The new process loads the configuration file,
 its listeners use the sockets whose address equals their `listen`, and it
 tells the old process once everything is up. The old process then stops
 accepting, lets its open connections finish as on `rxh stop` (`grace_period`,
-`stream_close_delay`) and exits. Both processes share the sockets in between,
+`stream_close_delay`) and exits. WebSocket tunnels end with the old process
+unless one of those two keys gives them time. Both processes share the sockets in between,
 so no connection is refused and nothing waiting in a backlog is lost.
 
 - If the new process exits before it is ready (a configuration the new
@@ -2901,10 +2902,10 @@ appear in `rxh status`; inline pools are named `server[INDEX]#PATTERN` or
 | `retry_budget` | unset | Envoy `retry_budget` | `{ percent = 20, min_retries = 3 }`: bound on the requests of the pool that are retrying or hedged at the same time, see [Retry budgets and hedging](#retry-budgets-and-hedging). |
 | `hedge_delay` | unset | Envoy `hedge_policy` | A retryable HTTP request without response headers after this long is also sent to a second backend; the first response wins, see [Retry budgets and hedging](#retry-budgets-and-hedging). `0` is rejected. |
 | `dial_timeout` | `"3s"` | `dial_timeout` | Connect timeout. |
-| `response_header_timeout` | `"60s"` | `response_header_timeout` | Time from sending the request to receiving the response headers. On expiry the client gets `504 Gateway Timeout` and the backend counts a passive failure. The default matches Nginx `proxy_read_timeout`; give long-polling backends that hold the response headers longer a larger value (`0` is rejected). |
-| `read_timeout` | unset | `read_timeout` | An upstream read that makes no progress for this long fails the connection (also idle pooled connections and upgraded tunnels). |
+| `response_header_timeout` | `"60s"` | `response_header_timeout` | Time the backend has for the response headers once it has the whole request. While a request body is on its way, the time starts again with each piece the backend takes, and does not run while rxh waits for the client. On expiry the client gets `504 Gateway Timeout` and the backend counts a passive failure. The default matches Nginx `proxy_read_timeout`; give long-polling backends that hold the response headers longer a larger value (`0` is rejected). |
+| `read_timeout` | unset | `read_timeout` | A connection to the backend on which nothing arrives and nothing is sent for this long fails (also idle pooled connections, upgraded tunnels and `tcp` connections). Data sent to the backend counts, so a long upload is not cut. A client that stops sending its request body for this long gets `408 Request Timeout`, and the backend counts no failure. |
 | `write_timeout` | unset | `write_timeout` | An upstream write that makes no progress for this long fails the connection. |
-| `h2c` | `false` | `h2c://` | Speak cleartext HTTP/2 to the backends, over `http2_conns_per_host` shared connections each. |
+| `h2c` | `false` | `h2c://` | Speak cleartext HTTP/2 to the backends, over `http2_conns_per_host` shared connections each. A request the backend refuses without processing it (`GOAWAY`, `REFUSED_STREAM`, as a restarting server does) is sent again on another connection, whatever its method and `retries`, unless more than 64 KiB of its body were sent: then the client gets `502`. |
 | `grpc_web` | `false` | Envoy `grpc_web` | Translate gRPC-Web requests to gRPC and the responses back, see [gRPC-Web](#grpc-web). Needs `h2c`. |
 | `http2_conns_per_host` | `1` | | HTTP/2 connections kept open to each backend of an `h2c` pool. The first requests open them, later ones use them in turn, and a closed one is replaced by the next request. More than one helps when a backend limits the concurrent streams of a connection, or when one TCP connection is the bottleneck. A burst on a backend without any open connection may open more; those carry one request and are closed. `0` is rejected. Ignored without `h2c`. |
 | `keepalive` | `"2m"` | `keepalive` | How long idle upstream HTTP connections are kept. `"0s"` disables pooling. |
@@ -3372,14 +3373,14 @@ socket, except that `http` servers listing the same address share one socket
 | `basic_auth` | | `{ users, realm }`: ask for a user name and password, see [Basic auth](#basic-auth) (http only). |
 | `forward_auth` | | `{ url, copy_headers, timeout }`: let an external service (Authelia, Authentik, oauth2-proxy) decide, see [Forward auth](#forward-auth) (http only). |
 | `error_pages` | | `{ "404" = "404.html", "5xx" = "50x.html" }`: files replacing the body of the errors rxh answers itself, see [Error pages](#error-pages) (http only). |
-| `max_connections_per_ip` | | Concurrent connections of one client IP; more are closed on accept, see [Connections per client](#connections-per-client) (http and tcp). QUIC connections count too. |
+| `max_connections_per_ip` | | Concurrent connections of one client IP; more are closed on accept, see [Connections per client](#connections-per-client) (http and tcp). WebSocket tunnels count until they end. QUIC connections count too. |
 | `proxy_protocol` | | `"v1"` or `"v2"`: send a PROXY protocol header with the client address on every new connection to a backend, see [PROXY protocol output](#proxy-protocol-output) (http and tcp). |
 | `proxy_protocol_in` | `false` | Require a PROXY protocol header (v1 or v2) at the start of every connection and use its source address as the client address and its destination as the address connected to, see [PROXY protocol input](#proxy-protocol-input) (http and tcp). Set `trusted_proxies` too: with it empty any directly connecting client can spoof its address. |
 | `match_timeout` | `"3s"` | Time a client has to send the PROXY header (`proxy_protocol_in`) and, on `tcp` servers with layer 4 matchers, the first bytes the matchers look at. |
 | `read_header_timeout` | `"30s"` (TLS handshake `"10s"`) | Time a client has to send the request headers; slower clients are disconnected (http only). It also bounds the TLS handshake (`http` and `tcp` servers with `tls`) and the time to the first complete request head of a connection, HTTP/2 included, so clients that connect and send nothing are closed too. When unset, request heads get 30 seconds and TLS handshakes 10 seconds. On a listener shared by several http servers, this and `idle_timeout` come from the first server. |
 | `idle_timeout` | `"5m"` (http), unset (tcp) | Keep-alive HTTP connections without traffic and without requests in flight for this long are closed, HTTP/1 and HTTP/2 alike; for HTTP/3, connections without requests in flight, see [HTTP/3](#http3). For `tcp`, a connection with no traffic in either direction for this long is closed; unset, it never is. |
 | `stream_timeout` | unset | Maximum lifetime of upgraded HTTP tunnels (WebSockets) and of `tcp` connections. |
-| `stream_close_delay` | unset | Upgraded HTTP tunnels (WebSockets) are closed this long after the listener stops, on a reload that replaces it or on shutdown; `"0s"` closes them at once, like Caddy's default. Spreading the reconnects of many clients over the delay avoids a thundering herd. Unset keeps tunnels open across reloads until either side ends them (on daemon exit they end with the process). Example: `stream_close_delay = "5m"` (http only). |
+| `stream_close_delay` | unset | Upgraded HTTP tunnels (WebSockets) are closed this long after the listener stops, on a reload that replaces it or on shutdown; `"0s"` closes them at once, like Caddy's default. Spreading the reconnects of many clients over the delay avoids a thundering herd. Unset keeps tunnels open across reloads until either side ends them. `rxh stop` and `rxh upgrade` wait for the delay, for `grace_period` at most if that is set; with neither key, tunnels end with the process. Example: `stream_close_delay = "5m"` (http only). |
 | `udp_idle_timeout` | `"60s"` | Idle time after which a UDP client session ends (udp only), above `0s`. |
 | `request`, `response`, `cache`, `encode` | | Same as in `match` entries, for the single pattern form. |
 
@@ -3856,7 +3857,7 @@ match = [
 | `response.headers.set` / `add` / `remove` / `replace` | Same for the response. |
 | `response.headers.via` | `{ extend = true }` appends this proxy to `Via`. |
 | `response.headers.server` | `{ override = true, version = true }`: replace the backend `Server` header with `rxh/VERSION`. |
-| `cache` | `{ enabled = true, ttl_seconds = 30, max_entries = 1024, max_body_bytes = 1048576 }`: cache `200` responses to `GET` requests that have a `Content-Length` up to `max_body_bytes` and no `Set-Cookie`, `no-store` or `private`. |
+| `cache` | `{ enabled = true, ttl_seconds = 30, max_entries = 1024, max_body_bytes = 1048576 }`: cache `200` responses to `GET` requests that have a `Content-Length` up to `max_body_bytes`, see [Response cache](#response-cache). |
 
 Header rules apply in this order: `remove`, `replace`, `set`, `add`.
 
@@ -3913,6 +3914,39 @@ when it would end up in the path built by a `rewrite`.
 Path parameters (`/admin;x=1`) and the case of letters are not normalized:
 for a backend that ignores them, write rules that cover both (`"/admin*"`),
 or allow what is public instead of denying what is not.
+||||||| base
+
+### Response cache
+
+```toml
+[[server]]
+listen = "0.0.0.0:80"
+forward = "@web"
+cache = { enabled = true, ttl_seconds = 30 }
+```
+
+The cache is shared by all clients and follows the rules of RFC 9111 for
+shared caches:
+
+- A response is not stored with `Set-Cookie`, with `Vary: *`, or with
+  `no-store`, `no-cache` or `private` in `Cache-Control`, nor when the request
+  says `no-store`.
+- A response is kept for its `s-maxage`, else its `max-age`, else until its
+  `Expires`, minus the `Age` it came with. `ttl_seconds` is only for responses
+  without any of them, so a backend can ask for a longer time.
+- With `Vary`, each combination of the named request headers has its own
+  entry. Every one counts toward `max_entries`.
+- Requests of authenticated clients are neither stored nor answered from the
+  cache, unless the response says `public` or `s-maxage`. These are requests
+  with an `Authorization` header, on routes with `basic_auth` or
+  `forward_auth`, or with a client certificate and `client_subject_header`.
+- A request with `no-cache`, `no-store` or a `max-age` below the age of the
+  stored response goes to the backend. Responses from the cache carry `Age`.
+
+A `Cookie` alone does not keep a response out of the cache: a backend whose
+pages depend on a session cookie must send `private` (or `Vary: Cookie`).
+The response header rules of the route apply before the response is stored,
+so `response.headers.set` can add a `Cache-Control` the backend does not send.
 
 ### IP allow and deny lists
 
@@ -4081,7 +4115,8 @@ The client is the peer of the connection, or the source of the PROXY header:
 `X-Forwarded-For` is not known when a connection is accepted, so behind an
 HTTP proxy that does not send a PROXY header every client shares the proxy's
 count; use `rate_limit` there. It counts connections, not requests: an
-HTTP/2 connection with many streams counts once. Connections that survive a
+HTTP/2 connection with many streams counts once, and a WebSocket counts until
+its tunnel ends, here and in `max_connections`. Connections that survive a
 reload are not counted by the new listeners. `udp` servers do not take it.
 
 ### Authentication

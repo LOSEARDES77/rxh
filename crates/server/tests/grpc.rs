@@ -258,7 +258,7 @@ async fn grpc_web_text_is_base64_both_ways() {
 
     // A body that is not base64 never becomes a gRPC call.
     let (status, _, _) = call(proxy, "application/grpc-web-text", b"!!!!".to_vec()).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(grpc.called.lock().unwrap().is_none());
 }
 

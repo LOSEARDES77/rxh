@@ -22,6 +22,7 @@ bcrypt.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+h2.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
 hickory-resolver.workspace = true

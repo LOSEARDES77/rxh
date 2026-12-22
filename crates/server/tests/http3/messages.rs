@@ -455,3 +455,29 @@ async fn forwards_an_http3_request_as_http11() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_and_reset_uploads_leave_the_backend_in_rotation() {
+    let (backend, _) = util::echo_backend().await;
+    let proxy = Proxy::start(|site| {
+        format!(
+            "[upstream.api]\nbackends = [\"{backend}\"]\n\
+             passive = {{ fail_duration = \"1m\", max_fails = 1 }}\n\
+             [[server]]\nlisten = \"{}\"\nforward = \"@api\"\ntls = {}\n",
+            site.listen, site.tls
+        )
+    })
+    .await;
+
+    // Ends short of its `Content-Length`.
+    let mut frames = headers_frame("POST", "/", &[("content-length", "10")]);
+    frames.extend(data_frame(b"abc"));
+    let _ = proxy.connect("localhost").await.send_raw(&frames).await;
+    assert_eq!(proxy.get("/").await.status, StatusCode::OK);
+
+    let request = Request::post("https://localhost/").body(()).unwrap();
+    let mut client = proxy.connect("localhost").await;
+    client.send_and_reset(request, b"part").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(proxy.get("/").await.status, StatusCode::OK);
+}

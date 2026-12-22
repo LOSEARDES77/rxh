@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full};
@@ -2966,4 +2966,170 @@ async fn health_follows_the_daemon_and_json_events_tell_its_life() {
     );
     assert_eq!(events[2]["level"], "error");
     assert!(events.iter().all(|event| event["ts"].is_string()));
+}
+
+/// Backend that switches protocols and then echoes.
+#[cfg(target_os = "linux")]
+async fn upgrading_backend() -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::task::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::task::spawn(async move {
+                let mut buffer = [0; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\n\
+                            Upgrade: testproto\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes()).await;
+                while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+                    let _ = stream.write_all(&buffer[..read]).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+/// True if a byte sent through the tunnel comes back.
+#[cfg(target_os = "linux")]
+async fn echoes(tunnel: &mut TcpStream) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut byte = [0; 1];
+    let echo = async {
+        tunnel.write_all(b"x").await?;
+        tunnel.read_exact(&mut byte).await
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), echo).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Opens an upgraded tunnel through the proxy on `web`, once it listens.
+#[cfg(target_os = "linux")]
+async fn open_tunnel(web: SocketAddr) -> TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for _ in 0..250 {
+        if let Ok(mut stream) = TcpStream::connect(web).await {
+            let head = "GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\n\
+                        Upgrade: testproto\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.expect("request");
+            let mut answer = [0; 4096];
+            let read = stream.read(&mut answer).await.expect("answer");
+            assert!(answer[..read].starts_with(b"HTTP/1.1 101"));
+            assert!(echoes(&mut stream).await);
+            return stream;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("nothing listens on {web}");
+}
+
+/// Configuration of a tunnel test, with `top` keys and `server` keys.
+#[cfg(target_os = "linux")]
+fn tunnel_config(
+    [admin, web, backend]: [SocketAddr; 3],
+    runtime: &str,
+    top: &str,
+    server: &str,
+) -> String {
+    format!(
+        "runtime = \"{runtime}\"\n{top}\n[admin]\nlisten = \"{admin}\"\n\
+         [[server]]\nlisten = \"{web}\"\nforward = \"{backend}\"\n{server}\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_and_upgrade_give_tunnels_their_time() {
+    let limits = [
+        ("", "stream_close_delay = \"1500ms\""),
+        ("grace_period = \"1500ms\"", ""),
+        // The shorter one counts.
+        ("grace_period = \"1500ms\"", "stream_close_delay = \"1m\""),
+    ];
+    for runtime in ["shared", "per_core"] {
+        for command in ["stop", "upgrade"] {
+            for (top, server) in limits {
+                let case = format!("{runtime} {command} {top} {server}");
+                let addresses = [free_address(), free_address(), upgrading_backend().await];
+                let [admin, web, _] = addresses;
+                let directory = tempfile::tempdir().expect("temp dir");
+                let dir = directory.path();
+                let config = tunnel_config(addresses, runtime, top, server);
+                std::fs::write(dir.join("rxh.toml"), config).expect("write");
+                let daemon = start_daemon(dir);
+                let pid = daemon.0.id();
+                let mut tunnel = open_tunnel(web).await;
+
+                let started = Instant::now();
+                let signal = if command == "stop" { "-TERM" } else { "-USR2" };
+                let sent = kill_command()
+                    .args([signal, &pid.to_string()])
+                    .status()
+                    .expect("kill runs");
+                assert!(sent.success());
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                assert!(echoes(&mut tunnel).await, "{case}: cut at once");
+                wait_for_exit(pid).await;
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed >= Duration::from_millis(1400),
+                    "{case}: {elapsed:?}"
+                );
+                assert!(!echoes(&mut tunnel).await, "{case}");
+
+                if command == "upgrade" {
+                    let _guard = Background(Some(daemon_pid(dir, &admin.to_string())));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnels_survive_reloads_and_delay_nothing_without_a_limit() {
+    for runtime in ["shared", "per_core"] {
+        let addresses = [free_address(), free_address(), upgrading_backend().await];
+        let [admin, web, _] = addresses;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let config = tunnel_config(addresses, runtime, "", "");
+        std::fs::write(dir.join("rxh.toml"), &config).expect("write");
+        let daemon = start_daemon(dir);
+        let pid = daemon.0.id();
+        let mut first = open_tunnel(web).await;
+
+        // The UDP server makes the last reload stop the old listeners first.
+        let udp = format!(
+            "{config}[[server]]\nprotocol = \"udp\"\nlisten = \"{}\"\nforward = \"127.0.0.1:9\"\n",
+            free_address()
+        );
+        for config in [&config, &udp, &udp] {
+            std::fs::write(dir.join("rxh.toml"), config).expect("write");
+            let started = Instant::now();
+            assert_success(&rxh(dir, admin, &["reload"]));
+            assert!(started.elapsed() < Duration::from_secs(3), "{runtime}");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(echoes(&mut first).await, "{runtime}: cut by a reload");
+
+        let cpus = std::thread::available_parallelism().expect("known").get();
+        let serving = if runtime == "per_core" { cpus } else { 0 };
+        // The runtime of the old configuration ends with its last tunnel.
+        drop(first);
+        wait_for_per_core_threads(pid, serving).await;
+
+        // Nothing limits this one, so it ends with the process.
+        let _second = open_tunnel(web).await;
+        let started = Instant::now();
+        assert_success(&rxh(dir, admin, &["stop"]));
+        wait_for_exit(pid).await;
+        assert!(started.elapsed() < Duration::from_secs(3), "{runtime}");
+    }
 }

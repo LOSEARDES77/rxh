@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Sleep, sleep};
 
-/// Fails an operation that stays pending longer than `limit`.
+/// Fails an operation that stays pending longer than `limit` without progress.
 #[derive(Debug, Default)]
 struct Limit {
     limit: Option<Duration>,
@@ -21,10 +21,13 @@ struct Limit {
 }
 
 impl Limit {
+    /// Outcome of an operation that returned `result`. `progress` is the last
+    /// time something else moved, which pushes the deadline back.
     fn poll<T>(
         &mut self,
         cx: &mut Context<'_>,
         result: Poll<io::Result<T>>,
+        progress: Option<Instant>,
     ) -> Poll<io::Result<T>> {
         let Some(limit) = self.limit else {
             return result;
@@ -34,23 +37,28 @@ impl Limit {
             return result;
         }
         let timer = self.sleep.get_or_insert_with(|| Box::pin(sleep(limit)));
-        match timer.as_mut().poll(cx) {
-            Poll::Ready(()) => {
+        while timer.as_mut().poll(cx).is_ready() {
+            let left = progress.map_or(Duration::ZERO, |at| limit.saturating_sub(at.elapsed()));
+            if left.is_zero() {
                 self.sleep = None;
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "no progress")))
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "no progress")));
             }
-            Poll::Pending => Poll::Pending,
+            timer.as_mut().reset(tokio::time::Instant::now() + left);
         }
+        Poll::Pending
     }
 }
 
 /// Stream whose reads and writes fail with `TimedOut` after making no
-/// progress for the configured time.
+/// progress for the configured time. A peer that takes what is written to it
+/// has nothing to answer yet, so writes count as progress of a read.
 #[derive(Debug)]
 pub(crate) struct Timed<S> {
     inner: S,
     read: Limit,
     write: Limit,
+    /// Last write, kept while reads have a limit.
+    written: Option<Instant>,
 }
 
 impl<S> Timed<S> {
@@ -65,6 +73,7 @@ impl<S> Timed<S> {
                 limit: write,
                 sleep: None,
             },
+            written: None,
         }
     }
 
@@ -88,7 +97,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Timed<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
-        this.read.poll(cx, result)
+        this.read.poll(cx, result, this.written)
     }
 }
 
@@ -100,13 +109,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
-        this.write.poll(cx, result)
+        if this.read.limit.is_some() && matches!(result, Poll::Ready(Ok(1..))) {
+            this.written = Some(Instant::now());
+        }
+        this.write.poll(cx, result, None)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_flush(cx);
-        this.write.poll(cx, result)
+        this.write.poll(cx, result, None)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -155,7 +167,8 @@ impl Stamp {
         self.written.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    fn touch(&self) {
+    /// Records traffic now.
+    pub(crate) fn touch(&self) {
         let millis = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_millis.store(millis, Ordering::Relaxed);
     }

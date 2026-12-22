@@ -105,8 +105,11 @@ pub(crate) enum Connection {
         permit: Permit,
     },
 
-    /// Shared HTTP/2 connection.
-    Http2(http2::SendRequest<Body>),
+    /// Shared HTTP/2 connection. `reused` if it was open already.
+    Http2 {
+        sender: http2::SendRequest<Body>,
+        reused: bool,
+    },
 }
 
 /// Why [`Transport::send`] failed.
@@ -115,6 +118,11 @@ pub(crate) enum SendError {
     /// A pooled connection was closed before the request was written. The
     /// request is returned untouched and can go to any backend.
     Stale(Box<Request<Body>>),
+
+    /// The backend answered that it did not process the request (RFC 9113,
+    /// section 8.7), so it can be sent again whatever its method. That is no
+    /// failure: restarting servers do it routinely.
+    Refused(io::Error),
 
     /// The request failed after it may have reached the backend.
     Failed(io::Error),
@@ -174,7 +182,12 @@ impl Transport {
     pub(crate) async fn connect(&self, address: &str, preface: &[u8]) -> io::Result<Connection> {
         if self.h2c {
             let dial: Option<Http2Dial<'_>> = match self.pick_http2(address) {
-                Ok(sender) => return Ok(Connection::Http2(sender)),
+                Ok(sender) => {
+                    return Ok(Connection::Http2 {
+                        sender,
+                        reused: true,
+                    });
+                }
                 Err(dial) => dial,
             };
 
@@ -201,7 +214,10 @@ impl Transport {
                     pool.senders.push(sender.clone());
                 }
             }
-            return Ok(Connection::Http2(sender));
+            return Ok(Connection::Http2 {
+                sender,
+                reused: false,
+            });
         }
 
         let permit = self.acquire(address).await;
@@ -375,10 +391,27 @@ impl Transport {
         request: Request<Body>,
     ) -> Result<(Response<Incoming>, Permit), SendError> {
         match connection {
-            Connection::Http2(mut sender) => match sender.send_request(request).await {
-                Ok(response) => Ok((response, None)),
-                Err(err) => Err(SendError::Failed(io::Error::other(err))),
-            },
+            Connection::Http2 { mut sender, reused } => {
+                match sender.try_send_request(request).await {
+                    Ok(response) => Ok((response, None)),
+                    Err(mut err) => match err.take_message() {
+                        Some(request) if reused => Err(SendError::Stale(Box::new(request))),
+                        message => {
+                            let err = err.into_error();
+                            // Canceled: the connection ended while the
+                            // request waited for its stream.
+                            let unsent = message.is_none() && reused && err.is_canceled();
+                            let refused = unsent || is_refusal(&err);
+                            let err = io::Error::other(err);
+                            Err(if refused {
+                                SendError::Refused(err)
+                            } else {
+                                SendError::Failed(err)
+                            })
+                        }
+                    },
+                }
+            }
             Connection::Http1 {
                 mut sender,
                 reused,
@@ -415,10 +448,22 @@ impl Transport {
     }
 }
 
+/// True when the backend says with `GOAWAY` or `REFUSED_STREAM` that it did
+/// not process the request. The h2 crate gives the `GOAWAY` error only to
+/// the streams above the last one the backend names as processed.
+fn is_refusal(err: &hyper::Error) -> bool {
+    std::error::Error::source(err)
+        .and_then(|source| source.downcast_ref::<h2::Error>())
+        .is_some_and(|err| {
+            err.is_remote()
+                && (err.is_go_away() || err.reason() == Some(h2::Reason::REFUSED_STREAM))
+        })
+}
+
 /// True when `err` was caused by the upstream `read_timeout` firing, which
 /// is how idle pooled connections end.
-fn is_idle_timeout(err: &hyper::Error) -> bool {
-    let mut source = std::error::Error::source(err);
+pub(crate) fn is_idle_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = err.source();
     while let Some(inner) = source {
         if let Some(io) = inner.downcast_ref::<io::Error>()
             && io.kind() == io::ErrorKind::TimedOut

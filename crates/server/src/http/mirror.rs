@@ -149,6 +149,7 @@ async fn copy(group: &Group, mut request: Request<Body>, client: &Client) -> Res
             group.transport.forget(address, preface);
             Err(format!("upstream {address} closed a pooled connection"))
         }
+        Err(SendError::Refused(err)) => Err(format!("upstream {address} refused it: {err}")),
         Err(SendError::Failed(err)) => {
             selection.upstream.record_failure();
             Err(format!("upstream {address} failed: {err}"))

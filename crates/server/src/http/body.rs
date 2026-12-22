@@ -2,7 +2,8 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -13,6 +14,8 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Frame, SizeHint};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 use tokio::time::Sleep;
+
+use crate::timeout::Stamp;
 
 /// Error of a [`Body`].
 // Not a `Box<dyn Error>`: rustc then rejects the service future as not `Send`.
@@ -263,6 +266,134 @@ impl<G: Unpin> hyper::body::Body for Guarded<G> {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+/// Most bytes of a request body an [`Upload`] keeps to send them again.
+const REPLAY_LIMIT: usize = 64 * 1024;
+
+/// Progress of a request body on its way to a backend: whose turn it is, and
+/// whether the client broke it.
+pub(crate) struct Upload {
+    source: Mutex<Source>,
+    /// Last time the body yielded something.
+    progress: Arc<Stamp>,
+    waiting: AtomicBool,
+    failed: AtomicBool,
+}
+
+struct Source {
+    body: Body,
+    /// What the body yielded so far, `None` if it is not kept.
+    sent: Option<Sent>,
+}
+
+#[derive(Default)]
+struct Sent {
+    data: BytesMut,
+    trailers: Option<HeaderMap>,
+}
+
+impl Upload {
+    /// Returns `body` wrapped to be sent, and its progress. With
+    /// `replayable`, [`Upload::rewind`] can take the body back while it has
+    /// yielded [`REPLAY_LIMIT`] bytes at most.
+    pub(crate) fn track(body: Body, replayable: bool) -> (Body, Arc<Self>) {
+        let upload = Arc::new(Self {
+            source: Mutex::new(Source {
+                body,
+                sent: replayable.then(Sent::default),
+            }),
+            progress: Stamp::new(),
+            waiting: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        });
+        (Tracked(Arc::clone(&upload)).boxed(), upload)
+    }
+
+    /// True once reading the body failed: the client is to blame for what
+    /// happens to the request.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// True while the client owes the next part of the body.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::Acquire)
+    }
+
+    /// Completes once the backend had the turn for `limit`: the body was
+    /// sent, or the backend takes no more of it.
+    pub(crate) async fn unanswered_for(&self, limit: Duration) {
+        self.progress.idle_for(limit, || self.is_waiting()).await;
+    }
+
+    /// Takes the whole body back, including what was already sent, or
+    /// `None` if it failed or is not kept.
+    pub(crate) fn rewind(&self) -> Option<Body> {
+        if self.failed() {
+            return None;
+        }
+        let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
+        let Sent { data, trailers } = source.sent.take()?;
+        let buffered = Buffered {
+            data: data.freeze(),
+            trailers,
+            rest: std::mem::replace(&mut source.body, empty()),
+        };
+        Some(buffered.boxed())
+    }
+}
+
+/// Body of an [`Upload`].
+struct Tracked(Arc<Upload>);
+
+impl Tracked {
+    fn source(&self) -> std::sync::MutexGuard<'_, Source> {
+        self.0.source.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl hyper::body::Body for Tracked {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let mut source = self.source();
+        let poll = Pin::new(&mut source.body).poll_frame(context);
+        match &poll {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(sent) = &mut source.sent {
+                    if let Some(trailers) = frame.trailers_ref() {
+                        sent.trailers = Some(trailers.clone());
+                    }
+                    let data = frame.data_ref().map_or(&[][..], |data| data);
+                    if sent.data.len() + data.len() > REPLAY_LIMIT {
+                        source.sent = None;
+                    } else {
+                        sent.data.extend_from_slice(data);
+                    }
+                }
+            }
+            Poll::Ready(Some(Err(_))) => self.0.failed.store(true, Ordering::Release),
+            Poll::Ready(None) | Poll::Pending => {}
+        }
+        if poll.is_ready() {
+            self.0.progress.touch();
+        }
+        self.0.waiting.store(poll.is_pending(), Ordering::Release);
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.source().body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.source().body.size_hint()
     }
 }
 

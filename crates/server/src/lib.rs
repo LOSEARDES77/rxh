@@ -54,6 +54,7 @@ mod tcp;
 mod timeout;
 mod tls;
 mod tracer;
+mod tunnels;
 mod udp;
 mod upgrade;
 mod upstream;

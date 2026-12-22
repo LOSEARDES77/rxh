@@ -40,6 +40,7 @@ use crate::registry::Registry;
 use crate::session::Sessions;
 use crate::systemd;
 use crate::tls::{self, AdminTls};
+use crate::tunnels;
 use crate::upgrade::{self, Lease};
 
 fn read_file(path: &Path) -> Result<String, Error> {
@@ -284,6 +285,16 @@ impl Generation {
             Ok(result) => result,
             Err(join_error) => Err(Error::Io(io::Error::other(join_error))),
         }
+    }
+
+    /// [`Generation::stop`] before the process exits: gives the tunnels of
+    /// this and of earlier generations time too.
+    async fn finish(self) -> Result<(), Error> {
+        let grace = self.config.grace_period;
+        let deadline = grace.and_then(|grace| tokio::time::Instant::now().checked_add(grace));
+        let stopped = self.stop().await;
+        tunnels::finish(deadline).await;
+        stopped
     }
 }
 
@@ -700,7 +711,7 @@ impl Daemon {
                             // The UDP sockets are not handed over: requests
                             // in flight over HTTP/3 fail and clients retry.
                             endpoints.close();
-                            return generation.stop().await;
+                            return generation.finish().await;
                         }
                         Err(message) => {
                             eprintln!("Main => Upgrade failed, this process keeps serving: {message}");
@@ -759,7 +770,7 @@ impl Daemon {
         println!("Main => Shutting down");
         systemd::notify("STOPPING=1");
         let logger = Arc::clone(&generation.logger);
-        let stopped = generation.stop().await;
+        let stopped = generation.finish().await;
         endpoints.close();
         match &stopped {
             Ok(()) => logger.op_json("info", "stopped", "Shutdown complete"),

@@ -78,6 +78,130 @@ async fn backend_that_never_answers_gets_a_504() {
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
 }
 
+/// Sends a 5 byte body through `proxy`, one byte every 200ms, and returns
+/// the response.
+async fn slow_upload(proxy: SocketAddr) -> String {
+    let mut stream = TcpStream::connect(proxy).await.expect("connect");
+    stream
+        .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 5\r\n\r\n")
+        .await
+        .expect("head");
+    for byte in b"hello" {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The response may already be there.
+        let _ = stream.write_all(&[*byte]).await;
+    }
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+        .await
+        .expect("answered within 3s")
+        .expect("response");
+    response
+}
+
+#[tokio::test]
+async fn uploads_may_take_longer_than_the_upstream_timeouts() {
+    let (backend, _) = util::echo_backend().await;
+    for timeout in ["response_header_timeout", "read_timeout"] {
+        let proxy = util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = {{ backends = [\"{backend}\"], {timeout} = \"500ms\" }}"
+        ))[0];
+        let response = slow_upload(proxy).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "{timeout}: {response}"
+        );
+        assert!(response.ends_with("hello"), "{timeout}: {response}");
+    }
+}
+
+#[tokio::test]
+async fn backend_silent_after_a_slow_upload_gets_a_504() {
+    let backend = silent_backend().await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = {{ backends = [\"{backend}\"], response_header_timeout = \"500ms\" }}"
+    ))[0];
+    let started = Instant::now();
+    let response = slow_upload(proxy).await;
+    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+    // The 1s of the upload, then the timeout.
+    assert!(started.elapsed() >= Duration::from_millis(1400));
+}
+
+#[tokio::test]
+async fn backend_that_stops_reading_an_upload_gets_a_504() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend = listener.local_addr().expect("address");
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = {{ backends = [\"{backend}\"], response_header_timeout = \"500ms\" }}"
+    ))[0];
+    let client = TcpStream::connect(proxy).await.expect("connect");
+    let (mut receive, mut send) = client.into_split();
+    let upload = tokio::task::spawn(async move {
+        let head = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000000\r\n\r\n";
+        let _ = send.write_all(head.as_bytes()).await;
+        while send.write_all(&[0; 65536]).await.is_ok() {}
+    });
+    let _held = listener.accept().await.expect("accept");
+    let mut status = [0; 12];
+    tokio::time::timeout(Duration::from_secs(5), receive.read_exact(&mut status))
+        .await
+        .expect("answered within 5s")
+        .expect("response");
+    assert_eq!(&status, b"HTTP/1.1 504");
+    upload.abort();
+}
+
+/// Backend that reads everything and answers `done` at the end of the input.
+async fn sink_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::task::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::task::spawn(async move {
+                let mut received = Vec::new();
+                let _ = stream.read_to_end(&mut received).await;
+                let _ = stream.write_all(b"done").await;
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn read_timeout_spares_tcp_uploads_but_not_silence() {
+    let backend = sink_backend().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let unix = dir.path().join("sink.sock");
+    let listener = tokio::net::UnixListener::bind(&unix).expect("bind");
+    tokio::task::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received).await;
+            let _ = stream.write_all(b"done").await;
+        }
+    });
+    // TCP backends are spliced, unix sockets go through a buffer.
+    for backend in [backend.to_string(), format!("unix/{}", unix.display())] {
+        let proxy = util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nforward = {{ backends = [\"{backend}\"], read_timeout = \"400ms\" }}"
+        ))[0];
+        let mut stream = TcpStream::connect(proxy).await.expect("connect");
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            stream.write_all(b"x").await.expect("still open");
+        }
+        stream.shutdown().await.expect("shutdown");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.expect("answer");
+        assert_eq!(answer, "done", "{backend}");
+
+        let mut silent = TcpStream::connect(proxy).await.expect("connect");
+        let elapsed = closed_within_3s(&mut silent).await;
+        assert!(elapsed >= Duration::from_millis(350), "{elapsed:?}");
+    }
+}
+
 #[tokio::test]
 async fn upstream_read_timeout_fails_the_request() {
     let backend = silent_backend().await;
