@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{ALT_SVC, HeaderName, HeaderValue};
+use hyper::header::{ALT_SVC, CONTENT_LENGTH, HeaderName, HeaderValue};
 use hyper::http::uri::Authority;
 use hyper::{HeaderMap, Method, Request, StatusCode, Uri};
 use rxh_core::config::{
@@ -44,7 +44,7 @@ use crate::http::response_handler::ResponseHandler;
 use crate::log::{self, Logger};
 use crate::metrics;
 use crate::registry::{Registry, Split};
-use crate::tracer::{Span, Trace, Tracer};
+use crate::tracer::{self, Span, Trace, Tracer};
 
 /// Settings of one `[[server]]`, shared by its routes. Several sites can
 /// share one listener, each route keeps its own site.
@@ -467,6 +467,11 @@ pub(crate) struct Service {
 #[derive(Debug, Clone)]
 pub(crate) struct UpstreamAddress(pub(crate) Arc<Upstream>);
 
+/// Response extension set by the proxy for JSON access lines: the upstream
+/// round-trip elapsed time.
+#[derive(Debug, Clone)]
+pub(crate) struct UpstreamLatency(pub(crate) Duration);
+
 impl hyper::service::Service<Request<Incoming>> for Service {
     type Response = BoxResponse;
     type Error = Infallible;
@@ -677,6 +682,15 @@ impl Service {
             .extensions_mut()
             .remove::<UpstreamAddress>()
             .map(|upstream| upstream.0);
+        let upstream_latency = response
+            .extensions_mut()
+            .remove::<UpstreamLatency>()
+            .map(|l| l.0);
+        let bytes_sent = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
         metrics::global().record_http(server, status, elapsed);
         if let (Some(tracer), Some(trace)) = (&self.tracer, &trace)
             && let Some(host) = span_host
@@ -746,6 +760,10 @@ impl Service {
                     );
                 },
                 || {
+                    let request_id = match trace.as_ref() {
+                        Some(t) => t.id(),
+                        None => format!("{:016x}", tracer::random()),
+                    };
                     serde_json::json!({
                         "ts": log::now(),
                         "server": server,
@@ -757,7 +775,10 @@ impl Service {
                         "status": status,
                         "duration_ms": log::millis(elapsed),
                         "upstream": upstream.as_deref().map(Upstream::address),
+                        "upstream_latency_ms": upstream_latency.map(log::millis),
+                        "bytes_sent": bytes_sent,
                         "trace_id": trace.as_ref().map(Trace::id),
+                        "request_id": request_id,
                     })
                 },
             );

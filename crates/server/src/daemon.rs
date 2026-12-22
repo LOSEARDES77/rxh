@@ -32,6 +32,7 @@ use crate::docker::{self, Container, Provider, Route};
 use crate::error::Error;
 use crate::http3::{self, Endpoints};
 use crate::include;
+use crate::log::Logger;
 use crate::master::{Master, ServerInfo, TcpListeners};
 use crate::oidc;
 use crate::per_core;
@@ -150,6 +151,8 @@ struct Generation {
     /// The cluster started with the first configuration: a reload does not
     /// change it either.
     cluster: Option<Arc<Cluster>>,
+    /// Logger for operational JSON events.
+    logger: Arc<Logger>,
 }
 
 impl Generation {
@@ -233,6 +236,10 @@ impl Generation {
         if let Some(acme) = acme {
             health_checks.spawn(acme.run());
         }
+        let logger = Arc::new(
+            Logger::new(&config.log)
+                .unwrap_or_else(|_| Logger::new(&rxh_core::config::Log::default()).expect("stdout")),
+        );
 
         Ok(Self {
             tcp_listeners,
@@ -247,6 +254,7 @@ impl Generation {
             ignored: plan.ignored,
             admin: admin.clone(),
             cluster: cluster.cloned(),
+            logger,
         })
     }
 
@@ -550,6 +558,15 @@ impl Daemon {
         systemd::warn_unused();
         systemd::notify("READY=1\nSTATUS=Running");
         upgrade::ready();
+        {
+            let addrs: Vec<String> = generation
+                .servers
+                .iter()
+                .map(|s| s.address.to_string())
+                .collect();
+            let msg = format!("Listening on {}", addrs.join(", "));
+            generation.logger.op_json("info", "started", &msg);
+        }
         if let Some(pipe) = &self.ready {
             use std::io::Write;
             if let Err(err) = (&**pipe).write_all(b"1") {
@@ -731,12 +748,14 @@ impl Daemon {
                         eprintln!(
                             "Main => Reload failed, keeping the running configuration: {message}"
                         );
+                        generation.logger.op_json("error", "reload_failed", &message);
                     }
                 }
             }
         }
 
         println!("Main => Shutting down");
+        generation.logger.op_json("info", "stopped", "Shutting down");
         systemd::notify("STOPPING=1");
         let stopped = generation.stop().await;
         endpoints.close();
@@ -952,6 +971,7 @@ impl Daemon {
         });
 
         println!("Main => Reload complete");
+        generation.logger.op_json("info", "reloaded", "Reload complete");
         Ok(())
     }
 }

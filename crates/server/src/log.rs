@@ -118,6 +118,24 @@ impl Logger {
         self.access && self.format == LogFormat::Json
     }
 
+    /// Emits a structured JSON operational event when format is JSON and access
+    /// logging is enabled. Each event has `{ts, level, event, msg}`. In text
+    /// format the caller is expected to use `println!`/`eprintln!` as usual.
+    pub(crate) fn op_json(&self, level: &str, event: &str, msg: &str) {
+        if self.access && self.format == LogFormat::Json {
+            let line = format!(
+                "{{\"ts\":\"{}\",\"level\":\"{level}\",\"event\":\"{event}\",\"msg\":{msg_json}}}\n",
+                now(),
+                msg_json = serde_json::Value::String(msg.to_owned()),
+            );
+            if level == "error" {
+                eprint!("{line}");
+            } else {
+                print!("{line}");
+            }
+        }
+    }
+
     /// True when access lines are written in text format.
     pub(crate) fn is_text(&self) -> bool {
         self.format == LogFormat::Text

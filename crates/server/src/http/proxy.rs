@@ -32,7 +32,7 @@ use crate::http::grpc_web;
 use crate::http::headers::{self, Forwarding};
 use crate::http::mirror::{self, Mirror};
 use crate::http::response::{self, BoxResponse};
-use crate::http::service::{Route, Service, Site, UpstreamAddress};
+use crate::http::service::{Route, Service, Site, UpstreamAddress, UpstreamLatency};
 use crate::http::transport::{Connection, Permit, SendError};
 use crate::proxy_protocol;
 use crate::registry::Group;
@@ -394,6 +394,7 @@ pub(crate) async fn forward(
     selection
         .upstream
         .record_response(upstream_response.status().as_u16(), started.elapsed());
+    let upstream_elapsed = started.elapsed();
 
     if upstream_response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let Some(client_upgrade) = client_upgrade else {
@@ -417,7 +418,7 @@ pub(crate) async fn forward(
             &route.response_replace,
             &site.via,
         );
-        note_upstream(&mut client_response, connection, &selection.upstream);
+        note_upstream(&mut client_response, connection, &selection.upstream, upstream_elapsed);
         return client_response;
     }
 
@@ -429,7 +430,7 @@ pub(crate) async fn forward(
         && let Some(mut replaced) = handler.apply(request, host, &mut upstream_response).await
     {
         // The upstream response is dropped unread.
-        note_upstream(&mut replaced, connection, &selection.upstream);
+        note_upstream(&mut replaced, connection, &selection.upstream, upstream_elapsed);
         return replaced;
     }
 
@@ -476,7 +477,7 @@ pub(crate) async fn forward(
             .append(header::SET_COOKIE, cookie);
     }
 
-    note_upstream(&mut client_response, connection, &selection.upstream);
+    note_upstream(&mut client_response, connection, &selection.upstream, upstream_elapsed);
     client_response.map(|body| Guarded::new(body, (guard, permit, retry_permit)).boxed())
 }
 
@@ -658,13 +659,21 @@ fn origin_form(uri: Uri) -> Uri {
     Uri::from_parts(parts).unwrap_or_else(|_| Uri::from_static("/"))
 }
 
-/// Remembers the backend of `response` for the JSON access line, the only
-/// reader of it. The backend is shared, its address is not copied.
-fn note_upstream<B>(response: &mut Response<B>, connection: &Service, upstream: &Arc<Upstream>) {
+/// Remembers the backend and upstream latency of `response` for the JSON access
+/// line, the only reader of them. The backend is shared, its address is not copied.
+fn note_upstream<B>(
+    response: &mut Response<B>,
+    connection: &Service,
+    upstream: &Arc<Upstream>,
+    elapsed: Duration,
+) {
     if connection.logger.is_json() {
         response
             .extensions_mut()
             .insert(UpstreamAddress(Arc::clone(upstream)));
+        response
+            .extensions_mut()
+            .insert(UpstreamLatency(elapsed));
     }
 }
 
