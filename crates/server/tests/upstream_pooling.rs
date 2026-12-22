@@ -429,3 +429,108 @@ async fn backend_that_refuses_everything_counts_as_failing() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+/// HTTP/2 backend whose first connection hangs after its first stream: that
+/// one gets a response head and then a byte every 100 ms, and no other stream
+/// gets an answer. Later connections answer everything with `204`.
+async fn hanging_backend() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::clone(&connections);
+    tokio::task::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hangs = accepted.fetch_add(1, Ordering::SeqCst) == 0;
+            tokio::task::spawn(async move {
+                stream.read_exact(&mut [0; 24]).await?;
+                stream.write_all(&frame(4, 0, 0, &[])).await?;
+                if !hangs {
+                    loop {
+                        let id = next_request(&mut stream).await?;
+                        // `0x89` is `:status: 204` in the static table.
+                        stream.write_all(&frame(1, 5, id, &[0x89])).await?;
+                    }
+                }
+                let id = next_request(&mut stream).await?;
+                stream.write_all(&frame(1, 4, id, &[0x88])).await?;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    stream.write_all(&frame(0, 0, id, b"x")).await?;
+                }
+                #[allow(unreachable_code)]
+                Ok::<_, std::io::Error>(())
+            });
+        }
+    });
+    (address, connections)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hung_h2c_connection_is_replaced_and_its_streams_go_on() {
+    let (backend, connections) = hanging_backend().await;
+    let proxy = proxy(", h2c = true, response_header_timeout = \"1s\"", backend);
+
+    let mut healthy = TcpStream::connect(proxy).await.expect("connect");
+    healthy
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .expect("write");
+    // The head of a response, so that the stream is open.
+    let mut buffer = [0; 1024];
+    assert!(healthy.read(&mut buffer).await.expect("read") > 0);
+
+    let (status, ..) = util::get(proxy, "/").await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    for _ in 0..3 {
+        let (status, ..) = util::get(proxy, "/").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+    // What was sent before the hung connection left the pool, then more.
+    let mut received = 0;
+    let more = async {
+        while received < 200 {
+            let read = healthy.read(&mut buffer).await.expect("read");
+            assert!(read > 0, "the stream was cut");
+            received += read;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), more)
+        .await
+        .expect("the stream goes on");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_slow_request_does_not_replace_a_working_h2c_connection() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::clone(&connections);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend = listener.local_addr().expect("address");
+    tokio::task::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let service = service_fn(|request: Request<Incoming>| async move {
+                if request.uri().path() == "/slow" {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, Infallible>(Response::new(Full::<Bytes>::from("ok")))
+            });
+            tokio::task::spawn(
+                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service),
+            );
+        }
+    });
+    let proxy = proxy(", h2c = true, response_header_timeout = \"2s\"", backend);
+
+    assert_eq!(body_of(proxy, "/").await, "ok");
+    let slow = tokio::task::spawn(async move { util::get(proxy, "/slow").await.0 });
+    while !slow.is_finished() {
+        assert_eq!(body_of(proxy, "/").await, "ok");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(slow.await.expect("task"), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(body_of(proxy, "/").await, "ok");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+}

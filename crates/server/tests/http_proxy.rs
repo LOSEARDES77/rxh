@@ -281,6 +281,29 @@ async fn http2_clients_reach_http1_backends() {
 }
 
 #[tokio::test]
+async fn http2_head_requests_get_no_body_of_generated_responses() {
+    let proxy = util::spawn(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nuri = \"/api\"\nforward = \"127.0.0.1:1\"",
+    )[0];
+    let stream = TcpStream::connect(proxy).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::task::spawn(connection);
+
+    let request = Request::head("http://example.com/none")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let length = response.headers()[header::CONTENT_LENGTH].to_str().unwrap();
+    assert_ne!(length, "0", "the size a GET would have");
+    let body = response.into_body().collect().await.expect("no error");
+    assert_eq!(body.to_bytes(), "");
+}
+
+#[tokio::test]
 async fn routes_by_host_method_and_header() {
     let a = util::backend("a").await;
     let b = util::backend("b").await;

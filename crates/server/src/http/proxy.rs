@@ -24,11 +24,13 @@ use hyper_util::rt::TokioIo;
 use rxh_core::address::BackendAddress;
 use rxh_core::config::RetryMatch;
 use rxh_core::pool::{RequestGuard, RetryPermit, SelectContext, Selection, Upstream};
+use rxh_core::template::HeaderValues;
 use tokio::sync::watch;
 
 use crate::http::body::BodyError;
 use crate::http::body::{self, Body, Guarded, Pace, Paced, Upload};
 use crate::http::cache::{self, Cache, Lookup};
+use crate::http::expect::{self, Expectation};
 use crate::http::grpc_web;
 use crate::http::headers::{self, Forwarding};
 use crate::http::mirror::{self, Mirror};
@@ -44,12 +46,14 @@ use crate::upstream::{self, DialError};
 /// replaced this many times per request.
 const MAX_STALE_RETRIES: usize = 3;
 
-/// Proxies `request` to a backend of `group`.
+/// Proxies `request` to a backend of `group`. `values` fills the header rules
+/// of a route that has placeholders in them.
 pub(crate) async fn forward(
     mut request: Request<Body>,
     route: &Route,
     group: &Group,
     connection: &Service,
+    values: Option<HeaderValues>,
 ) -> BoxResponse {
     let site = &route.site;
     let (client_ip, trusted) = headers::client_ip(
@@ -85,6 +89,9 @@ pub(crate) async fn forward(
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
 
     let (mut parts, mut incoming) = request.into_parts();
+    let trailers = headers::accepts_trailers(parts.version, &parts.headers);
+    // Only an HTTP/1.1 client gets the `100 Continue` it waits for.
+    let http11 = parts.version == Version::HTTP_11;
     // A gRPC client may keep its stream open without sending anything for as
     // long as it likes, before any answer. Only a backend that speaks HTTP/2
     // can take such a call, so elsewhere the content type changes nothing.
@@ -114,8 +121,7 @@ pub(crate) async fn forward(
         tls: site.tls,
         by: &site.by,
         via: &site.via,
-        rules: &route.request,
-        replace: &route.request_replace,
+        forwarded: &route.request.forwarded,
     };
     headers::prepare_request(
         &mut parts.headers,
@@ -123,7 +129,21 @@ pub(crate) async fn forward(
         &parts.uri,
         client_ip,
         &forwarding,
+        &route.request_rules,
     );
+    if let Some(values) = &values {
+        route
+            .request_rules
+            .apply_per_request(&mut parts.headers, values);
+    }
+    // Not stored with a cached response: they are of one request.
+    let finish = |response: &mut BoxResponse| {
+        if let Some(values) = &values {
+            route
+                .response_rules
+                .apply_per_request(response.headers_mut(), values);
+        }
+    };
     // Last, so neither the client nor a header rule can forge the subject.
     if let Some(name) = &site.client_subject_header {
         parts.headers.remove(name);
@@ -138,8 +158,9 @@ pub(crate) async fn forward(
         authenticated,
     });
     if let (Some(cache), Some(lookup)) = (&route.cache, &lookup)
-        && let Some(cached) = cache.get(lookup)
+        && let Some(mut cached) = cache.get(lookup)
     {
+        finish(&mut cached);
         return cached;
     }
 
@@ -204,7 +225,8 @@ pub(crate) async fn forward(
     if let Some(encoding) = web {
         outgoing = grpc_web::request_body(outgoing, encoding);
     }
-    if settings.request_buffers > 0 && client_upgrade.is_none() {
+    let mut is_buffered = settings.request_buffers > 0;
+    if is_buffered && client_upgrade.is_none() {
         outgoing = match body::buffer(outgoing, settings.request_buffers).await {
             Ok(buffered) => buffered,
             Err(err) => return unreadable_body(site, &err, refusal()),
@@ -221,6 +243,7 @@ pub(crate) async fn forward(
             .filter(|mirror| mirror.fits(len))
             .collect();
         if !copies.is_empty() {
+            is_buffered = true;
             let bytes: Bytes = match outgoing.collect().await {
                 Ok(collected) => collected.to_bytes(),
                 Err(err) => return unreadable_body(site, &err, refusal()),
@@ -247,6 +270,19 @@ pub(crate) async fn forward(
         }
     }
     let mut outgoing = Request::from_parts(parts, outgoing);
+    // hyper reports no `100` of an HTTP/2 backend, and a buffered body was
+    // read already.
+    let mut expectation = None;
+    if http11
+        && !h2c
+        && !is_buffered
+        && !hyper::body::Body::is_end_stream(outgoing.body())
+        && expect::expects_continue(outgoing.headers())
+    {
+        let (held, state) = Expectation::hold(outgoing);
+        outgoing = held;
+        expectation = Some(state);
+    }
     let transport = &group.transport;
     let preface: Vec<u8> = site
         .proxy_protocol
@@ -443,6 +479,7 @@ pub(crate) async fn forward(
             }
         }
     };
+    let answered = expectation.map(Expectation::answered);
     selection
         .upstream
         .record_response(upstream_response.status().as_u16(), started.elapsed());
@@ -471,9 +508,11 @@ pub(crate) async fn forward(
         headers::prepare_response(
             &mut client_response,
             &route.response,
-            &route.response_replace,
+            &route.response_rules,
             &site.via,
+            trailers,
         );
+        finish(&mut client_response);
         note_upstream(
             &mut client_response,
             connection,
@@ -530,13 +569,15 @@ pub(crate) async fn forward(
     headers::prepare_response(
         &mut client_response,
         &route.response,
-        &route.response_replace,
+        &route.response_rules,
         &site.via,
+        trailers,
     );
 
     if let (Some(cache), Some(lookup)) = (&route.cache, lookup) {
         client_response = store(cache, lookup, client_response).await;
     }
+    finish(&mut client_response);
 
     if let Some(cookie) = selection.set_cookie
         && let Ok(cookie) = HeaderValue::from_str(&cookie)
@@ -553,7 +594,8 @@ pub(crate) async fn forward(
         upstream_elapsed,
     );
     let suspended = pace.map(Pace::suspend);
-    client_response.map(|body| Guarded::new(body, (guard, permit, retry_permit, suspended)).boxed())
+    let held = (guard, permit, retry_permit, suspended, answered);
+    client_response.map(|body| Guarded::new(body, held).boxed())
 }
 
 /// One request sent to one backend.

@@ -105,7 +105,11 @@ impl ResponseHandler {
                     Method::HEAD => Method::HEAD,
                     _ => Method::GET,
                 };
-                let mut served = files.transfer(&method, request.headers(), path, "/").await;
+                // No redirect: the client did not ask for this file.
+                let slashed = || None;
+                let mut served = files
+                    .transfer(&method, request.headers(), path, "/", slashed)
+                    .await;
                 // An error page keeps the status of the error.
                 if served.status() == StatusCode::OK {
                     *served.status_mut() = upstream.status();

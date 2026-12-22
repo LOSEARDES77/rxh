@@ -121,6 +121,9 @@ async fn a_proxied_request_makes_few_allocator_calls() {
     );
 
     // The reused line buffer still gives one complete line per request.
+    // The last line can come after the client has its response.
+    let count = || std::fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+    util::eventually(async || count() as u64 >= warm_up + measured).await;
     let lines = std::fs::read_to_string(&log).expect("access log");
     assert_eq!(lines.lines().count() as u64, warm_up + measured);
     for line in lines.lines() {

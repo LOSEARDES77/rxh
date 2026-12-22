@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use rxh_core::config::UpstreamGroup;
 use rxh_core::pool::Upstream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::http::body::Body;
+use crate::http::body::{Body, BodyError};
 use crate::per_core;
 use crate::stream::Dialer;
 
@@ -59,11 +60,50 @@ struct Idle {
 /// HTTP/2 connections to one backend.
 #[derive(Debug, Default)]
 struct Http2Pool {
-    senders: Vec<http2::SendRequest<Body>>,
+    senders: Vec<Http2Sender>,
     /// Connections being opened, which already count toward the limit.
     dialing: usize,
     /// Position of the connection used last.
     next: usize,
+}
+
+/// A shared HTTP/2 connection.
+#[derive(Debug, Clone)]
+pub(crate) struct Http2Sender {
+    sender: http2::SendRequest<Body>,
+    /// Requests it answered or failed so far.
+    outcomes: Arc<AtomicUsize>,
+}
+
+/// A request waiting for its response on a shared connection. Given up on
+/// (a timeout, a client that left) without the connection giving an answer
+/// to any request meanwhile, it takes the connection out of the pool: a hung
+/// one looks open, and every later request would wait on it too. The streams
+/// already on it go on, and it closes after the last one.
+struct Waiting<'a> {
+    transport: &'a Transport,
+    address: &'a str,
+    outcomes: Arc<AtomicUsize>,
+    /// `outcomes` when the request was sent.
+    before: usize,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.outcomes.load(Ordering::Relaxed) != self.before {
+            return;
+        }
+        let mut pools = self
+            .transport
+            .shard()
+            .http2
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pool) = pools.get_mut(self.address) {
+            pool.senders
+                .retain(|kept| !Arc::ptr_eq(&kept.outcomes, &self.outcomes));
+        }
+    }
 }
 
 /// Connections kept by one runtime. A connection is driven by a task of the
@@ -106,10 +146,7 @@ pub(crate) enum Connection {
     },
 
     /// Shared HTTP/2 connection. `reused` if it was open already.
-    Http2 {
-        sender: http2::SendRequest<Body>,
-        reused: bool,
-    },
+    Http2 { sender: Http2Sender, reused: bool },
 }
 
 /// Why [`Transport::send`] failed.
@@ -203,6 +240,10 @@ impl Transport {
                     eprintln!("upstream h2c connection error: {err}");
                 }
             });
+            let sender = Http2Sender {
+                sender,
+                outcomes: Arc::default(),
+            };
             // Without a slot the connection only carries this request.
             if dial.is_some() {
                 let mut pools = self
@@ -240,10 +281,7 @@ impl Transport {
     /// has `http2_conns_per_host` of them, open or being opened. Otherwise
     /// the caller dials one: with the returned slot it joins the pool,
     /// without one (every slot is still dialing) it is not kept.
-    fn pick_http2<'a>(
-        &'a self,
-        address: &'a str,
-    ) -> Result<http2::SendRequest<Body>, Option<Http2Dial<'a>>> {
+    fn pick_http2<'a>(&'a self, address: &'a str) -> Result<Http2Sender, Option<Http2Dial<'a>>> {
         let shard = self.shard();
         let mut pools = shard.http2.lock().unwrap_or_else(PoisonError::into_inner);
         // The address is only copied for the first request to a backend.
@@ -251,7 +289,7 @@ impl Transport {
             pools.insert(address.to_owned(), Http2Pool::default());
         }
         let pool = pools.get_mut(address).expect("inserted above");
-        pool.senders.retain(|sender| !sender.is_closed());
+        pool.senders.retain(|kept| !kept.sender.is_closed());
 
         if pool.senders.len() + pool.dialing < self.http2_conns {
             pool.dialing += 1;
@@ -305,6 +343,7 @@ impl Transport {
         tokio::task::spawn(async move {
             if let Err(err) = connection.with_upgrades().await
                 && !is_idle_timeout(&err)
+                && !is_unwanted_body(&err)
             {
                 eprintln!("upstream connection error: {err}");
             }
@@ -391,8 +430,23 @@ impl Transport {
         request: Request<Body>,
     ) -> Result<(Response<Incoming>, Permit), SendError> {
         match connection {
-            Connection::Http2 { mut sender, reused } => {
-                match sender.try_send_request(request).await {
+            Connection::Http2 {
+                sender:
+                    Http2Sender {
+                        mut sender,
+                        outcomes,
+                    },
+                reused,
+            } => {
+                let waiting = Waiting {
+                    transport: self,
+                    address: upstream.address(),
+                    before: outcomes.load(Ordering::Relaxed),
+                    outcomes,
+                };
+                let sent = sender.try_send_request(request).await;
+                waiting.outcomes.fetch_add(1, Ordering::Relaxed);
+                match sent {
                     Ok(response) => Ok((response, None)),
                     Err(mut err) => match err.take_message() {
                         Some(request) if reused => Err(SendError::Stale(Box::new(request))),
@@ -458,6 +512,14 @@ fn is_refusal(err: &hyper::Error) -> bool {
             err.is_remote()
                 && (err.is_go_away() || err.reason() == Some(h2::Reason::REFUSED_STREAM))
         })
+}
+
+/// True when the connection was given up because its backend answered
+/// without asking for the request body.
+fn is_unwanted_body(err: &hyper::Error) -> bool {
+    std::error::Error::source(err)
+        .and_then(|source| source.downcast_ref::<BodyError>())
+        .is_some_and(|err| matches!(err, BodyError::Unwanted))
 }
 
 /// True when `err` was caused by the upstream `read_timeout` firing, which

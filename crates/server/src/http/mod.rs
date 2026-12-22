@@ -1,11 +1,13 @@
 //! HTTP reverse proxy: routing, header rewriting, upstream transport and cache.
 
+pub(crate) mod access_line;
 pub(crate) mod auth;
 pub(crate) mod body;
 pub(crate) mod cache;
 pub(crate) mod cors;
 pub(crate) mod encode;
 pub(crate) mod error_pages;
+pub(crate) mod expect;
 pub(crate) mod grpc_web;
 pub(crate) mod headers;
 pub(crate) mod mirror;

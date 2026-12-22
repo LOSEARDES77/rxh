@@ -209,6 +209,8 @@ impl Cache {
             || directives.no_cache
             || directives.private
             || headers.contains_key(header::SET_COOKIE)
+            // Only the body is stored.
+            || headers.contains_key(header::TRAILER)
             || (request.authenticated && !shared)
             || Directives::parse(&request.headers).no_store
             || varied(headers).is_none()

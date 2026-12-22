@@ -37,7 +37,7 @@ use crate::matcher::{HostPattern, RequestMatcher};
 use crate::net::IpNet;
 use crate::size::{self, SizeSchema};
 use crate::status::StatusMatcher;
-use crate::template::Template;
+use crate::template::{HeaderTemplate, Template};
 
 /// Error produced while loading a configuration file.
 #[derive(Debug)]
@@ -5168,6 +5168,11 @@ fn validate_header_rules(
         http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| format!("invalid header name {name:?}"))?;
     }
+    for (name, value) in set.iter().chain(add) {
+        value
+            .parse::<HeaderTemplate>()
+            .map_err(|err| format!("{name}: {err}"))?;
+    }
     for (name, rule) in replace {
         regex::Regex::new(&rule.search)
             .map_err(|err| format!("replace.{name}: invalid regex: {err}"))?;
@@ -5186,14 +5191,14 @@ fn validate_header_rules(
 }
 
 impl RequestHeaders {
-    /// Checks header names and wildcards.
+    /// Checks header names, wildcards and placeholders.
     pub fn validate(&self) -> Result<(), String> {
         validate_header_rules(&self.set, &self.add, &self.remove, &self.replace)
     }
 }
 
 impl ResponseHeaders {
-    /// Checks header names and wildcards.
+    /// Checks header names, wildcards and placeholders.
     pub fn validate(&self) -> Result<(), String> {
         validate_header_rules(&self.set, &self.add, &self.remove, &self.replace)
     }
@@ -8252,10 +8257,25 @@ mod tests {
             "request.headers.add = { \"bad name\" = \"x\" }",
             "request.headers.replace = { \"x\" = { search = \"(\", replace = \"\" } }",
             "response.headers.replace = { \"x\" = { search = \"(\", replace = \"\" } }",
+            "request.headers.set = { \"x\" = \"{nope}\" }",
+            "request.headers.add = { \"x\" = \"{nope}\" }",
+            "response.headers.set = { \"x\" = \"{status}\" }",
+            "response.headers.add = { \"x\" = \"{nope}\" }",
         ] {
             assert!(
                 Config::from_toml(&format!("{text}{extra}\n")).is_err(),
                 "{extra}"
+            );
+        }
+        for value in [
+            "{client_ip} {remote_ip} {host} {path} {uri} {query} {scheme} {request_id}",
+            "{{nope}} {\"group\":{\"a\":1}} {}",
+        ] {
+            let extra = format!("request.headers.set = {{ x = '{value}' }}");
+            let config = Config::from_toml(&format!("{text}{extra}\n")).expect(value);
+            assert_eq!(
+                config.servers[0].patterns[0].request.headers.set["x"],
+                value
             );
         }
     }

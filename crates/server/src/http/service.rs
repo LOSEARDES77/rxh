@@ -22,7 +22,7 @@ use rxh_core::matcher::{self, MatchInput, RequestMatcher};
 use rxh_core::net::{self, IpNet};
 use rxh_core::path;
 use rxh_core::pool::Upstream;
-use rxh_core::template::Template;
+use rxh_core::template::{HeaderValues, Template};
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -31,20 +31,21 @@ use crate::acme;
 use crate::error::Error;
 use crate::files::Files;
 use crate::geoip::CountryLists;
+use crate::http::access_line::{AccessLine, Answer, Sent};
 use crate::http::auth::{BasicAuth, ForwardAuth};
-use crate::http::body::{self, Body, Guarded};
+use crate::http::body::{self, Body};
 use crate::http::cache::Cache;
 use crate::http::cors::Cors;
 use crate::http::encode;
 use crate::http::error_pages::ErrorPages;
-use crate::http::headers::{self, Forwarding, Replacement, Via};
+use crate::http::headers::{self, Forwarding, Rules, Via};
 use crate::http::mirror::Mirror;
 use crate::http::proxy;
 use crate::http::rate_limit::RateLimiter;
 use crate::http::response::{self, BoxResponse};
 use crate::http::response_handler::ResponseHandler;
 use crate::http::sending;
-use crate::log::{self, Logger};
+use crate::log::Logger;
 use crate::metrics;
 use crate::registry::{Registry, Split};
 use crate::server::Places;
@@ -126,8 +127,9 @@ pub(crate) struct Route {
     pub(crate) max_body_size: Option<usize>,
     pub(crate) request: RequestHeaders,
     pub(crate) response: ResponseHeaders,
-    pub(crate) request_replace: Vec<Replacement>,
-    pub(crate) response_replace: Vec<Replacement>,
+    /// Compiled header rules of `request` and `response`.
+    pub(crate) request_rules: Rules,
+    pub(crate) response_rules: Rules,
     /// `handle_response` entries; the first one matching an upstream
     /// response runs.
     pub(crate) handle_response: Vec<ResponseHandler>,
@@ -178,9 +180,17 @@ impl Route {
         }
     }
 
-    /// Returns true if the route or its site has an IP or country list or a
-    /// rate limit.
+    /// Whether a header rule has a placeholder.
+    fn fills_headers(&self) -> bool {
+        self.request_rules.uses_request() || self.response_rules.uses_request()
+    }
+
+    /// Returns true if the route or its site has an IP or country list, a
+    /// rate limit or a header rule with a placeholder.
     fn needs_client_ip(&self) -> bool {
+        if self.fills_headers() {
+            return true;
+        }
         !(self.ip_allow.is_empty()
             && self.ip_deny.is_empty()
             && self.site.ip_allow.is_empty()
@@ -374,9 +384,23 @@ impl Site {
                 .transpose()
                 .map_err(|err| invalid("request.method", err.to_string()))?;
 
-            let request_replace = Replacement::compile(&pattern.request.headers.replace)
+            let RequestHeaders {
+                set,
+                add,
+                remove,
+                replace,
+                ..
+            } = &pattern.request.headers;
+            let request_rules = Rules::compile(remove, replace, set, add)
                 .map_err(|err| invalid("request.headers", err))?;
-            let response_replace = Replacement::compile(&pattern.response.headers.replace)
+            let ResponseHeaders {
+                set,
+                add,
+                remove,
+                replace,
+                ..
+            } = &pattern.response.headers;
+            let response_rules = Rules::compile(remove, replace, set, add)
                 .map_err(|err| invalid("response.headers", err))?;
             let handle_response: Vec<ResponseHandler> = pattern
                 .handle_response
@@ -406,8 +430,8 @@ impl Site {
                 max_body_size: pattern.request.max_body_size,
                 request: pattern.request.headers.clone(),
                 response: pattern.response.headers.clone(),
-                request_replace,
-                response_replace,
+                request_rules,
+                response_rules,
                 handle_response,
                 mirror,
                 cache: Cache::new(&pattern.cache),
@@ -555,11 +579,45 @@ impl Service {
         let in_flight = InFlight(Arc::clone(&self.activity));
 
         let alt_svc = self.alt_svc.clone();
-        let mut response = self.handle(request).await;
+        let (mut response, line) = self.handle(request).await;
         if let Some(alt_svc) = alt_svc {
             response.headers_mut().entry(ALT_SVC).or_insert(alt_svc);
         }
-        sending::observed(response.map(|body| Guarded::new(body, in_flight).boxed()))
+        sending::observed(response).map(|body| Sent::new(body, line, in_flight).boxed())
+    }
+
+    /// Location of the directory a `method` request for `uri` found through
+    /// `route`, with a final slash. `request` is what is left of the request
+    /// after the `rewrite`. `None` if the path has the slash, if the rewrite
+    /// chose the directory and not the client, or if the location would not
+    /// lead to `route`.
+    fn slashed(
+        &self,
+        route: &Route,
+        method: &Method,
+        uri: &Uri,
+        request: &Request<Body>,
+    ) -> Option<String> {
+        let asked = path::canonical_path(uri.path());
+        let served = path::canonical_path(request.uri().path());
+        let name = asked.rsplit('/').next().filter(|name| !name.is_empty())?;
+        if served.rsplit('/').next() != Some(name) {
+            return None;
+        }
+        // One slash at the start: browsers take two, or backslashes, for a host.
+        let path = uri.path().trim_start_matches(['/', '\\']);
+        let query = uri.query().map(|query| format!("?{query}"));
+        let location = format!("/{path}/{}", query.unwrap_or_default());
+        let input = MatchInput {
+            method,
+            uri: &location.parse().ok()?,
+            headers: request.headers(),
+            peer: self.peer.ip(),
+        };
+        let found = matcher::find_route(&self.routes, |route| &route.matcher, &input);
+        found
+            .is_ok_and(|found| found.is_some_and(|found| std::ptr::eq(found, route)))
+            .then_some(location)
     }
 
     /// Checks a request against the `basic_auth` and the `forward_auth` of
@@ -590,8 +648,7 @@ impl Service {
             tls: site.tls,
             by: &site.by,
             via: &site.via,
-            rules: &route.request,
-            replace: &route.request_replace,
+            forwarded: &route.request.forwarded,
         };
         let mut headers = request_headers.clone();
         // One spelling per path, so the rules of the service cannot be
@@ -602,9 +659,10 @@ impl Service {
         forward_auth.check(headers, request_headers).await
     }
 
-    async fn handle(self, mut request: Request<Body>) -> BoxResponse {
+    /// The response to `request` and its access line, if there is one.
+    async fn handle(self, mut request: Request<Body>) -> (BoxResponse, Option<AccessLine>) {
         if let Some(response) = acme::challenge_response(request.method(), request.uri().path()) {
-            return response;
+            return (response, None);
         }
 
         let started = Instant::now();
@@ -633,7 +691,7 @@ impl Service {
         let route = route.unwrap_or_default().filter(|_| route_ok);
 
         let server = route.map_or(&*self.log_name, |route| &*route.site.by);
-        // Only computed when an IP list, a rate limit or a JSON line needs it.
+        // Only computed when the route or a JSON line needs it.
         let json = self.logger.is_json();
         let client_ip = match route {
             Some(route) if json || sampled || route.needs_client_ip() => {
@@ -652,6 +710,27 @@ impl Service {
             .filter(|_| !forbidden)
             .and_then(|route| route.rate_limited(client_ip, request.headers()));
         let version = request.version();
+        // One for the header rules and the access line.
+        let filled = route.filter(|route| route.fills_headers());
+        let request_id = (json || filled.is_some()).then(|| match trace.as_ref() {
+            Some(trace) => trace.id(),
+            None => format!("{:016x}", tracer::random()),
+        });
+        // From here on the request gets its line, whatever happens to it.
+        let mut line = self.logger.is_enabled().then(|| AccessLine {
+            logger: Arc::clone(&self.logger),
+            started,
+            log_name: Arc::clone(&self.log_name),
+            site: route.map(|route| Arc::clone(&route.site)),
+            peer: self.peer,
+            client_ip,
+            method: method.clone(),
+            uri: uri.clone(),
+            version,
+            request_id: request_id.clone().filter(|_| json),
+            trace_id: trace.as_ref().filter(|_| json).map(Trace::id),
+            answer: None,
+        });
 
         let accept_encoding = match route {
             Some(route) if !route.encode.is_empty() => encode::accept_encoding(request.headers()),
@@ -661,6 +740,14 @@ impl Service {
         // The access log keeps the method and URI the client sent.
         let host = input.host().unwrap_or("");
         let span_host = sampled.then(|| host.to_owned());
+        let header_values = filled.map(|route| HeaderValues {
+            client_ip,
+            remote_ip: self.peer.ip(),
+            host: host.to_owned(),
+            uri: uri.clone(),
+            scheme: if route.site.tls { "https" } else { "http" },
+            request_id: request_id.unwrap_or_default(),
+        });
         let location = match route.map(|route| &route.action) {
             Some(RouteAction::Redirect { to, .. }) => to.render_location(host, &uri, None),
             _ => String::new(),
@@ -713,7 +800,7 @@ impl Service {
             Some(_) if too_large => response::payload_too_large(),
             Some(route) => match &route.action {
                 RouteAction::Proxy(split) => {
-                    proxy::forward(request, route, split.pick(), &self).await
+                    proxy::forward(request, route, split.pick(), &self, header_values).await
                 }
                 RouteAction::Files(files) => {
                     files
@@ -722,6 +809,7 @@ impl Service {
                             request.headers(),
                             request.uri().path(),
                             &route.uri,
+                            || self.slashed(route, &method, &uri, &request),
                         )
                         .await
                 }
@@ -755,7 +843,6 @@ impl Service {
             .extensions_mut()
             .remove::<UpstreamLatency>()
             .map(|l| l.0);
-        let bytes_sent = body_length(&method, &response);
         metrics::global().record_http(server, status, elapsed);
         if let (Some(tracer), Some(trace)) = (&self.tracer, &trace)
             && let Some(host) = span_host
@@ -811,44 +898,26 @@ impl Service {
                 },
             );
         }
-        if self.logger.keeps(Some(status), elapsed) {
-            self.logger.access(
-                |line| {
-                    log::push(
-                        line,
-                        format_args!(
-                            "{} -> {} {method} {uri} HTTP {} {elapsed:?}",
-                            self.peer,
-                            route.map_or(&*self.log_name, |route| &route.site.log_name),
-                            response.status(),
-                        ),
-                    );
-                },
-                || {
-                    let request_id = match trace.as_ref() {
-                        Some(t) => t.id(),
-                        None => format!("{:016x}", tracer::random()),
-                    };
-                    serde_json::json!({
-                        "ts": log::now(),
-                        "server": server,
-                        "remote": self.peer.to_string(),
-                        "client_ip": client_ip.to_string(),
-                        "method": method.as_str(),
-                        "uri": uri.to_string(),
-                        "proto": format!("{version:?}"),
-                        "status": status,
-                        "duration_ms": log::millis(elapsed),
-                        "upstream": upstream.as_deref().map(Upstream::address),
-                        "upstream_latency_ms": upstream_latency.map(log::millis),
-                        "bytes_sent": bytes_sent,
-                        "trace_id": trace.as_ref().map(Trace::id),
-                        "request_id": request_id,
-                    })
-                },
-            );
+        if method == Method::HEAD && !hyper::body::Body::is_end_stream(response.body()) {
+            // hyper only leaves it out over HTTP/1.
+            let length = hyper::body::Body::size_hint(response.body()).exact();
+            *response.body_mut() = body::empty();
+            if let Some(length) = length {
+                let headers = response.headers_mut();
+                headers.entry(CONTENT_LENGTH).or_insert(length.into());
+            }
         }
-
-        response
+        if let Some(line) = &mut line {
+            line.answer = Some(Answer {
+                status: response.status(),
+                upstream,
+                upstream_latency,
+                length: body_length(&method, &response),
+                sent: 0,
+                // A body that ended before it was read is never read.
+                ended: hyper::body::Body::is_end_stream(response.body()),
+            });
+        }
+        (response, line)
     }
 }

@@ -388,7 +388,7 @@ in this order:
 
 ## P2: bugs
 
-- [ ] **T30. Relative links break in directories.** `[run]` `GET /files/app` serves
+- [x] **T30. Relative links break in directories.** `[run]` `GET /files/app` serves
       `app/index.html` with `200` and no redirect to `/files/app/`, so
       `<script src="app.js">` asks for `/files/app.js`. `files.rs`, `transfer`.
       Answer `308` to the path with `/`, keep the query, and never produce a
@@ -401,7 +401,7 @@ in this order:
 - [ ] **T32. `rxh status | head` panics.** `[run]` `failed printing to stdout:
       Broken pipe`. Affects every command that prints. Handle `EPIPE` in one place
       and exit quietly.
-- [ ] **T33. The backend's HTTP version leaks to the client.** `[run]` A backend
+- [x] **T33. The backend's HTTP version leaks to the client.** `[run]` A backend
       that answers `HTTP/1.0` makes RXH answer `HTTP/1.0` to an HTTP/1.1 client,
       losing chunked encoding. Set the version in `prepare_response`, after `Via`.
 - [ ] **T34. UDP sessions stay on dead backends.** `[run]` for unhealthy, `[audit]`
@@ -442,18 +442,19 @@ in this order:
       untagged enum OneOrMany`. Fix `one_or_many` (`core/src/config.rs:5697`) for
       every key that uses it. Accept `:8080` as all addresses, also in `--listen`,
       `--from` and `--to`.
-- [ ] **T42. Placeholders in header rules are sent as text.** `[run]`
+- [x] **T42. Placeholders in header rules are sent as text.** `[run]`
       `request.headers.set = { X-Real-IP = "{remote_ip}" }` sends the literal
       `{remote_ip}` with no warning. Support `{client_ip}`, `{remote_ip}`,
       `{host}`, `{path}`, `{uri}`, `{query}`, `{scheme}`, `{request_id}`; make
       unknown ones an error. Define how to write a literal brace.
-- [ ] **T43. HTTP/1.1 trailers and `103 Early Hints` are dropped.** `[run]`
+- [x] **T43. HTTP/1.1 trailers and `103 Early Hints` are dropped.** `[run]`
       `Trailer` is removed as hop-by-hop, so hyper does not write them. HTTP/2
       clients do get trailers. Informational responses are lost for everybody.
-- [ ] **T44. `Expect: 100-continue` is answered by RXH.** `[run]` The client gets
+      Trailers done. `103` waits for hyper, whose server cannot send it.
+- [x] **T44. `Expect: 100-continue` is answered by RXH.** `[run]` The client gets
       `100` and uploads everything even when the backend would reject it at once.
       Wait for the backend, or document it.
-- [ ] **T45. `bytes_sent` in the access log is not what was sent.** `[run]` It is
+- [x] **T45. `bytes_sent` in the access log is not what was sent.** `[run]` It is
       the `Content-Length`: a response cut after 5 bytes logged 1000 with status
       `200`, and streamed ones log `null`. `duration_ms` stops at the headers.
       Write the line when the body ends, with the real count and whether it was
@@ -465,7 +466,7 @@ in this order:
       the others.
 - [x] **T47. `proxy_pass http://unix:/run/app.sock` becomes `forward = "unix:"`.**
       `[audit]` `adapt/nginx.rs:572`. Produce `unix//run/app.sock`.
-- [ ] **T48. A hung HTTP/2 connection is reused forever.** `[audit]`
+- [x] **T48. A hung HTTP/2 connection is reused forever.** `[audit]`
       `transport.rs:182`. 15 requests in a row got `504` though a new connection
       worked. Use HTTP/2 keep-alive pings, or drop it after a timeout.
 - [ ] **T49. One bad catalog entry freezes the catalog.** `[audit]`, Nomad `[code]`.

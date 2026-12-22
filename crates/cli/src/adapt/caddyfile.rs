@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::rc::Rc;
 
+use rxh_core::template::HeaderTemplate;
 use toml_edit::{Array, InlineTable, Item, Table, Value};
 
 use crate::adapt::directive::{self, Directive, Syntax};
@@ -1693,17 +1694,28 @@ impl Adapter<'_> {
     /// `Name value` (set), `+Name value` (add), `-Name` (remove) or
     /// `Name search replace`.
     fn header_rule(&mut self, headers: &mut Headers, args: &[String], line: usize) {
-        if args
+        let args: Vec<String> = args
             .iter()
-            .skip(1)
-            .any(|value| value.contains('{') && !value.contains("{env."))
+            .enumerate()
+            .map(|(index, arg)| match index {
+                0 => arg.clone(),
+                _ => request_placeholders(arg),
+            })
+            .collect();
+        // `{env.NAME}` is replaced before rxh looks for its placeholders.
+        if let [_, value] = args.as_slice()
+            && let Err(err) = value.replace("{env.", "{ env.").parse::<HeaderTemplate>()
         {
+            self.out.warn(line, format!("header left out: {err}"));
+            return;
+        }
+        if args.len() == 3 && args[2].contains('{') && !args[2].contains("{env.") {
             self.out.warn(
                 line,
-                "placeholder in a header value (rxh sends it as written)",
+                "placeholder in a header replacement (rxh sends it as written)",
             );
         }
-        match args {
+        match args.as_slice() {
             [name] if name.starts_with('-') => headers.remove.push(name[1..].to_owned()),
             [name, value] => match name.strip_prefix('+') {
                 Some(name) => headers.add.push((name.to_owned(), value.clone())),
@@ -1889,6 +1901,10 @@ fn request_placeholders(text: &str) -> String {
         ("{http.request.uri.query}", "{query}"),
         ("{http.request.uri}", "{uri}"),
         ("{http.request.host}", "{host}"),
+        ("{http.request.scheme}", "{scheme}"),
+        ("{http.request.remote.host}", "{remote_ip}"),
+        ("{remote_host}", "{remote_ip}"),
+        ("{http.vars.client_ip}", "{client_ip}"),
     ]
     .iter()
     .fold(text.to_owned(), |text, (long, short)| {

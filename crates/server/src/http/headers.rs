@@ -19,8 +19,9 @@ use hyper::Uri;
 use hyper::Version;
 use hyper::header::{self, HeaderName, HeaderValue};
 use regex::Regex;
-use rxh_core::config::{HeaderReplace, RequestHeaders, ResponseHeaders};
+use rxh_core::config::{ForwardedHeader, HeaderReplace, ResponseHeaders};
 use rxh_core::net::IpNet;
+use rxh_core::template::{HeaderTemplate, HeaderValues};
 
 use crate::http::response;
 
@@ -81,11 +82,8 @@ pub(crate) struct Forwarding<'a> {
     /// `Via` entries of the proxy.
     pub via: &'a Via,
 
-    /// User header rules.
-    pub rules: &'a RequestHeaders,
-
-    /// Compiled `rules.replace`.
-    pub replace: &'a [Replacement],
+    /// User settings of the `Forwarded` header.
+    pub forwarded: &'a ForwardedHeader,
 }
 
 /// `X-Forwarded-For` entry of a peer. Built once per client connection.
@@ -120,14 +118,104 @@ impl Replacement {
     }
 }
 
-/// Applies `remove`, `replace`, `set` then `add`.
-fn apply_rules(
-    headers: &mut HeaderMap,
-    remove: &[String],
-    replace: &[Replacement],
-    set: &HashMap<String, String>,
-    add: &HashMap<String, String>,
-) {
+/// One header of `set` or `add`.
+#[derive(Debug)]
+struct Assignment<V> {
+    name: HeaderName,
+    value: V,
+    /// Keeps the values the header has.
+    add: bool,
+}
+
+/// Compiled header rules of a route, for one direction.
+#[derive(Debug, Default)]
+pub(crate) struct Rules {
+    remove: Vec<String>,
+    replace: Vec<Replacement>,
+    fixed: Vec<Assignment<HeaderValue>>,
+    /// Every assignment of the headers with a placeholder in one of them.
+    /// Kept apart so that no stored response has the values of a request.
+    per_request: Vec<Assignment<HeaderTemplate>>,
+}
+
+impl Rules {
+    /// Fails with a message on what the validation of the configuration
+    /// rejects.
+    pub(crate) fn compile(
+        remove: &[String],
+        replace: &HashMap<String, HeaderReplace>,
+        set: &HashMap<String, String>,
+        add: &HashMap<String, String>,
+    ) -> Result<Self, String> {
+        let mut parsed: Vec<Assignment<HeaderTemplate>> = Vec::with_capacity(set.len() + add.len());
+        for (add, rules) in [(false, set), (true, add)] {
+            for (name, value) in rules {
+                parsed.push(Assignment {
+                    name: HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|_| format!("invalid header name {name:?}"))?,
+                    value: value.parse().map_err(|err| format!("{name}: {err}"))?,
+                    add,
+                });
+            }
+        }
+        let filled: Vec<HeaderName> = parsed
+            .iter()
+            .filter(|rule| rule.value.as_text().is_none())
+            .map(|rule| rule.name.clone())
+            .collect();
+        let (per_request, fixed): (Vec<_>, Vec<_>) = parsed
+            .into_iter()
+            .partition(|rule| filled.contains(&rule.name));
+        let fixed = fixed.into_iter().filter_map(|rule| {
+            Some(Assignment {
+                name: rule.name,
+                value: HeaderValue::from_str(rule.value.as_text()?).ok()?,
+                add: rule.add,
+            })
+        });
+        Ok(Self {
+            remove: remove.to_vec(),
+            replace: Replacement::compile(replace)?,
+            fixed: fixed.collect(),
+            per_request,
+        })
+    }
+
+    /// Whether [`Rules::apply_per_request`] has anything to do.
+    pub(crate) fn uses_request(&self) -> bool {
+        !self.per_request.is_empty()
+    }
+
+    /// Applies the rules with placeholders, after [`apply_rules`].
+    pub(crate) fn apply_per_request(&self, headers: &mut HeaderMap, values: &HeaderValues) {
+        for rule in &self.per_request {
+            // Parts of a parsed request are valid values. If one were not,
+            // the header must not keep what the client sent in it.
+            match HeaderValue::from_str(&rule.value.render(values)) {
+                Ok(value) if rule.add => {
+                    headers.append(&rule.name, value);
+                }
+                Ok(value) => {
+                    headers.insert(&rule.name, value);
+                }
+                Err(_) if rule.add => {}
+                Err(_) => {
+                    headers.remove(&rule.name);
+                }
+            }
+        }
+    }
+}
+
+/// Applies `remove`, `replace`, `set` then `add`, without the headers that
+/// have placeholders.
+fn apply_rules(headers: &mut HeaderMap, rules: &Rules) {
+    let Rules {
+        remove,
+        replace,
+        fixed,
+        per_request: _,
+    } = rules;
     for name in remove {
         match name.strip_suffix('*') {
             Some(prefix) => {
@@ -165,20 +253,11 @@ fn apply_rules(
         }
     }
 
-    for (name, value) in set {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
-            headers.insert(name, value);
-        }
-    }
-    for (name, value) in add {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
-            headers.append(name, value);
+    for Assignment { name, value, add } in fixed {
+        if *add {
+            headers.append(name, value.clone());
+        } else {
+            headers.insert(name, value.clone());
         }
     }
 }
@@ -287,6 +366,7 @@ pub(crate) fn prepare_request(
     uri: &Uri,
     client_ip: IpAddr,
     forwarding: &Forwarding<'_>,
+    rules: &Rules,
 ) {
     let wants_trailers = headers
         .get(header::TE)
@@ -311,14 +391,7 @@ pub(crate) fn prepare_request(
     set_forwarded(headers, forwarding, &host, proto);
     forwarding.via.append_to(headers, version);
 
-    let rules = forwarding.rules;
-    apply_rules(
-        headers,
-        &rules.remove,
-        forwarding.replace,
-        &rules.set,
-        &rules.add,
-    );
+    apply_rules(headers, rules);
 }
 
 /// Makes `Host` the host the request was routed on, and returns it: the
@@ -418,19 +491,14 @@ fn set_forwarded(
     host: &HeaderValue,
     proto: &str,
 ) {
-    let by = forwarding
-        .rules
-        .forwarded
-        .by
-        .as_deref()
-        .unwrap_or(forwarding.by);
+    let by = forwarding.forwarded.by.as_deref().unwrap_or(forwarding.by);
     let host = host.to_str().expect("prepare_request checked the host");
 
     // Only a trusted proxy's elements are kept: a client's would be believed.
     set_built(
         headers,
         header::FORWARDED,
-        forwarding.rules.forwarded.extend && forwarding.trusted,
+        forwarding.forwarded.extend && forwarding.trusted,
         |element| {
             element.push_str("for=");
             push_node(element, forwarding.peer);
@@ -477,30 +545,56 @@ fn push(out: &mut String, arguments: fmt::Arguments<'_>) {
     fmt::Write::write_fmt(out, arguments).expect("writing to a String cannot fail");
 }
 
+/// Whether the client of a request takes trailers after the response. In
+/// HTTP/1.1 it has to say so (RFC 9110 section 6.5.1).
+pub(crate) fn accepts_trailers(version: Version, headers: &HeaderMap) -> bool {
+    match version {
+        Version::HTTP_2 | Version::HTTP_3 => true,
+        Version::HTTP_11 => headers
+            .get_all(header::TE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|coding| coding.trim().eq_ignore_ascii_case("trailers")),
+        _ => false,
+    }
+}
+
 /// Rewrites the headers of an upstream response before it goes to the client.
+/// With `trailers`, which the client takes, `Trailer` stays: hyper only
+/// writes the HTTP/1.1 trailers it announces.
 pub(crate) fn prepare_response<B>(
     response: &mut Response<B>,
-    rules: &ResponseHeaders,
-    replace: &[Replacement],
+    settings: &ResponseHeaders,
+    rules: &Rules,
     via: &Via,
+    trailers: bool,
 ) {
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let announced = response.headers().get(header::TRAILER).cloned();
         remove_hop_by_hop(response.headers_mut());
+        if let Some(announced) = announced.filter(|_| trailers) {
+            response.headers_mut().insert(header::TRAILER, announced);
+        }
     }
 
     let version = response.version();
     let headers = response.headers_mut();
 
-    if rules.server.should_override {
+    if settings.server.should_override {
         headers.insert(
             header::SERVER,
-            response::server_header(rules.server.version),
+            response::server_header(settings.server.version),
         );
     }
-    if rules.via.extend {
+    if settings.via.extend {
         via.append_to(headers, version);
     }
-    apply_rules(headers, &rules.remove, replace, &rules.set, &rules.add);
+    // The version of the backend ends here: hyper would answer an HTTP/1.1
+    // client with it.
+    *response.version_mut() = Version::HTTP_11;
+    let headers = response.headers_mut();
+    apply_rules(headers, rules);
 }
 
 /// `Via` entries of a proxy, one per HTTP version. They are built once and
@@ -579,9 +673,11 @@ fn append_list(headers: &mut HeaderMap, name: HeaderName, value: &HeaderValue) {
 
 #[cfg(test)]
 mod tests {
+    use rxh_core::config::RequestHeaders;
+
     use super::*;
 
-    fn forwarding(rules: &RequestHeaders, trusted: bool) -> Forwarding<'_> {
+    fn forwarding(settings: &RequestHeaders, trusted: bool) -> Forwarding<'_> {
         let peer: SocketAddr = "10.0.0.2:5000".parse().unwrap();
         Forwarding {
             peer,
@@ -591,8 +687,7 @@ mod tests {
             tls: false,
             by: "edge",
             via: Box::leak(Box::new(Via::new("edge"))),
-            rules,
-            replace: &[],
+            forwarded: &settings.forwarded,
         }
     }
 
@@ -612,6 +707,7 @@ mod tests {
             &Uri::from_static("/"),
             client,
             &forwarding(&rules, trusted),
+            &Rules::default(),
         );
 
         assert_eq!(headers[&X_FORWARDED_FOR], "10.0.0.2");
@@ -644,6 +740,7 @@ mod tests {
             &Uri::from_static("/"),
             client,
             &forwarding(&rules, trusted),
+            &Rules::default(),
         );
         assert_eq!(
             headers[&X_FORWARDED_FOR],
@@ -716,6 +813,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
         assert!(!headers.contains_key(header::UPGRADE));
         assert!(!headers.contains_key(header::CONNECTION));
@@ -739,6 +837,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
         assert_eq!(headers[header::HOST], "example.com");
         assert_eq!(headers[header::CONTENT_LENGTH], "5");
@@ -790,6 +889,7 @@ mod tests {
             &Uri::from_static("http://other.example:8080/x"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
         assert_eq!(headers[header::HOST], "other.example:8080");
         assert_eq!(headers[&X_FORWARDED_HOST], "other.example:8080");
@@ -820,6 +920,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
         let mut trusted = request();
         prepare_request(
@@ -828,6 +929,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, true),
+            &Rules::default(),
         );
         for name in names {
             assert!(!untrusted.contains_key(name), "{name} from a client");
@@ -854,6 +956,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
 
         assert!(!headers.contains_key("x-secret"));
@@ -874,6 +977,7 @@ mod tests {
             &uri,
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
         assert_eq!(headers[header::HOST], "example.com:8443");
         assert_eq!(headers[header::VIA], "2 edge");
@@ -894,7 +998,7 @@ mod tests {
         );
         rules.set.insert("x-set".into(), "set".into());
         rules.add.insert("x-multi".into(), "two".into());
-        let replace = Replacement::compile(&rules.replace).unwrap();
+        let rules = Rules::compile(&rules.remove, &rules.replace, &rules.set, &rules.add).unwrap();
 
         let mut headers = HeaderMap::new();
         headers.insert("x-debug-a", "1".parse().unwrap());
@@ -902,13 +1006,7 @@ mod tests {
         headers.insert("x-keep", "1".parse().unwrap());
         headers.insert("x-path", "/v1/users".parse().unwrap());
         headers.append("x-multi", "one".parse().unwrap());
-        apply_rules(
-            &mut headers,
-            &rules.remove,
-            &replace,
-            &rules.set,
-            &rules.add,
-        );
+        apply_rules(&mut headers, &rules);
 
         assert!(!headers.contains_key("x-debug-a") && !headers.contains_key("x-debug-b"));
         assert_eq!(headers["x-keep"], "1");
@@ -916,6 +1014,52 @@ mod tests {
         assert_eq!(headers["x-set"], "set");
         let multi: Vec<_> = headers.get_all("x-multi").iter().collect();
         assert_eq!(multi, ["one", "two"]);
+    }
+
+    #[test]
+    fn headers_with_placeholders_are_kept_apart_whole() {
+        let map = |rules: &[(&str, &str)]| -> HashMap<String, String> {
+            let owned = rules
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+            owned.collect()
+        };
+        let rules = Rules::compile(
+            &[],
+            &HashMap::new(),
+            &map(&[("X-A", "{host}"), ("x-fixed", "1")]),
+            &map(&[("x-a", "two"), ("x-b", "{client_ip}")]),
+        )
+        .unwrap();
+        assert!(rules.uses_request());
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-a", "client".parse().unwrap());
+        headers.insert("x-b", "client".parse().unwrap());
+        apply_rules(&mut headers, &rules);
+        assert_eq!(headers["x-a"], "client", "left for later");
+        assert_eq!(headers["x-fixed"], "1");
+
+        let mut values = HeaderValues {
+            client_ip: "1.2.3.4".parse().unwrap(),
+            remote_ip: "10.0.0.2".parse().unwrap(),
+            host: "a.test".to_owned(),
+            uri: Uri::from_static("/"),
+            scheme: "http",
+            request_id: String::new(),
+        };
+        rules.apply_per_request(&mut headers, &values);
+        let all = |headers: &HeaderMap, name: &str| -> Vec<HeaderValue> {
+            headers.get_all(name).iter().cloned().collect()
+        };
+        assert_eq!(all(&headers, "x-a"), ["a.test", "two"]);
+        assert_eq!(all(&headers, "x-b"), ["client", "1.2.3.4"]);
+
+        // A value that is not valid leaves nothing of the client either.
+        values.host = "a\r\nx-evil: 1".to_owned();
+        rules.apply_per_request(&mut headers, &values);
+        assert_eq!(all(&headers, "x-a"), ["two"]);
+        assert!(!headers.contains_key("x-evil"));
     }
 
     #[test]
@@ -970,6 +1114,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
         assert_eq!(replaced[header::VIA], "1.0 first, 1.1 second, 1.1 edge");
         assert_eq!(replaced.get_all(header::VIA).iter().count(), 1);
@@ -988,6 +1133,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
         assert_eq!(
             untrusted[header::FORWARDED],
@@ -1000,6 +1146,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, true),
+            &Rules::default(),
         );
         assert_eq!(
             headers[header::FORWARDED],
@@ -1017,6 +1164,7 @@ mod tests {
             &Uri::from_static("/"),
             "10.0.0.2".parse().unwrap(),
             &forwarding(&rules, false),
+            &Rules::default(),
         );
         assert_eq!(headers[&X_FORWARDED_HOST], "127.0.0.1:8080");
         // The backend gets HTTP/1.1, which needs a `Host`.
@@ -1032,7 +1180,13 @@ mod tests {
             .insert(header::SERVER, "backend".parse().unwrap());
         let mut rules = ResponseHeaders::default();
         rules.via.extend = true;
-        prepare_response(&mut response, &rules, &[], &Via::new("edge"));
+        prepare_response(
+            &mut response,
+            &rules,
+            &Rules::default(),
+            &Via::new("edge"),
+            /* trailers= */ false,
+        );
         let server = format!("rxh/{}", crate::VERSION);
         assert_eq!(response.headers()[header::SERVER], server.as_str());
         assert_eq!(response.headers()[header::VIA], "1.1 edge");

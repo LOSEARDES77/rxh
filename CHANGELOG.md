@@ -4,6 +4,10 @@
 
 ### Added
 
+- Header rules take placeholders: `{client_ip}`, `{remote_ip}`, `{host}`,
+  `{path}`, `{query}`, `{uri}`, `{scheme}` and `{request_id}` in the values of
+  `set` and `add`, for requests and responses. `rxh adapt` translates the ones
+  of Caddy.
 - `read_body_timeout` (server, `60s`): a client that sends nothing more of a
   request body for this long gets `408`, over HTTP/1.1, HTTP/2 and HTTP/3. The
   backend connection is closed and no backend failure is counted.
@@ -108,6 +112,14 @@
 
 ### Changed
 
+- An unknown `{name}` in the value of a header rule is a configuration error; it
+  was sent as text. Write `{{name}}` for the literal text.
+- Access lines are written when the response ends: `duration_ms` and
+  `min_duration` include the body, `bytes_sent` is what was sent, the new field
+  `cut` marks a response that did not reach its end, and a client that leaves
+  before the response is logged with `499`.
+- The file server redirects a directory asked for without its final slash
+  (`308`), so relative links work.
 - Errors of client connections are logged with their cause.
 - A path with `..`, `%2F` or a backslash that could belong to more than one
   route gets `400`. So does a `..` segment on routes with `forward_auth` or in a
@@ -194,6 +206,14 @@
 
 ### Fixed
 
+- Trailers of a response reach HTTP/1.1 clients that send `TE: trailers`.
+- With `Expect: 100-continue`, an HTTP/1.1 backend decides whether the client
+  sends the body, and a backend that rejects the request never gets it.
+- A hung `h2c` connection is replaced after a request times out on it, instead of
+  failing every later request.
+- An HTTP/1.0 backend no longer turns the response to an HTTP/1.1 client into
+  HTTP/1.0.
+- `HEAD` over HTTP/2 no longer gets the body of responses rxh generates.
 - ACME: a certificate renewed while the configuration reloads is served by the
   new configuration, instead of the old one staying until it expires.
 - ACME: nothing is ordered while `[acme] storage` cannot be written. A

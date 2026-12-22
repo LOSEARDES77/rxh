@@ -33,6 +33,10 @@ pub(crate) enum BodyError {
     /// The client sent nothing more of the request body for
     /// `read_body_timeout`.
     Stalled,
+
+    /// The backend answered without asking for the body, see
+    /// [`crate::http::expect`].
+    Unwanted,
 }
 
 impl fmt::Display for BodyError {
@@ -41,6 +45,7 @@ impl fmt::Display for BodyError {
             Self::Hyper(err) => err.fmt(f),
             Self::Io(err) => err.fmt(f),
             Self::TooLarge => f.write_str("request body over max_body_size"),
+            Self::Unwanted => f.write_str("the backend did not ask for the request body"),
             Self::Stalled => {
                 f.write_str("the client sent nothing more of it within read_body_timeout")
             }

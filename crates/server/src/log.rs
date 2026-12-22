@@ -113,6 +113,11 @@ impl Logger {
         }
     }
 
+    /// True when access lines are written at all.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.access
+    }
+
     /// True when access lines are written as JSON.
     pub(crate) fn is_json(&self) -> bool {
         self.access && self.format == LogFormat::Json

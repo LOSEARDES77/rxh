@@ -130,6 +130,8 @@ pub(crate) fn apply(
             .boxed(),
     };
     parts.headers.remove(header::CONTENT_LENGTH);
+    // The encoder takes the data only.
+    parts.headers.remove(header::TRAILER);
     // Byte ranges of the original are not ranges of the compressed body.
     parts.headers.remove(header::ACCEPT_RANGES);
     parts.headers.insert(

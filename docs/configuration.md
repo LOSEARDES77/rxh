@@ -176,8 +176,8 @@ forward = "@api"
   where the key accepts one (`listen`, durations, sizes). The value is
   inserted as text, so quotes or newlines in it cannot change the structure
   of the file.
-- Other braces, like `{host}` or `{uri}` in `rewrite` and `redirect`, are
-  request placeholders and stay as they are.
+- Other braces, like `{host}` or `{uri}` in `rewrite`, `redirect` and header
+  rules, are request placeholders and stay as they are.
 - `POST /load` and `PATCH` bodies are taken as sent, without placeholders.
 - `GET /config` and `rxh config show` print the replaced values, except
   the secrets, which are shown as `***` whether they are written in the
@@ -261,7 +261,8 @@ Caddyfile: global `email`, `acme_ca`, `admin`, `http_port`, `https_port`,
 server per listen address, `tls = "auto"` for host names like Caddy's
 automatic HTTPS); `reverse_proxy` with load balancing, retries, active and
 passive health checks, `header_up`/`header_down` and the `http` transport's
-timeouts and TLS; `file_server`, `root`, `redir`, `handle`, `handle_path`,
+timeouts and TLS (header values keep the placeholders rxh knows, and a header
+with another one is left out); `file_server`, `root`, `redir`, `handle`, `handle_path`,
 `route`, `encode`, `header`, `request_header`, `basic_auth`, `forward_auth`
 (`uri`, `copy_headers`), `respond`, `error` and `abort` as a plain `403`,
 `bind`, `tls` with certificate files, `protocols` and `client_auth`,
@@ -2227,21 +2228,33 @@ count every request whatever the log keeps.
 JSON lines for HTTP requests have `ts` (RFC 3339 UTC with milliseconds),
 `server` (server name, or its listen address), `remote`, `client_ip` (after
 `trusted_proxies`), `method`, `uri`, `proto`, `status`, `duration_ms` (time
-until the response headers were ready) and `upstream` (backend address, or
+until the response ended, body included) and `upstream` (backend address, or
 `null` for files, cache hits and errors) and `trace_id` (`null` without
 [`[tracing]`](#tracing-opentelemetry)), `upstream_latency_ms` (time the
 backend that answered took to send its headers, `null` without one),
-`bytes_sent` (size of the response body, `null` when it is streamed without
-a `Content-Length`; what a client that hangs up did not read is not
-subtracted) and `request_id` (the `trace_id`, or a random id of the line
-without tracing; it is not sent to the backend or the client). TCP connections have `ts`,
+`bytes_sent` (bytes of the response body handed to the client connection,
+after compression and without the framing of HTTP), `cut` (`true` when the
+response did not reach its end: the backend broke it off, or the client left)
+and `request_id` (the `trace_id`, or a random id without tracing; the
+[`{request_id}` placeholder](#placeholders-in-header-rules) sends it to the
+backend or the client). TCP connections have `ts`,
 `server`, `protocol`, `remote`, `upstream`, `bytes_sent` (client to backend),
 `bytes_received`, `duration_ms`; UDP sessions are logged when they end, with
 `protocol = "udp"`. Log files are opened when the configuration loads, so
 reload after rotating them.
 
+The line of an HTTP request is written when its response ends, so a long
+download or an event stream shows up once it is over, and `min_duration` counts
+all of it. What the client did not read of the last pieces handed to its
+connection is not subtracted from `bytes_sent`. A request whose client left
+before there was a response has the status `499`, like in nginx. An upgraded
+connection (WebSocket) gets its line when it opens, with `101` and without the
+bytes of the tunnel. A text line ends with `(cut after N bytes)` when the
+response was cut. The `rxh_http_request_duration_seconds` metric and the spans
+of `[tracing]` still measure the time until the response headers.
+
 ```json
-{"ts":"2025-01-01T12:00:00.123Z","server":"web","remote":"203.0.113.5:51000","client_ip":"203.0.113.5","method":"GET","uri":"/api/users","proto":"HTTP/1.1","status":200,"duration_ms":3.4,"upstream":"10.0.0.1:8080","upstream_latency_ms":3.1,"bytes_sent":512,"trace_id":null,"request_id":"f10cc687ec03d102"}
+{"ts":"2025-01-01T12:00:00.123Z","server":"web","remote":"203.0.113.5:51000","client_ip":"203.0.113.5","method":"GET","uri":"/api/users","proto":"HTTP/1.1","status":200,"duration_ms":3.4,"upstream":"10.0.0.1:8080","upstream_latency_ms":3.1,"bytes_sent":512,"cut":false,"trace_id":null,"request_id":"f10cc687ec03d102"}
 ```
 
 With `format = "json"` and `access = true` the daemon also tells its life as
@@ -3002,7 +3015,7 @@ appear in `rxh status`; inline pools are named `server[INDEX]#PATTERN` or
 | `response_header_timeout` | `"60s"` | `response_header_timeout` | Time the backend has for the response headers once it has the whole request. While a request body is on its way, the time starts again with each piece the backend takes, and does not run while rxh waits for the client. On expiry the client gets `504 Gateway Timeout` and the backend counts a passive failure. The default matches Nginx `proxy_read_timeout`; give long-polling backends that hold the response headers longer a larger value (`0` is rejected). |
 | `read_timeout` | unset | `read_timeout` | A connection to the backend on which nothing arrives and nothing is sent for this long fails (also idle pooled connections, upgraded tunnels and `tcp` connections). Data sent to the backend counts, so a long upload is not cut. A client that stops sending its request body for this long gets `408 Request Timeout`, and the backend counts no failure. |
 | `write_timeout` | unset | `write_timeout` | An upstream write that makes no progress for this long fails the connection. |
-| `h2c` | `false` | `h2c://` | Speak cleartext HTTP/2 to the backends, over `http2_conns_per_host` shared connections each. A request the backend refuses without processing it (`GOAWAY`, `REFUSED_STREAM`, as a restarting server does) is sent again on another connection, whatever its method and `retries`, unless more than 64 KiB of its body were sent: then the client gets `502`. |
+| `h2c` | `false` | `h2c://` | Speak cleartext HTTP/2 to the backends, over `http2_conns_per_host` shared connections each. A request the backend refuses without processing it (`GOAWAY`, `REFUSED_STREAM`, as a restarting server does) is sent again on another connection, whatever its method and `retries`, unless more than 64 KiB of its body were sent: then the client gets `502`. A connection on which a request timed out, with no answer to any other request meanwhile, takes no new ones: the next request opens another, and the streams already on it go on. |
 | `grpc_web` | `false` | Envoy `grpc_web` | Translate gRPC-Web requests to gRPC and the responses back, see [gRPC-Web](#grpc-web). Needs `h2c`. |
 | `http2_conns_per_host` | `1` | | HTTP/2 connections kept open to each backend of an `h2c` pool. The first requests open them, later ones use them in turn, and a closed one is replaced by the next request. More than one helps when a backend limits the concurrent streams of a connection, or when one TCP connection is the bottleneck. A burst on a backend without any open connection may open more; those carry one request and are closed. `0` is rejected. Ignored without `h2c`. |
 | `keepalive` | `"2m"` | `keepalive` | How long idle upstream HTTP connections are kept. `"0s"` disables pooling. |
@@ -3979,6 +3992,39 @@ match = [
 
 Header rules apply in this order: `remove`, `replace`, `set`, `add`.
 
+#### Placeholders in header rules
+
+The values of `set` and `add`, for requests and responses, take these
+placeholders:
+
+| Placeholder | Value |
+|---|---|
+| `{client_ip}` | IP of the client, found through `trusted_proxies` like for `X-Forwarded-For`. |
+| `{remote_ip}` | IP of the directly connected peer. |
+| `{host}` | Host of the request, without the port. |
+| `{path}`, `{query}`, `{uri}` | Path, query string without `?`, and both, as the client sent them: before `rewrite`, and still percent encoded. |
+| `{scheme}` | `https` when the client connection to rxh uses TLS, else `http`. |
+| `{request_id}` | The `request_id` of the [JSON access line](#log): the trace ID with `[tracing]`, else random. |
+
+```toml
+[[server]]
+listen = "0.0.0.0:80"
+forward = "@web"
+request.headers.set = { X-Real-IP = "{client_ip}", X-Request-ID = "{request_id}" }
+response.headers.set = { X-Request-ID = "{request_id}" }
+```
+
+- Only a name between braces is a placeholder (a letter, then letters, digits,
+  `_`, `.` or `-`). An unknown one is a configuration error. Other braces are
+  plain text, so JSON values such as `{"group":"csp"}` need no change.
+- Write `{{name}}` for the text `{name}`.
+- `{env.NAME}` and `{file.PATH}` are
+  [replaced earlier](#environment-variables-and-secret-files), when the
+  configuration loads. A placeholder in the text they bring counts too.
+- The text of `replace` takes no placeholders.
+- A response from the [cache](#response-cache) gets the values of the request it
+  answers.
+
 Virtual hosts on one listener:
 
 ```toml
@@ -4792,6 +4838,13 @@ are allowed. Responses carry `Content-Length`, `Last-Modified`, a weak `ETag`
 multiple ranges send the whole file. `If-Range` is honored with a
 `Last-Modified` date. Request paths are percent decoded.
 
+A directory asked for without its final slash (`/docs`) answers
+`308 Permanent Redirect` to the same path with it (`/docs/`), query included,
+so the relative links of its page work. There is no redirect when a `rewrite`
+chose the directory (the last part of the path is not the one the client
+sent), when the path with the slash belongs to another route, or in
+`handle_response`: the page is then sent as it is.
+
 ### Headers RXH sets on proxied requests
 
 | Header | Value |
@@ -4819,6 +4872,27 @@ on: the request reaches the backend as an ordinary HTTP/1.1 request, and
 other protocols listed with it are still offered. An upgrade request with
 a body (a `Content-Length` above 0 or a chunked body) gets
 `400 Bad Request`: only bytes after the head are tunneled.
+
+### Trailers, `100 Continue` and early hints
+
+- **Trailers** of a response reach HTTP/2 and HTTP/3 clients, and HTTP/1.1
+  clients that send `TE: trailers`. In HTTP/1.1 only the ones the backend
+  announces in `Trailer` are sent, so those of an `h2c` backend that does not
+  send that header are left out. Compressed (`encode`) responses lose them, and
+  a response that announces some is not cached. Trailers of a request reach
+  `h2c` backends only.
+- **`Expect: 100-continue`** of an HTTP/1.1 client is answered by the backend:
+  the client gets `100 Continue` when the backend sends it, and a backend that
+  rejects the request at once never gets the body. After one second without
+  either, rxh asks for the body itself, for backends that ignore the header.
+  rxh answers at once when it needs the body first (`request_buffers`,
+  `mirror`), when the pool is `h2c`, or when a rule removes `Expect`.
+- **`103 Early Hints`** and other informational responses of a backend are
+  dropped: the HTTP library of rxh cannot send them to clients. The headers
+  they carry are normally repeated in the final response.
+
+The version of the backend's answer stays behind: an HTTP/1.0 backend does not
+turn the answer to an HTTP/1.1 client into HTTP/1.0.
 
 ## Reloads
 

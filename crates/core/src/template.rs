@@ -1,5 +1,7 @@
-//! Text with request placeholders, used by `rewrite` and `redirect`.
+//! Text with request placeholders, used by `rewrite`, `redirect` and header
+//! rules.
 
+use std::net::IpAddr;
 use std::str::FromStr;
 
 use http::{HeaderMap, Uri};
@@ -187,6 +189,153 @@ impl Template {
     }
 }
 
+/// Value of a header rule, such as `{client_ip}`, whose placeholders are
+/// replaced with parts of a request: `{client_ip}`, `{remote_ip}`, `{host}`,
+/// `{path}`, `{uri}`, `{query}`, `{scheme}` and `{request_id}`, the fields of
+/// [`HeaderValues`].
+///
+/// Only a name between braces is a placeholder, so JSON values are plain
+/// text. `{{name}}` stands for the text `{name}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderTemplate {
+    parts: Vec<HeaderPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderPart {
+    Text(String),
+    ClientIp,
+    RemoteIp,
+    Host,
+    Path,
+    Uri,
+    Query,
+    Scheme,
+    RequestId,
+}
+
+/// Parts of a request a [`HeaderTemplate`] is filled with.
+#[derive(Debug, Clone)]
+pub struct HeaderValues {
+    /// The client, found through `trusted_proxies`.
+    pub client_ip: IpAddr,
+    /// The directly connected peer.
+    pub remote_ip: IpAddr,
+    /// Host of the request, with or without port.
+    pub host: String,
+    /// URI the client sent.
+    pub uri: Uri,
+    /// `http` or `https`.
+    pub scheme: &'static str,
+    /// The `request_id` of the access log.
+    pub request_id: String,
+}
+
+/// The name in the `{name}` that `text` starts with.
+fn placeholder_name(text: &str) -> Option<&str> {
+    let (name, _) = text.strip_prefix('{')?.split_once('}')?;
+    let is_name = name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
+    is_name.then_some(name)
+}
+
+impl FromStr for HeaderTemplate {
+    type Err = String;
+
+    /// Fails on unknown placeholders. The message does not show the rest of
+    /// the text, which can hold a secret.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('{') {
+            literal.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let escaped =
+                placeholder_name(&rest[1..]).filter(|name| rest[name.len() + 3..].starts_with('}'));
+            if let Some(name) = escaped {
+                literal.push_str(&rest[1..name.len() + 3]);
+                rest = &rest[name.len() + 4..];
+                continue;
+            }
+            let Some(name) = placeholder_name(rest) else {
+                literal.push('{');
+                rest = &rest[1..];
+                continue;
+            };
+            let part = match name {
+                "client_ip" => HeaderPart::ClientIp,
+                "remote_ip" => HeaderPart::RemoteIp,
+                "host" => HeaderPart::Host,
+                "path" => HeaderPart::Path,
+                "uri" => HeaderPart::Uri,
+                "query" => HeaderPart::Query,
+                "scheme" => HeaderPart::Scheme,
+                "request_id" => HeaderPart::RequestId,
+                _ => {
+                    return Err(format!(
+                        "unknown placeholder {{{name}}}, expected {{client_ip}}, {{remote_ip}}, \
+                         {{host}}, {{path}}, {{uri}}, {{query}}, {{scheme}} or {{request_id}}; \
+                         write {{{{{name}}}}} for the text {{{name}}}"
+                    ));
+                }
+            };
+            if !literal.is_empty() {
+                parts.push(HeaderPart::Text(std::mem::take(&mut literal)));
+            }
+            parts.push(part);
+            rest = &rest[name.len() + 2..];
+        }
+        literal.push_str(rest);
+        if !literal.is_empty() {
+            parts.push(HeaderPart::Text(literal));
+        }
+        Ok(Self { parts })
+    }
+}
+
+impl HeaderTemplate {
+    /// The text, if it has no placeholders.
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match self.parts.as_slice() {
+            [] => Some(""),
+            [HeaderPart::Text(text)] => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Fills the placeholders with `values`.
+    #[must_use]
+    pub fn render(&self, values: &HeaderValues) -> String {
+        let uri = &values.uri;
+        let mut text = String::new();
+        for part in &self.parts {
+            match part {
+                HeaderPart::Text(literal) => text.push_str(literal),
+                HeaderPart::ClientIp => {
+                    text.push_str(&values.client_ip.to_canonical().to_string());
+                }
+                HeaderPart::RemoteIp => {
+                    text.push_str(&values.remote_ip.to_canonical().to_string());
+                }
+                HeaderPart::Host => text.push_str(matcher::strip_port(&values.host)),
+                HeaderPart::Path => text.push_str(uri.path()),
+                HeaderPart::Uri => text.push_str(
+                    uri.path_and_query()
+                        .map_or(uri.path(), |path_and_query| path_and_query.as_str()),
+                ),
+                HeaderPart::Query => text.push_str(uri.query().unwrap_or_default()),
+                HeaderPart::Scheme => text.push_str(values.scheme),
+                HeaderPart::RequestId => text.push_str(&values.request_id),
+            }
+        }
+        text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +343,63 @@ mod tests {
     fn render(template: &str, host: &str, uri: &str) -> String {
         let template: Template = template.parse().unwrap();
         template.render(host, &uri.parse().unwrap())
+    }
+
+    fn header(template: &str) -> String {
+        let template: HeaderTemplate = template.parse().unwrap();
+        template.render(&HeaderValues {
+            client_ip: "::ffff:1.2.3.4".parse().unwrap(),
+            remote_ip: "10.0.0.2".parse().unwrap(),
+            host: "a.test:80".to_owned(),
+            uri: "/x/y?q=1&r".parse().unwrap(),
+            scheme: "https",
+            request_id: "0123".to_owned(),
+        })
+    }
+
+    #[test]
+    fn header_values_are_filled_from_the_request() {
+        assert_eq!(header("{client_ip}, {remote_ip}"), "1.2.3.4, 10.0.0.2");
+        assert_eq!(
+            header("{scheme}://{host}{uri} {path} {query} id={request_id}"),
+            "https://a.test/x/y?q=1&r /x/y q=1&r id=0123"
+        );
+        assert_eq!(header("plain"), "plain");
+        assert_eq!(header(""), "");
+    }
+
+    #[test]
+    fn braces_without_a_name_are_text_in_header_values() {
+        for text in [
+            r#"{"group":"csp","endpoints":[{"url":"https://a.test/{x y}"}],"o":{"a":{}}}"#,
+            "{}",
+            "{ host }",
+            "{host",
+            "host}",
+            "a{1}",
+            "{é}",
+        ] {
+            let template: HeaderTemplate = text.parse().unwrap();
+            assert_eq!(template.as_text(), Some(text));
+        }
+        assert_eq!(header("{{host}}"), "{host}");
+        assert_eq!(header("a{{nope}}{host}{{path}}"), "a{nope}a.test{path}");
+        assert_eq!(header("{{host}"), "{a.test");
+        assert_eq!(header(r#"{"id":"{request_id}"}"#), r#"{"id":"0123"}"#);
+    }
+
+    #[test]
+    fn unknown_placeholders_are_rejected_in_header_values() {
+        for (text, name) in [
+            ("s3cret {nope}", "{nope}"),
+            ("{Host}", "{Host}"),
+            ("{env.HOME}", "{env.HOME}"),
+            ("{http.request.host}", "{http.request.host}"),
+        ] {
+            let err = text.parse::<HeaderTemplate>().unwrap_err();
+            assert!(err.contains(&format!("placeholder {name},")), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
+        }
     }
 
     #[test]

@@ -236,7 +236,7 @@ async fn static_files_and_explorer() {
             .starts_with("text/plain")
     );
 
-    let (status, _, body) = util::get(proxy, "/site/sub").await;
+    let (status, _, body) = util::get(proxy, "/site/sub/").await;
     assert_eq!(status, StatusCode::OK);
     let page = String::from_utf8_lossy(&body);
     assert!(page.contains("href=\"/site/sub/hello.txt\""), "{page}");

@@ -465,3 +465,72 @@ async fn encode_does_not_hide_upstream_truncation() {
         "a truncated upstream body must not end as a complete chunked body"
     );
 }
+
+#[tokio::test]
+async fn directories_without_their_slash_are_redirected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["app", "listed", "evil.example", "inner/sub/app"] {
+        std::fs::create_dir_all(dir.path().join(name)).expect("mkdir");
+    }
+    for name in ["app/index.html", "evil.example/index.html", "file.txt"] {
+        std::fs::write(dir.path().join(name), "page").expect("write");
+    }
+    let root = dir.path().display();
+    let address = util::spawn(&format!(
+        r#"
+[[server]]
+listen = "127.0.0.1:0"
+match = [
+  {{ uri = "/files", serve = '{root}' }},
+  {{ uri = "/quiet", serve = {{ root = '{root}', browse = false }} }},
+  {{ path = ["/sub/*"], rewrite = "/inner{{uri}}", serve = '{root}' }},
+  {{ uri = "/home", rewrite = "/home/app", serve = '{root}' }},
+  {{ path = ["/listed"], serve = '{root}' }},
+  {{ serve = '{root}' }},
+]
+"#
+    ))[0];
+    let location = async |method: Method, uri: &str| {
+        let (status, headers, _) = request(address, method, uri, &[]).await;
+        let location = headers
+            .get("location")
+            .map(|value| value.to_str().expect("text").to_owned());
+        assert_eq!(
+            status == StatusCode::PERMANENT_REDIRECT,
+            location.is_some(),
+            "{uri}: {status}"
+        );
+        location.unwrap_or_else(|| status.as_str().to_owned())
+    };
+
+    for (uri, expected) in [
+        ("/files/app", "/files/app/"),
+        (
+            "/files/app?q=1&next=//evil.example",
+            "/files/app/?q=1&next=//evil.example",
+        ),
+        ("/files/%61pp", "/files/%61pp/"),
+        ("/files", "/files/"),
+        ("/files/listed", "/files/listed/"),
+        ("/files/app/", "200"),
+        ("/files/listed/", "200"),
+        ("/files/file.txt", "200"),
+        ("/files/none", "404"),
+        // A listing nobody may see is not given away.
+        ("/quiet/listed", "404"),
+        ("/quiet/app", "/quiet/app/"),
+        // Never another host.
+        ("//evil.example", "/evil.example/"),
+        ("///evil.example?q", "/evil.example/?q"),
+        // To the path the client asked for, not the rewritten one.
+        ("/sub/app?q=1", "/sub/app/?q=1"),
+        ("/sub/app/", "200"),
+        // The rewrite chose the directory.
+        ("/home", "200"),
+        // The path with the slash belongs to another route.
+        ("/listed", "200"),
+    ] {
+        assert_eq!(location(Method::GET, uri).await, expected, "{uri}");
+    }
+    assert_eq!(location(Method::HEAD, "/files/app").await, "/files/app/");
+}

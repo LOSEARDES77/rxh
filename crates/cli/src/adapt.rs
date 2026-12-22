@@ -636,6 +636,29 @@ mod tests {
     }
 
     #[test]
+    fn caddyfile_header_placeholders_become_those_of_rxh() {
+        let text = ":80 {\n\treverse_proxy :1 {\n\
+                    \t\theader_up X-Real-IP {http.request.remote.host}\n\
+                    \t\theader_up X-Url {http.request.scheme}://{host}{http.request.uri}\n\
+                    \t\theader_up X-Region {$REGION}\n\
+                    \t\theader_up X-User {http.auth.user.id}\n\t}\n}\n";
+        let (document, warnings) = convert(text, Adapter::Caddyfile);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            has_warning(&warnings, 6, "unknown placeholder {http.auth.user.id}"),
+            "{warnings:?}"
+        );
+        let set = &routes(&servers(&document)[0])[0]["request"]["headers"]["set"];
+        assert_eq!(
+            set,
+            &value(
+                "{ X-Real-IP = \"{remote_ip}\", X-Url = \"{scheme}://{host}{uri}\", \
+                 X-Region = \"{env.REGION}\" }"
+            )
+        );
+    }
+
+    #[test]
     fn caddyfile_php_sources_are_not_served() {
         let (routes, _) = caddy("root * /srv\nphp_fastcgi unix//run/php.sock\nfile_server");
         assert_eq!(routes[0], denied("path = [\"*.php\", \"*.php/*\"]"));

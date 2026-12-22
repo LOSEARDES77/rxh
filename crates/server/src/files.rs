@@ -70,12 +70,15 @@ impl Files {
 
     /// Answers a `GET` or `HEAD` for `path` (the request path, starting with
     /// "/") with a file or a directory listing found under the root, or a 404.
+    /// `slashed` is asked for the location of a directory with its final
+    /// slash, `None` if the client asked for it that way.
     pub(crate) async fn transfer(
         &self,
         method: &Method,
         headers: &HeaderMap,
         path: &str,
         mount_uri: &str,
+        slashed: impl Fn() -> Option<String>,
     ) -> BoxResponse {
         let mount_uri = normalize_mount_uri(mount_uri);
         if method != Method::GET && method != Method::HEAD {
@@ -112,6 +115,11 @@ impl Files {
         }
 
         if file.is_dir() {
+            // Relative links of the page start at the last slash.
+            let redirect = || {
+                slashed()
+                    .map(|location| response::redirect(StatusCode::PERMANENT_REDIRECT, &location))
+            };
             for name in &self.index {
                 if self.hidden(name) {
                     continue;
@@ -124,11 +132,17 @@ impl Files {
                     .strip_prefix(&directory)
                     .is_ok_and(|inside| !self.hidden_path(inside));
                 if inside && index.is_file() {
+                    if let Some(redirect) = redirect() {
+                        return redirect;
+                    }
                     return self.serve_file(&index, &directory, method, headers).await;
                 }
             }
             if !self.browse {
                 return not_found_html(&mount_uri);
+            }
+            if let Some(redirect) = redirect() {
+                return redirect;
             }
             return self.explorer_html(&directory, &file, &mount_uri).await;
         }
