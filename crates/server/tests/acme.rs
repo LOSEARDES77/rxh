@@ -6,25 +6,30 @@ mod util;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
-use hyper::{Request, StatusCode};
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rxh_server::{Daemon, Master};
 use rxh_test_util::free_address;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
 use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
-    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig,
+    SignatureScheme,
 };
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// Accepts any server certificate; the tests compare it themselves.
 #[derive(Debug)]
@@ -270,6 +275,234 @@ async fn dns_01_serves_a_stored_wildcard_and_opens_no_challenge_listener() {
         "DNS-01 opens no HTTP challenge listener"
     );
     assert!(!daemon.is_finished());
+    daemon.abort();
+}
+
+/// What [`fake_ca`] was asked, and what it answers about renewals.
+#[derive(Default)]
+struct CaLog {
+    /// Payloads of the signed requests, by path.
+    signed: Mutex<Vec<(String, Value)>>,
+    renewal_checks: AtomicUsize,
+    /// Whether the suggested renewal window has started.
+    window_started: AtomicBool,
+}
+
+impl CaLog {
+    fn payloads(&self, path: &str) -> Vec<Value> {
+        let signed = self.signed.lock().expect("lock");
+        let of_path = signed.iter().filter(|(asked, _)| asked == path);
+        of_path.map(|(_, payload)| payload.clone()).collect()
+    }
+
+    fn ordered(&self, name: &str) -> bool {
+        let orders = self.payloads("/order");
+        orders
+            .iter()
+            .any(|order| order["identifiers"][0]["value"] == name)
+    }
+}
+
+/// An ACME CA that registers any account, answers renewal information and
+/// refuses every order. Returns its address and the PEM root to trust.
+async fn fake_ca(log: Arc<CaLog>) -> (SocketAddr, String) {
+    let certificate = self_signed("127.0.0.1");
+    let key = PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).expect("key");
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.cert.der().clone()], key)
+        .expect("TLS configuration");
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::task::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, log) = (acceptor.clone(), Arc::clone(&log));
+            tokio::task::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(|request| ca_answer(address, &log, request));
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (address, certificate.cert.pem())
+}
+
+async fn ca_answer(
+    address: SocketAddr,
+    log: &CaLog,
+    request: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    let path = request.uri().path().to_owned();
+    let body = request.into_body().collect().await?.to_bytes();
+    if let Ok(jws) = serde_json::from_slice::<Value>(&body) {
+        let payload = jws["payload"].as_str().expect("a JWS");
+        let payload = serde_json::from_slice(&base64url(payload)).unwrap_or_default();
+        log.signed
+            .lock()
+            .expect("lock")
+            .push((path.clone(), payload));
+    }
+    let url = |path: &str| format!("https://{address}{path}");
+    let (status, json) = match path.as_str() {
+        "/directory" => (
+            200,
+            json!({
+                "newNonce": url("/nonce"),
+                "newAccount": url("/account"),
+                "newOrder": url("/order"),
+                "revokeCert": url("/revoke"),
+                "keyChange": url("/key"),
+                "renewalInfo": url("/renewal"),
+            }),
+        ),
+        "/account" => (201, json!({ "status": "valid" })),
+        "/order" => (
+            403,
+            json!({
+                "type": "urn:ietf:params:acme:error:unauthorized",
+                "detail": "no orders today",
+                "status": 403,
+            }),
+        ),
+        path if path.starts_with("/renewal/") => {
+            log.renewal_checks.fetch_add(1, Ordering::SeqCst);
+            let year = if log.window_started.load(Ordering::SeqCst) {
+                2020
+            } else {
+                2090
+            };
+            let window = json!({
+                "start": format!("{year}-01-01T00:00:00Z"),
+                "end": format!("{year}-01-02T00:00:00Z"),
+            });
+            (200, json!({ "suggestedWindow": window }))
+        }
+        _ => (200, json!({})),
+    };
+    let response = Response::builder()
+        .status(status)
+        .header("replay-nonce", "bm9uY2U")
+        .header("location", url("/account/1"))
+        .header("retry-after", "3600")
+        .body(Full::from(json.to_string()))
+        .expect("valid response");
+    Ok(response)
+}
+
+fn base64url(text: &str) -> Vec<u8> {
+    let acme = rxh_core::config::Acme {
+        eab_hmac_key: Some(text.to_owned()),
+        ..Default::default()
+    };
+    acme.eab_hmac_key_bytes().ok().flatten().unwrap_or_default()
+}
+
+/// Stores a certificate for `name` that is valid for decades and names its
+/// issuer key, which renewal information needs.
+fn write_renewable(ca_dir: &Path, name: &str) {
+    let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).expect("params");
+    params.use_authority_key_identifier_extension = true;
+    let key = rcgen::KeyPair::generate().expect("key");
+    let certificate = params.self_signed(&key).expect("certificate");
+    let dir = ca_dir.join(name);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("cert.pem"), certificate.pem()).expect("write cert");
+    std::fs::write(dir.join("key.pem"), key.serialize_pem()).expect("write key");
+}
+
+/// External account binding, renewal information and `GET /acme` against a
+/// fake CA.
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_are_bound_and_certificates_renewed_when_the_ca_says() {
+    let log = Arc::new(CaLog::default());
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("root.pem"), root).unwrap();
+    let ca_dir = format!("certs/127.0.0.1_{}_directory", ca.port());
+    write_renewable(&dir.path().join(ca_dir), "stored.ari.test");
+    let config = dir.path().join("rxh.toml");
+    let start = |ari: bool| {
+        let (admin, web) = (free_address(), free_address());
+        std::fs::write(
+            &config,
+            format!(
+                "[admin]\nlisten = \"{admin}\"\n\
+                 [acme]\nstorage = \"certs\"\nca = \"https://{ca}/directory\"\n\
+                 ca_root = \"root.pem\"\nchallenge = \"tls-alpn-01\"\nari = {ari}\n\
+                 eab_kid = \"kid-1\"\neab_hmac_key = \"c2VjcmV0LWtleQ\"\n\
+                 [[server]]\nlisten = \"{web}\"\ntls = \"auto\"\nhttps_redirect = false\n\
+                 host = [\"stored.ari.test\", \"missing.ari.test\"]\nforward = \"127.0.0.1:1\"\n"
+            ),
+        )
+        .unwrap();
+        (admin, tokio::task::spawn(Daemon::new(&config).run()))
+    };
+
+    // The missing certificate registers an account, bound to the external one.
+    let (admin, daemon) = start(true);
+    let state = async |name: &str| {
+        let (_, names) = util::admin::get(admin, "/acme").await;
+        let names = names.as_array().cloned().unwrap_or_default();
+        names.into_iter().find(|entry| entry["name"] == name)
+    };
+    util::eventually(async || TcpStream::connect(admin).await.is_ok()).await;
+    util::eventually(async || {
+        state("missing.ari.test")
+            .await
+            .is_some_and(|entry| entry["state"] == "failed")
+    })
+    .await;
+    let binding = &log.payloads("/account")[0]["externalAccountBinding"];
+    let protected = base64url(binding["protected"].as_str().expect("bound account"));
+    let protected: Value = serde_json::from_slice(&protected).unwrap();
+    assert_eq!(protected["kid"], "kid-1");
+    assert_eq!(protected["alg"], "HS256");
+
+    // The refused order is explained, the stored certificate is served.
+    let missing = state("missing.ari.test").await.unwrap();
+    assert_eq!(missing["served"], false);
+    let error = missing["error"].as_str().unwrap();
+    assert!(error.contains("no orders today"), "{error}");
+    assert!(missing["retry_in_seconds"].as_u64().unwrap() > 3500);
+    let stored = state("stored.ari.test").await.unwrap();
+    assert_eq!(
+        (&stored["state"], &stored["served"]),
+        (&json!("valid"), &json!(true))
+    );
+
+    // The binding key does not leave the daemon.
+    let (_, shown) = util::admin::get(admin, "/config").await;
+    assert_eq!(shown["acme"]["eab_kid"], "kid-1");
+    assert_eq!(shown["acme"]["eab_hmac_key"], "***");
+    daemon.abort();
+
+    // With an account, the CA is asked about the stored one: not yet.
+    let (_, daemon) = start(true);
+    util::eventually(async || log.renewal_checks.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !log.ordered("stored.ari.test"),
+        "the window is in the future"
+    );
+    daemon.abort();
+
+    // `ari = false` does not ask, even when the window has started.
+    log.window_started.store(true, Ordering::SeqCst);
+    let (admin, daemon) = start(false);
+    util::eventually(async || TcpStream::connect(admin).await.is_ok()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(log.renewal_checks.load(Ordering::SeqCst), 1);
+    assert!(!log.ordered("stored.ari.test"));
+    daemon.abort();
+
+    let (_, daemon) = start(true);
+    util::eventually(async || log.ordered("stored.ari.test")).await;
+    assert_eq!(log.payloads("/account").len(), 1, "the account is reused");
     daemon.abort();
 }
 

@@ -232,8 +232,8 @@ A release people can run without reading the source.
       events for start/stop/reload), more access log fields
       (`upstream_latency_ms`, `bytes_sent`, `request_id`), ACME EAB
       (`eab_kid` / `eab_hmac_key`) and ARI (`ari = true`), strict SNI
-      (`[tls] strict_sni`), `rxh health` command for container
-      `HEALTHCHECK`s. Remaining: ACME order status in the dashboard.
+      (`tls_options.strict_sni`), `rxh health` command for container
+      `HEALTHCHECK`s, ACME order status in the dashboard (`GET /acme`).
 
 ## Near future plans
 

@@ -65,6 +65,7 @@ where
             );
             return Err(DialError::NoUpstream);
         };
+        let mut failed: Option<Arc<Upstream>> = None;
         let error = match acquired {
             Some((selection, guard)) => match connect(Arc::clone(&selection.upstream)).await {
                 Ok(connection) => return Ok((selection, guard, connection)),
@@ -75,6 +76,7 @@ where
                         pool.name(),
                         selection.upstream.address()
                     );
+                    failed = Some(Arc::clone(&selection.upstream));
                     tried.push(selection.upstream);
                     DialError::Connect(err)
                 }
@@ -92,6 +94,9 @@ where
         };
         if !retry || !pool.allow_retry(retry_permit) {
             return Err(error);
+        }
+        if let Some(upstream) = failed {
+            upstream.record_retry();
         }
 
         tokio::time::sleep(settings.try_interval).await;

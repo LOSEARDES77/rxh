@@ -230,7 +230,7 @@ impl Metrics {
             ),
             (
                 "rxh_upstream_retries_total",
-                "Requests retried away from this upstream to another backend.",
+                "Requests and connections tried again after failing on the upstream.",
                 "counter",
                 |upstream| upstream.total_retries() as f64,
             ),

@@ -83,6 +83,7 @@ ENV RXH_INIT_ADMIN=0.0.0.0:81
 EXPOSE 80 443 81
 WORKDIR /var/lib/rxh
 USER 65532:65532
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["/usr/local/bin/rxh", "health"]
 ENTRYPOINT ["/usr/local/bin/rxh"]
 CMD ["run"]
 
@@ -93,6 +94,7 @@ ENV RXH_INIT_ADMIN=0.0.0.0:81
 EXPOSE 80 443 81
 WORKDIR /var/lib/rxh
 USER 65532:65532
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["/usr/local/bin/rxh", "health"]
 ENTRYPOINT ["/usr/local/bin/rxh"]
 CMD ["run"]
 
@@ -104,5 +106,6 @@ ENV RXH_INIT_ADMIN=0.0.0.0:81
 EXPOSE 80 443 81
 WORKDIR /var/lib/rxh
 USER 65532:65532
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["/usr/local/bin/rxh", "health"]
 ENTRYPOINT ["/usr/local/bin/rxh"]
 CMD ["run"]

@@ -16,9 +16,20 @@
     ocsp_stapled: boolean;
   };
 
+  type AcmeName = {
+    name: string;
+    state: "valid" | "waiting" | "ordering" | "failed";
+    served: boolean;
+    error: string | null;
+    retry_in_seconds: number | null;
+  };
+
+  const PILLS = { valid: "ok", waiting: "", ordering: "warn", failed: "bad" };
+
   let files: Files | undefined = $state.raw();
   let schema: Schema | undefined = $state.raw();
   let certificates: Certificate[] = $state.raw([]);
+  let names: AcmeName[] = $state.raw([]);
   let read = $state(false);
   // Of the last read; a later read that works clears it.
   let failure = $state("");
@@ -47,7 +58,7 @@
 
   function refresh() {
     return attempt(async () => {
-      certificates = await api<Certificate[]>("certificates");
+      [certificates, names] = await Promise.all([api<Certificate[]>("certificates"), api<AcmeName[]>("acme")]);
       read = true;
     });
   }
@@ -181,6 +192,35 @@
     <p class="muted">Account, directory and challenges for the certificates rxh obtains itself.</p>
     {#if files && !files.editable}
       <p class="notice">No configuration file: read only</p>
+    {/if}
+    {#if names.length > 0}
+      <div class="scroll">
+        <table class="list" aria-label="ACME orders">
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Order</th>
+              <th scope="col">Certificate</th>
+              <th scope="col">Last error</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each names as entry (entry.name)}
+              <tr>
+                <th scope="row">{entry.name}</th>
+                <td><span class={["pill", PILLS[entry.state]]}>{entry.state}</span></td>
+                <td>{entry.served ? "served" : "none yet"}</td>
+                <td>
+                  {entry.error ?? ""}
+                  {#if entry.retry_in_seconds !== null}
+                    <span class="muted">Next order in {Math.ceil(entry.retry_in_seconds / 60)} min</span>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
     {/if}
   </section>
 {/if}

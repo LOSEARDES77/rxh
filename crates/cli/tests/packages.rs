@@ -217,6 +217,11 @@ fn image_binaries_may_bind_privileged_ports() {
     ] {
         assert!(stage(image).contains(copied), "{image}");
         assert!(stage(image).contains("USER 65532:65532"), "{image}");
+        // Exec form: distroless has no shell.
+        assert!(
+            stage(image).contains("CMD [\"/usr/local/bin/rxh\", \"health\"]"),
+            "{image} has no health check"
+        );
     }
     assert!(stage("musl-binary").contains("COPY --from=build-musl /out/rxh /rxh"));
 }

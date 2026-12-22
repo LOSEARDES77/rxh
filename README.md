@@ -255,6 +255,7 @@ and [layer 4 (TCP and UDP)](docs/guides/layer4.md).
 | `rxh start` / `stop` / `reload` | Daemon control through the admin API, with PID file and signal fallbacks. |
 | `rxh upgrade` | Replace the daemon with the binary now on disk; the new process takes over the listening sockets (Linux). |
 | `rxh status [--json]` | Listeners, pools, health and request counters. |
+| `rxh health` | Exit 0 while the daemon serves, 1 otherwise, for container health checks. |
 | `rxh top [-i 1s] [-n N]` | Live requests per second, errors, latency and health per pool, from `/metrics`. |
 | `rxh validate` | Check a configuration file. |
 | `rxh fmt [--check] [FILE...]` | Rewrite configuration files in one layout, keeping comments. |

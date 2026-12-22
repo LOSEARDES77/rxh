@@ -435,7 +435,8 @@ impl Config {
                 if server.protocol != Protocol::Http && pattern.has_http_options() {
                     return invalid(format!(
                         "{label}: match[{pattern_index}]: rewrite, request, response, \
-                         handle_response, mirror, encode and cache only apply to http servers"
+                         handle_response, mirror, encode, cache and response_header_timeout only \
+                         apply to http servers"
                     ));
                 }
                 if server.protocol != Protocol::Http
@@ -563,6 +564,20 @@ impl Config {
                         ))
                     })?;
                 }
+                if let Some(timeout) = pattern.response_header_timeout {
+                    if !matches!(pattern.action, Action::Forward(_)) {
+                        return invalid(format!(
+                            "{label}: match[{pattern_index}]: response_header_timeout only \
+                             applies to entries with forward"
+                        ));
+                    }
+                    if timeout.is_zero() {
+                        return invalid(format!(
+                            "{label}: match[{pattern_index}]: response_header_timeout must be \
+                             greater than zero"
+                        ));
+                    }
+                }
                 if let Action::Subroute(entries) = &pattern.action {
                     if server.protocol != Protocol::Tcp {
                         return invalid(format!(
@@ -589,15 +604,6 @@ impl Config {
                         ))
                     })?;
                     continue;
-                }
-                if pattern
-                    .response_header_timeout
-                    .is_some_and(|t| t.is_zero())
-                {
-                    return invalid(format!(
-                        "{label}: match[{pattern_index}]: response_header_timeout must be greater \
-                         than zero"
-                    ));
                 }
                 let Action::Forward(forward) = &pattern.action else {
                     continue;
@@ -723,6 +729,12 @@ impl Config {
             if let Some(tls_options) = &server.tls_options {
                 if server.tls.is_none() {
                     return invalid(format!("{label}: tls_options needs tls"));
+                }
+                if tls_options.strict_sni && server.host.is_empty() {
+                    return invalid(format!(
+                        "{label}: tls_options: strict_sni needs host, without names every \
+                         handshake would be rejected"
+                    ));
                 }
                 tls_options
                     .validate()
@@ -2652,6 +2664,7 @@ impl Pattern {
             || self.response != ResponseConfig::default()
             || !self.handle_response.is_empty()
             || self.cache != Cache::default()
+            || self.response_header_timeout.is_some()
     }
 }
 
@@ -4524,8 +4537,8 @@ pub struct TlsOptions {
     pub ocsp_stapling: bool,
 
     /// Rejects TLS handshakes whose SNI name matches no `host` of the
-    /// listener, instead of falling back to the default certificate.
-    /// Useful when unrecognized names must not receive any response.
+    /// listener, and those without SNI, instead of falling back to the
+    /// default certificate. Needs `host`.
     #[serde(default)]
     pub strict_sni: bool,
 }
@@ -4937,20 +4950,35 @@ impl Acme {
             }
             None => {}
         }
-        match (&self.eab_kid, &self.eab_hmac_key) {
-            (Some(_), None) => {
-                return Err(String::from(
-                    "eab_kid requires eab_hmac_key to be set too",
-                ));
-            }
-            (None, Some(_)) => {
-                return Err(String::from(
-                    "eab_hmac_key requires eab_kid to be set too",
-                ));
-            }
-            _ => {}
+        if self.eab_kid.is_some() != self.eab_hmac_key.is_some() {
+            return Err(String::from("eab_kid and eab_hmac_key go together"));
         }
+        if self
+            .eab_kid
+            .as_deref()
+            .is_some_and(|kid| kid.trim().is_empty())
+        {
+            return Err(String::from("eab_kid must not be empty"));
+        }
+        self.eab_hmac_key_bytes()
+            .map_err(|err| format!("eab_hmac_key {err}"))?;
         Ok(())
+    }
+
+    /// The decoded `eab_hmac_key`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the key is empty or not base64url.
+    pub fn eab_hmac_key_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        self.eab_hmac_key
+            .as_deref()
+            .map(|key| {
+                decode_base64(&key.replace('-', "+").replace('_', "/"))
+                    .filter(|bytes| !bytes.is_empty())
+                    .ok_or_else(|| String::from("is not base64url"))
+            })
+            .transpose()
     }
 }
 
@@ -6803,7 +6831,8 @@ mod tests {
         let message =
             split_error("protocol = \"tcp\"\nforward = \"@v1\"\nmirror = { pool = \"v2\" }\n");
         assert!(
-            message.contains("mirror, encode and cache only apply to http"),
+            message
+                .contains("mirror, encode, cache and response_header_timeout only apply to http"),
             "{message}"
         );
 
@@ -7616,6 +7645,33 @@ mod tests {
     }
 
     #[test]
+    fn route_response_header_timeout_values_and_rejections() {
+        let parse = |protocol: &str, entry: &str| {
+            Config::from_toml(&format!(
+                "[[server]]\nlisten = \"127.0.0.1:80\"\nprotocol = \"{protocol}\"\n\
+                 [[server.match]]\n{entry}\n"
+            ))
+        };
+        let forward = |timeout: &str| {
+            format!("forward = \"127.0.0.1:1\"\nresponse_header_timeout = \"{timeout}\"")
+        };
+        let config = parse("http", &forward("200ms")).unwrap();
+        let entries = config.servers[0].entries();
+        assert_eq!(
+            entries[0].1.response_header_timeout,
+            Some(Duration::from_millis(200))
+        );
+
+        let error = |protocol: &str, entry: &str| parse(protocol, entry).unwrap_err().to_string();
+        assert!(error("http", &forward("0s")).contains("greater than zero"));
+        assert!(error("tcp", &forward("1s")).contains("only apply to http servers"));
+        assert!(
+            error("http", "serve = \"www\"\nresponse_header_timeout = \"1s\"")
+                .contains("only applies to entries with forward")
+        );
+    }
+
+    #[test]
     fn tls_options_values_and_rejections() {
         let server = |extra: &str| {
             format!(
@@ -7667,6 +7723,11 @@ mod tests {
         assert!(error("tls_options = { min_version = \"1.1\" }").contains("unknown variant"));
         assert!(error("tls_options = { min_version = 1.3 }").contains("tls_options"));
         assert!(error("tls_options = { nope = 1 }").contains("unknown field"));
+
+        let strict = parse("host = \"a.test\"\ntls_options = { strict_sni = true }").unwrap();
+        assert!(strict.servers[0].tls_options.as_ref().unwrap().strict_sni);
+        assert!(error("tls_options = { strict_sni = true }").contains("strict_sni needs host"));
+        assert!(error("tls_options = { strict_sni = 1 }").contains("tls_options"));
         assert!(
             error("tls_options = { cipher_suites = [\"TLS_RSA_WITH_AES_128_CBC_SHA\"] }")
                 .contains("tls_options: unknown cipher suite \"TLS_RSA_WITH_AES_128_CBC_SHA\"")
@@ -7881,6 +7942,30 @@ mod tests {
         assert!(error(with_acme("ca = \"http://ca.test/dir\"")).contains("https://"));
         assert!(error(with_acme("email = \"nobody\"")).contains("e-mail"));
         assert!(error(with_acme("renew_before = \"0s\"")).contains("renew_before"));
+
+        assert!(config.acme.ari, "on by default");
+        assert!(
+            !Config::from_toml(&with_acme("ari = false"))
+                .unwrap()
+                .acme
+                .ari
+        );
+        // `-_8` is base64url, with and without padding.
+        for key in ["-_8", "-_8="] {
+            let text = with_acme(&format!("eab_kid = \"kid\"\neab_hmac_key = \"{key}\""));
+            let eab = Config::from_toml(&text).unwrap();
+            assert_eq!(eab.acme.eab_hmac_key_bytes(), Ok(Some(vec![0xfb, 0xff])));
+        }
+        assert!(error(with_acme("eab_kid = \"kid\"")).contains("go together"));
+        assert!(error(with_acme("eab_hmac_key = \"-_8\"")).contains("go together"));
+        assert!(
+            error(with_acme("eab_kid = \" \"\neab_hmac_key = \"-_8\""))
+                .contains("must not be empty")
+        );
+        for key in ["", "a b", "Z"] {
+            let eab = with_acme(&format!("eab_kid = \"kid\"\neab_hmac_key = \"{key}\""));
+            assert!(error(eab).contains("not base64url"), "{key:?}");
+        }
         assert!(error(with_acme("http_port = 0")).contains("http_port"));
         assert!(error(with_acme("storage = \" \"")).contains("storage"));
         assert!(Config::from_toml(&with_acme("typo = 1")).is_err());

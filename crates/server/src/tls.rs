@@ -130,7 +130,8 @@ impl CertResolver {
     /// Makes the resolver reject handshakes whose SNI matches no known host
     /// instead of serving the default certificate.
     pub fn set_strict(&self, strict: bool) {
-        self.strict.store(strict, std::sync::atomic::Ordering::Relaxed);
+        self.strict
+            .store(strict, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn provider(&self) -> &CryptoProvider {
@@ -204,6 +205,11 @@ impl CertResolver {
                 .reserved
                 .extend(names.iter().map(|name| name.to_ascii_lowercase()));
         });
+    }
+
+    /// The names passed to [`CertResolver::reserve`], in lowercase.
+    pub(crate) fn reserved(&self) -> Vec<String> {
+        self.snapshot().reserved.clone()
     }
 
     /// Serves the certificate of the PEM files `cert` and `key` for `hosts`,

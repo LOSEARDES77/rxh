@@ -5,30 +5,32 @@
 ### Added
 
 - `rxh health`: exits 0 when the daemon answers `GET /healthz` with 200,
-  exits 1 otherwise. Designed for container `HEALTHCHECK` instructions.
+  exits 1 otherwise. The container images run it as their `HEALTHCHECK`.
+- `GET /acme` and the Certificates tab of the dashboard: state, last error
+  and next attempt of every `tls = "auto"` name.
 - `[acme] eab_kid` and `eab_hmac_key`: External Account Binding support
   for CAs that require it (ZeroSSL, DigiCert). The EAB credentials are sent
-  only when registering a new account; existing credentials are stored in
-  the account file.
+  only when registering a new account. `eab_hmac_key` is masked in
+  `GET /config` and the dashboard.
 - `[acme] ari` (default `true`): honors the CA's ACME Renewal Information
   suggested renewal window. When the CA advertises `renewalInfo`, RXH
   fetches it and renews early if the suggested window has started, before
   the normal `renew_before` threshold triggers.
-- `[tls] strict_sni`: TLS servers reject connections whose SNI name is not
-  covered by any loaded certificate, instead of offering the first
-  certificate by default.
+- `tls_options = { strict_sni = true }`: TLS servers reject connections whose SNI name is not
+  a `host` of the listener, and those without SNI, instead of offering the
+  first certificate. Needs `host`.
 - Structured access log fields: `upstream_latency_ms`, `bytes_sent` and
   `request_id` are now included in every JSON access log line.
 - Structured operational log events: when `log.format = "json"` and
   `log.access = true`, the daemon emits JSON lines for `started`,
   `stopped`, `reloaded` and `reload_failed` events.
-
 - Per-route `response_header_timeout`: a `[[server.match]]` entry may now set
   `response_header_timeout` to override the pool-level value for requests that
   match that route. A route with a tight limit on a slow path no longer forces
   all other routes to share the same budget.
 - `rxh_upstream_retries_total` Prometheus counter: number of times a request
-  was retried away from each upstream (status-based or failure-based retries).
+  or connection was tried again after failing on each upstream (dial, round
+  trip or status).
   Pairs with `rxh_upstream_requests_total` to give a retry rate per backend.
 
 - First run without a configuration file, like Nginx Proxy Manager:

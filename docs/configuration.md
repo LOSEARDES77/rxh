@@ -629,6 +629,7 @@ docker run -d --name rxh -p 80:80 -p 443:443 \
   -v rxh-data:/var/lib/rxh \
   ghcr.io/loseardes77/rxh:0.3
 docker exec rxh rxh status   # the admin API stays on 127.0.0.1:2019 inside
+docker inspect -f '{{.State.Health.Status}}' rxh   # from the image's `rxh health`
 docker kill -s HUP rxh       # reload
 ```
 
@@ -822,9 +823,12 @@ rxh --admin 10.0.0.5:2019 --admin-token kq3Zp0uX7mV9cR2tLw8yHs4d status
   `rxh stop`, `SIGTERM` or `POST /stop`, while open connections finish).
   It says nothing else. A daemon with no `[[server]]` answers `200` until
   the admin API closes. Plain HTTP from the machine is answered on a `tls`
-  listener too, so a container health check needs no certificate:
+  listener too, so a container health check needs no certificate. `rxh
+  health` asks it, prints `ok` and exits with 0, or tells why not and exits
+  with 1:
 
   ```sh
+  rxh health
   wget -q -O /dev/null http://127.0.0.1:81/healthz   # exit 0 while it serves
   ```
 - Without `tls` the admin API speaks plain HTTP: the token is as private as
@@ -1697,7 +1701,7 @@ hover):
 | Overview | Requests per second, share of `5xx`, latency p95, requests in flight and healthy backends; a chart of requests per second by status class and one of latency p50, p95 and p99, over 5 minutes, 15 minutes or 1 hour; one row per pool and per server with a trend; the certificates that expire within 30 days. | Nothing. |
 | Hosts | Every `[[server]]` of the files: name, host names, listen addresses, protocol, target, TLS, state of its listeners and the file it is in. A server with several `listen` addresses is one row. | New host, Edit, Delete. |
 | Pools | Every pool with its backends: health, state, weight, requests in flight, total requests, failures. | New pool, Edit (backends are part of the pool form), and Ready, Drain, Maintenance on each backend. |
-| Certificates | The certificates served, soonest expiry first, with listener, source, issuer and OCSP staple. | "Reload certificates" (`POST /certificates/reload`), and the `[acme]` form. |
+| Certificates | The certificates served, soonest expiry first, with listener, source, issuer and OCSP staple, and the state and last error of every ACME name. | "Reload certificates" (`POST /certificates/reload`), and the `[acme]` form. |
 | Settings | The other sections (`top` level keys, `[admin]`, `[log]`, `[tracing]`, `[docker]`, `[consul]`, `[etcd]`, `[nomad]`, `[kubernetes]`), set or not, and every configuration file as text. | A form per section ("Set up" for one that is not in the file), "Save and reload" of a file edited as text, and the daemon controls: Reload, Upgrade, Stop. |
 | Users | The users of `[admin] users` with their roles, and the roles with their grants; `admin` is built in. | New user, the roles of a user (ticked, then Save), Set password, Remove; New role, Edit (a row per grant: group or host, its name chosen from the groups and host names of the servers or typed, View, Modify, Create, Delete) and Remove. |
 
@@ -2150,14 +2154,29 @@ JSON lines for HTTP requests have `ts` (RFC 3339 UTC with milliseconds),
 `trusted_proxies`), `method`, `uri`, `proto`, `status`, `duration_ms` (time
 until the response headers were ready) and `upstream` (backend address, or
 `null` for files, cache hits and errors) and `trace_id` (`null` without
-[`[tracing]`](#tracing-opentelemetry)). TCP connections have `ts`,
+[`[tracing]`](#tracing-opentelemetry)), `upstream_latency_ms` (time the
+backend that answered took to send its headers, `null` without one),
+`bytes_sent` (size of the response body, `null` when it is streamed without
+a `Content-Length`; what a client that hangs up did not read is not
+subtracted) and `request_id` (the `trace_id`, or a random id of the line
+without tracing; it is not sent to the backend or the client). TCP connections have `ts`,
 `server`, `protocol`, `remote`, `upstream`, `bytes_sent` (client to backend),
 `bytes_received`, `duration_ms`; UDP sessions are logged when they end, with
 `protocol = "udp"`. Log files are opened when the configuration loads, so
 reload after rotating them.
 
 ```json
-{"ts":"2025-01-01T12:00:00.123Z","server":"web","remote":"203.0.113.5:51000","client_ip":"203.0.113.5","method":"GET","uri":"/api/users","proto":"HTTP/1.1","status":200,"duration_ms":3.4,"upstream":"10.0.0.1:8080","trace_id":null}
+{"ts":"2025-01-01T12:00:00.123Z","server":"web","remote":"203.0.113.5:51000","client_ip":"203.0.113.5","method":"GET","uri":"/api/users","proto":"HTTP/1.1","status":200,"duration_ms":3.4,"upstream":"10.0.0.1:8080","upstream_latency_ms":3.1,"bytes_sent":512,"trace_id":null,"request_id":"f10cc687ec03d102"}
+```
+
+With `format = "json"` and `access = true` the daemon also tells its life as
+JSON lines with `ts`, `level`, `event` and `msg`, next to the text messages
+and, like them, on stdout (`info`) or stderr (`error`) whatever `output`
+says. `event` is `started`, `reloaded` (any new configuration running, also
+from the admin API or Docker), `reload_failed` or `stopped`:
+
+```json
+{"ts":"2025-01-01T12:00:00.123Z","level":"error","event":"reload_failed","msg":"server[0]: unknown upstream group @api"}
 ```
 
 ### Metrics
@@ -2173,6 +2192,7 @@ Counters survive reloads; upstream series are read from the live pools.
 | `rxh_l4_connections_total` | `server`, `protocol` | counter (`tcp` connections, `udp` sessions) |
 | `rxh_upstream_requests_total` | `pool`, `upstream` | counter |
 | `rxh_upstream_failures_total` | `pool`, `upstream` | counter, requests and connections without a response |
+| `rxh_upstream_retries_total` | `pool`, `upstream` | counter, requests and connections tried again after failing on this upstream (dial, round trip or `retry_match.status`) |
 | `rxh_upstream_responses_total` | `pool`, `upstream` | counter, HTTP responses |
 | `rxh_upstream_server_errors_total` | `pool`, `upstream` | counter, HTTP responses with a 5xx status |
 | `rxh_upstream_response_seconds_total` | `pool`, `upstream` | counter, time to the response headers summed over the responses |
@@ -2284,6 +2304,8 @@ forward = "@app"
 | `storage` | `"rxh-data/certificates"` | Directory of the account and the certificates, relative to the directory of the main configuration file (to the current directory for `rxh reverse-proxy` and other runs without a file). |
 | `renew_before` | `"30d"` | Certificates expiring within this time are renewed. |
 | `http_port` | `80` | Plain HTTP port: the CA connects to it for HTTP-01 challenges, and [`https_redirect`](#http-to-https-redirect) listens on it. Change it only behind a port forward or for a test CA. |
+| `eab_kid`, `eab_hmac_key` | | External account binding, for the CAs that ask for it (ZeroSSL, DigiCert, ...): the key id and the base64url HMAC key the CA gives. They go together and are only used to register the account; with an account already stored for the `ca` they do nothing. `eab_hmac_key` is a secret: `GET /config` shows `***`, and `{env.NAME}` or `{file.PATH}` keep it out of the file. |
+| `ari` | `true` | Ask the CA when to renew (ACME renewal information, RFC 9773): see below. |
 | `challenge` | `"http-01"` | How the CA validates the names: `"http-01"` (a request to port 80) or `"tls-alpn-01"` (a TLS handshake on port 443, no plain HTTP port needed) or `"dns-01"` (a TXT record created at the DNS provider of [`[acme.dns]`](#dns-01-and-wildcard-certificates); no open port needed, and the only one for wildcards). |
 
 - Every name in `host` must be an exact, fully qualified domain name (no
@@ -2349,6 +2371,29 @@ forward = "@app"
   after one minute for the account plus five minutes per name.
   Until a name has a certificate its TLS handshakes fail and an error is
   logged (once a minute per name). ACME errors never stop the daemon.
+- With `ari`, the daily check also asks the CA for the renewal window it
+  suggests for each certificate not due yet, and renews at once when the
+  window has started, for example before a mass revocation. It never delays
+  a renewal: `renew_before` still applies. A CA without renewal information,
+  an error or no answer in 10 seconds count as no suggestion.
+- `GET /acme` (administrators), and the ACME card of the Certificates tab of
+  the dashboard, tell where every name stands: `state` is `valid`, `waiting`
+  (no order yet), `ordering` or `failed`, with the last `error` and, after a
+  failed order, `retry_in_seconds`. `served` tells whether handshakes get a
+  certificate: a failed renewal keeps the previous one.
+
+  ```json
+  [{"name":"example.com","state":"failed","served":false,"error":"...","retry_in_seconds":3540}]
+  ```
+- A CA with external account binding, here ZeroSSL:
+
+  ```toml
+  [acme]
+  email = "ops@example.com"
+  ca = "https://acme.zerossl.com/v2/DV90"
+  eab_kid = "the-key-id"
+  eab_hmac_key = "{env.EAB_HMAC_KEY}"
+  ```
 - `renew_before` must be shorter than the certificate lifetime (90 days at
   Let's Encrypt), else a certificate is renewed at every daily check and a
   warning is logged.
@@ -3309,7 +3354,7 @@ socket, except that `http` servers listing the same address share one socket
 | `tls` | | `{ cert = "cert.pem", key = "key.pem" }`: TLS termination for `http` (with h2 via ALPN) and `tcp`. `"auto"` (http only): certificates from an ACME CA for every name in `host`, see [Automatic HTTPS](#acme-automatic-https). Servers sharing an address pick their certificate by SNI. |
 | `groups` | | Groups of this host, like `["web", "customers"]`; admin API roles grant permissions on groups. Each name matches `[a-z0-9][a-z0-9_-]*`, at most 64 bytes, listed once. |
 | `client_auth` | | `{ mode, ca, header }`: ask clients for a certificate in the TLS handshake, see [Client certificates (mTLS)](#client-certificates-mtls) (servers with `tls` only). |
-| `tls_options` | | `{ min_version, cipher_suites, curves, ocsp_stapling }`: what the TLS handshake accepts, and OCSP stapling, see [TLS options](#tls-options) (servers with `tls` only). |
+| `tls_options` | | `{ min_version, cipher_suites, curves, ocsp_stapling, strict_sni }`: what the TLS handshake accepts, and OCSP stapling, see [TLS options](#tls-options) (servers with `tls` only). |
 | `https_redirect` | `true` with `tls` | Redirect plain HTTP requests for this TLS server to HTTPS, like Caddy, see [HTTP to HTTPS redirect](#http-to-https-redirect) (http servers with `tls` only). Unset, a redirect port that cannot be bound is skipped with a warning, except when `tls = "auto"` servers use HTTP-01 challenges; `true` makes it an error. |
 | `http2` | `true` | Accept HTTP/2 (h2 over TLS, h2c in cleartext). |
 | `http3` | unset | Serve HTTP/3 on the UDP port of each `listen` address, see [HTTP/3](#http3). Unset means on for `http` servers with `tls`. `true` makes a UDP port that cannot be bound a start error. `false` turns HTTP/3 off. |
@@ -3446,7 +3491,8 @@ server names.
 With TLS every server on the address needs its own `tls`, and the certificate
 is picked by the SNI name of the client against the servers' `host` patterns:
 an exact name beats a wildcard, and a client without SNI (or with a name that
-matches nothing) gets the first certificate loaded. Only the first TLS server
+matches nothing) gets the first certificate loaded, unless
+[`strict_sni`](#tls-options) refuses it. Only the first TLS server
 on an address may omit `host`: a later host-less server's certificate would
 never be served, so it is a validation error. `tls = "auto"` and
 `tls = { cert, key }` servers may share an address: each name gets the
@@ -3571,6 +3617,7 @@ set it to follow a stricter policy, not to fix a default.
 | `cipher_suites` | all | List of the cipher suites offered, by IANA name, see below. The client's order of preference decides among them. TLS 1.2 clients need one of the `TLS_ECDHE_*` suites for the key type of the certificate (`ECDSA` or `RSA`), TLS 1.3 clients one of the first three; a list without TLS 1.3 suites is rejected with `min_version = "1.3"`. |
 | `curves` | all | List of the key exchange groups offered: `"X25519MLKEM768"` (post-quantum hybrid, TLS 1.3 only), `"X25519"`, `"secp256r1"`, `"secp384r1"`. Case insensitive. The client's order of preference decides among them. |
 | `ocsp_stapling` | `true` | Staple OCSP responses to the handshakes, see [OCSP stapling](#ocsp-stapling). |
+| `strict_sni` | `false` | Refuse the handshakes whose SNI name matches no `host` of the servers on the address, and those without SNI, instead of answering with the first certificate. Needs `host` on the server. |
 
 Cipher suites:
 
@@ -3605,6 +3652,14 @@ cipher_suites = [
     "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
 ]
 ocsp_stapling = false
+
+# Scanners that connect by address, or ask for other names, learn nothing.
+[[server]]
+listen = "0.0.0.0:9443"
+host = "app.example.com"
+tls = { cert = "/etc/rxh/app.pem", key = "/etc/rxh/app.key" }
+tls_options = { strict_sni = true }
+forward = "@app"
 ```
 
 A client that shares no version, cipher suite or curve with the server
@@ -3774,6 +3829,7 @@ match = [
 | `header` | `{ name = "value" }`: the header must have this exact value (one of its values); `"*"` only requires the header. |
 | `query` | `{ key = "value" }`: same for query parameters (not percent decoded); `"*"` only requires the key. |
 | `remote_ip` | List of CIDR ranges the directly connected peer must belong to. |
+| `response_header_timeout` | Replaces the [`response_header_timeout`](#upstreamname-load-balancing-pools) of the pool for the requests of this route, like `"2s"`. Entries with `forward` on `http` servers only. |
 | `ip_allow`, `ip_deny` | Client IP lists of this route, on top of the server's; a request the route matches but its lists reject gets `403`, see [IP allow and deny lists](#ip-allow-and-deny-lists). |
 | `country_allow`, `country_deny` | Country lists of this route, on top of the server's, answering `403` the same way, see [Country allow and deny lists](#country-allow-and-deny-lists-geoip). |
 | `rate_limit` | Rate limit of this route, on top of the server's, see [Rate limits](#rate-limits). |

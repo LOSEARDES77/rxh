@@ -2897,3 +2897,73 @@ async fn a_default_https_redirect_on_a_taken_port_is_skipped_with_a_warning() {
     );
     drop(taken);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_follows_the_daemon_and_json_events_tell_its_life() {
+    let backend = backend("up").await;
+    let (admin, web) = (free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let config = format!(
+        "[admin]\nlisten = \"{admin}\"\ntoken = \"a-long-admin-token\"\n\
+         [log]\nformat = \"json\"\n\
+         [[server]]\nlisten = \"{web}\"\nforward = \"{backend}\"\n"
+    );
+    std::fs::write(dir.join("rxh.toml"), &config).expect("write config");
+
+    let stderr = assert_failure(&rxh(dir, admin, &["health"]));
+    assert!(stderr.contains("daemon is not running"), "{stderr}");
+
+    let output = std::fs::File::create(dir.join("out.log")).expect("log");
+    let mut daemon = Daemon(
+        Command::new(RXH)
+            .current_dir(dir)
+            .args(["run", "--config", "rxh.toml"])
+            .stdout(output.try_clone().expect("log"))
+            .stderr(output)
+            .spawn()
+            .expect("daemon starts"),
+    );
+    wait_for_body(web, "up").await;
+    // `--admin` alone: the token is neither known nor needed.
+    let healthy = Command::new(RXH)
+        .args(["--admin", &admin.to_string(), "health"])
+        .output()
+        .expect("rxh runs");
+    assert_eq!(assert_success(&healthy), "ok\n");
+
+    assert_success(&rxh(dir, admin, &["reload"]));
+    std::fs::write(dir.join("rxh.toml"), "nonsense").expect("write config");
+    assert_failure(&rxh(
+        dir,
+        admin,
+        &["--admin-token", "a-long-admin-token", "reload"],
+    ));
+    std::fs::write(dir.join("rxh.toml"), &config).expect("write config");
+    assert_success(&rxh(dir, admin, &["stop"]));
+    daemon.0.wait().expect("daemon exits");
+    assert_failure(&rxh(dir, admin, &["health"]));
+
+    let log = std::fs::read_to_string(dir.join("out.log")).expect("log");
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|line: &serde_json::Value| line["event"].is_string())
+        .collect();
+    let names: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["event"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["started", "reloaded", "reload_failed", "stopped"],
+        "{log}"
+    );
+    assert!(
+        events[0]["msg"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(&web.to_string()))
+    );
+    assert_eq!(events[2]["level"], "error");
+    assert!(events.iter().all(|event| event["ts"].is_string()));
+}

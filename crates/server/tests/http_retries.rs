@@ -85,3 +85,40 @@ async fn failed_round_trip_retries_another_backend_under_first_policy() {
         (1, 1)
     );
 }
+
+#[tokio::test]
+async fn retries_are_counted_on_the_backend_they_leave() {
+    let healthy = util::status_backend(200).await;
+    let failing = util::status_backend(503).await;
+    let (closing, _) = closing_backend().await;
+    for (cause, bad) in [
+        ("refused connection", util::dead_address()),
+        ("status", failing),
+        ("failed round trip", closing),
+    ] {
+        let (proxies, registry) = util::spawn_with_registry(&format!(
+            r#"
+            [upstream.api]
+            policy = "first"
+            retries = 1
+            try_interval = "1ms"
+            retry_match = {{ status = [503] }}
+            backends = ["{bad}", "{healthy}"]
+
+            [[server]]
+            listen = "127.0.0.1:0"
+            forward = "@api"
+            "#
+        ));
+        let (status, ..) = util::get(proxies[0], "/").await;
+        assert_eq!(status, StatusCode::OK, "{cause}");
+        let group = registry.get("api").expect("pool");
+        let retries: Vec<u64> = group
+            .pool
+            .upstreams()
+            .iter()
+            .map(|upstream| upstream.total_retries())
+            .collect();
+        assert_eq!(retries, [1, 0], "{cause}");
+    }
+}

@@ -472,6 +472,24 @@ pub(crate) struct UpstreamAddress(pub(crate) Arc<Upstream>);
 #[derive(Debug, Clone)]
 pub(crate) struct UpstreamLatency(pub(crate) Duration);
 
+/// Size of the body `response` sends to a `method` request, or `None` when it
+/// is streamed without a declared length.
+fn body_length(method: &Method, response: &BoxResponse) -> Option<u64> {
+    let status = response.status();
+    // Their `Content-Length` tells the size of a body that is not sent.
+    if method == Method::HEAD
+        || status.is_informational()
+        || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+    {
+        return Some(0);
+    }
+    let exact = hyper::body::Body::size_hint(response.body()).exact();
+    exact.or_else(|| {
+        let length = response.headers().get(CONTENT_LENGTH)?;
+        length.to_str().ok()?.parse().ok()
+    })
+}
+
 impl hyper::service::Service<Request<Incoming>> for Service {
     type Response = BoxResponse;
     type Error = Infallible;
@@ -686,11 +704,7 @@ impl Service {
             .extensions_mut()
             .remove::<UpstreamLatency>()
             .map(|l| l.0);
-        let bytes_sent = response
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
+        let bytes_sent = body_length(&method, &response);
         metrics::global().record_http(server, status, elapsed);
         if let (Some(tracer), Some(trace)) = (&self.tracer, &trace)
             && let Some(host) = span_host

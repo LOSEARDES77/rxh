@@ -22,6 +22,7 @@ pub(crate) const PATHS: &[&[&str]] = &[
     &["nomad", "token"],
     &["kubernetes", "token"],
     &["cluster", "secret"],
+    &["acme", "eab_hmac_key"],
     &["acme", "dns", "api_token"],
     &["acme", "dns", "secret_access_key"],
     &["acme", "dns", "tsig_secret"],
@@ -379,6 +380,10 @@ mod tests {
 token = "s3cret-token-of-the-admin-api"
 listen = "127.0.0.1:9000"
 
+[acme]
+eab_kid = "kid-1"
+eab_hmac_key = "c2VjcmV0"
+
 [acme.dns]
 provider = "cloudflare"
 api_token = "{env.CF_TOKEN}"
@@ -389,6 +394,8 @@ secret_access_key = "aws-secret"
         );
         assert_eq!(document["admin"]["token"].as_str(), Some(MASK));
         assert_eq!(document["admin"]["listen"].as_str(), Some("127.0.0.1:9000"));
+        assert_eq!(document["acme"]["eab_hmac_key"].as_str(), Some(MASK));
+        assert_eq!(document["acme"]["eab_kid"].as_str(), Some("kid-1"));
         assert_eq!(
             document["acme"]["dns"]["api_token"].as_str(),
             Some("{env.CF_TOKEN}")

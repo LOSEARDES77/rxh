@@ -46,7 +46,7 @@ function rows(): string[] {
 }
 
 test("certificates_are_sorted_by_expiry_and_flagged_under_30_days", async () => {
-  serve({ certificates: CERTIFICATES, "config/files": FILES });
+  serve({ acme: [], certificates: CERTIFICATES, "config/files": FILES });
   render(Certificates);
   await screen.findByText("late.example");
   const shown = rows();
@@ -66,7 +66,7 @@ test("certificates_are_sorted_by_expiry_and_flagged_under_30_days", async () => 
 
 test("reload_certificates_reports_what_was_read", async () => {
   const fetch = serve(
-    { certificates: CERTIFICATES, "config/files": FILES },
+    { acme: [], certificates: CERTIFICATES, "config/files": FILES },
     { status: 200, body: { reloaded: ["/etc/rxh/cert.pem"] } },
   );
   render(Certificates);
@@ -77,7 +77,7 @@ test("reload_certificates_reports_what_was_read", async () => {
 
 test("a_failed_certificate_reload_is_reported", async () => {
   serve(
-    { certificates: CERTIFICATES, "config/files": FILES },
+    { acme: [], certificates: CERTIFICATES, "config/files": FILES },
     { status: 400, body: { error: "/etc/rxh/cert.pem: no such file" } },
   );
   render(Certificates);
@@ -86,7 +86,7 @@ test("a_failed_certificate_reload_is_reported", async () => {
 });
 
 test("the_acme_section_is_created_with_post_when_absent", async () => {
-  const fetch = serve({ certificates: [], "config/files": FILES }, { status: 201, body: { key: "acme" } });
+  const fetch = serve({ acme: [], certificates: [], "config/files": FILES }, { status: 201, body: { key: "acme" } });
   render(Certificates);
   expect(await screen.findByText("No TLS certificate is served.")).toBeTruthy();
   expect(screen.getByText("not set")).toBeTruthy();
@@ -102,16 +102,33 @@ test("the_acme_section_is_created_with_post_when_absent", async () => {
 
 test("the_acme_section_of_the_file_is_edited_in_place", async () => {
   const acme = { kind: "section", key: "acme", file: 0, value: { email: "a@example.com" }, toml: "" };
-  serve({ certificates: [], "config/files": { ...FILES, entities: [acme] } });
+  serve({ acme: [], certificates: [], "config/files": { ...FILES, entities: [acme] } });
   render(Certificates);
   await fireEvent.click(await screen.findByRole("button", { name: "Edit ACME" }));
   expect(screen.getByRole("heading", { name: "ACME" })).toBeTruthy();
 });
 
 test("without_a_configuration_file_acme_is_read_only", async () => {
-  serve({ certificates: CERTIFICATES, "config/files": { editable: false, files: [], entities: [] } });
+  serve({ acme: [], certificates: CERTIFICATES, "config/files": { editable: false, files: [], entities: [] } });
   render(Certificates);
   expect(await screen.findByText("No configuration file: read only")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /ACME/ })).toBeNull();
   expect(screen.getByRole("button", { name: "Reload certificates" })).toBeTruthy();
+});
+
+test("acme_orders_show_their_state_and_error", async () => {
+  const names = [
+    { name: "a.test", state: "valid", served: true, error: null, retry_in_seconds: null },
+    { name: "b.test", state: "failed", served: false, error: "no such domain", retry_in_seconds: 3540 },
+  ];
+  serve({ acme: names, certificates: [], "config/files": FILES });
+  render(Certificates);
+  const table = await screen.findByRole("table", { name: "ACME orders" });
+  const rows = [...table.querySelectorAll("tbody tr")].map((row) =>
+    [...row.children].map((cell) => cell.textContent?.replace(/\s+/g, " ").trim()).join(" | "),
+  );
+  expect(rows).toEqual([
+    "a.test | valid | served | ",
+    "b.test | failed | none yet | no such domain Next order in 59 min",
+  ]);
 });

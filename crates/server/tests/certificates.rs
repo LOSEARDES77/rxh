@@ -177,3 +177,46 @@ async fn no_tls_listener_means_no_certificates() {
         (StatusCode::OK, serde_json::json!({ "reloaded": [] }))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strict_sni_refuses_handshakes_for_names_of_no_server() {
+    let backend = util::backend("known").await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let certificate =
+        rcgen::generate_simple_self_signed(vec![String::from("known.test")]).expect("certificate");
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    fs::write(&cert, certificate.cert.pem()).expect("write cert");
+    fs::write(&key, certificate.signing_key.serialize_pem()).expect("write key");
+    for strict in [false, true] {
+        let proxy = util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nhost = \"known.test\"\n\
+             tls = {{ cert = {cert:?}, key = {key:?} }}\nhttps_redirect = false\n\
+             tls_options = {{ strict_sni = {strict} }}\nforward = \"{backend}\"\n"
+        ))[0];
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.cert.der().clone()).expect("root");
+        let client = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client));
+        // An address as server name sends no SNI.
+        for (name, known) in [
+            ("known.test", true),
+            ("other.test", false),
+            ("127.0.0.1", false),
+        ] {
+            let stream = TcpStream::connect(proxy).await.expect("connect");
+            let server_name = ServerName::try_from(name).expect("name");
+            let outcome = connector.connect(server_name, stream).await;
+            match outcome {
+                Ok(_) => assert!(known, "{name} is not in the certificate"),
+                Err(err) => {
+                    let err = err.to_string();
+                    assert!(!known, "{name}: {err}");
+                    // Refused by the proxy, or by this client for the name.
+                    assert_eq!(err.contains("alert"), strict, "{name}: {err}");
+                }
+            }
+        }
+    }
+}

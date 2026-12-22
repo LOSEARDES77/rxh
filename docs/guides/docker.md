@@ -51,6 +51,12 @@ docker exec rxh rxh status     # the CLI is in the image
 docker kill -s HUP rxh         # reload after editing rxh.toml
 ```
 
+- The image has a `HEALTHCHECK` that runs `rxh health` every 30 seconds, so
+  `docker ps` shows `healthy` while the daemon serves and `unhealthy` when
+  it does not answer or is shutting down. It asks the admin API: with
+  `[admin] enabled = false`, or a configuration other than the default ones
+  given with `--config`, run the container with `--no-healthcheck` (or set
+  `RXH_CONFIG` instead of `--config`).
 - Listeners must bind `0.0.0.0` (or `[::]`) to be reachable through the
   published ports. Ports below 1024 work as the unprivileged user, through
   the file capability `cap_net_bind_service`, with `--network host` too.

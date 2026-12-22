@@ -19,6 +19,7 @@
 //! | `DELETE` | `/pools/{name}/upstreams`     | Remove `{"address"}`                |
 //! | `GET`    | `/metrics`                    | Prometheus metrics                  |
 //! | `GET`    | `/certificates`               | Certificates served, with expiry    |
+//! | `GET`    | `/acme`                       | ACME names, their orders and errors |
 //! | `GET`    | `/dashboard`                  | Web UI over the routes              |
 //! | `POST`   | `/certificates/reload`        | Read certificate files again        |
 //! | `POST`   | `/reload`                     | Reload the configuration file       |
@@ -107,6 +108,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
 use crate::access::{Access, Host, Scope, Store};
+use crate::acme;
 use crate::auth_api;
 use crate::change::{self, Change, Section};
 use crate::config_api;
@@ -197,6 +199,7 @@ pub const ROUTES: &[(&str, &str, Audience)] = &[
     ("POST", "load", Audience::Admin),
     ("PATCH", "config/{}/{}", Audience::Admin),
     ("GET", "certificates", Audience::Admin),
+    ("GET", "acme", Audience::Admin),
     ("POST", "certificates/reload", Audience::Admin),
     ("POST", "upgrade", Audience::Admin),
     ("POST", "stop", Audience::Admin),
@@ -942,6 +945,7 @@ async fn handle(
             patch(&state, section, key, request).await
         }
         (&Method::GET, ["certificates"]) => json_response(StatusCode::OK, &certificates(&state)),
+        (&Method::GET, ["acme"]) => json_response(StatusCode::OK, &acme_names(&state)),
         (&Method::POST, ["certificates", "reload"]) => reload_certificates(&state),
         (&Method::POST, ["upgrade"]) => control(&state, Control::Upgrade, "upgraded").await,
         (&Method::GET, ["auth", "session"]) => auth_api::session(&state, &caller, peer),
@@ -1396,6 +1400,13 @@ fn certificates(state: &AdminState) -> Vec<ListenerCertificate> {
     }
     certificates.sort_by(|a, b| a.certificate.not_after.cmp(&b.certificate.not_after));
     certificates
+}
+
+/// Where the certificate of every `tls = "auto"` name stands.
+fn acme_names(state: &AdminState) -> Vec<acme::NameStatus> {
+    let current = state.current.read().unwrap_or_else(PoisonError::into_inner);
+    let resolvers = current.servers.iter();
+    acme::statuses(resolvers.filter_map(|server| server.cert_resolver.as_ref()))
 }
 
 /// Reads every certificate file again, changed or not, the one of the admin

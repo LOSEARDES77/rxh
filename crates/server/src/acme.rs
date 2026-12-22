@@ -19,7 +19,8 @@
 //!
 //! On start the stored certificates go into the resolvers right away. A
 //! background task then obtains the missing ones and the ones expiring
-//! within `renew_before`, and checks again every day.
+//! within `renew_before` or whose renewal window has started according to
+//! the CA (ARI), and checks again every day.
 //!
 //! Issuance state is process wide, so it survives reloads: an order runs in
 //! a detached task (with a deadline) that a reload does not abort, a name is
@@ -43,7 +44,7 @@
 //! names. DNS-01 orders of the whole process run one at a time, because a
 //! wildcard and its base name are validated at the same record name.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
 use std::io;
@@ -63,9 +64,10 @@ use instant_acme::{
     ExternalAccountKey, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use rxh_core::config::{self, AcmeChallenge, AcmeDns, Config, Protocol, Tls};
+use serde::Serialize;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::sign::CertifiedKey;
 
 use crate::dns01;
@@ -92,6 +94,9 @@ const IN_FLIGHT_POLL: Duration = Duration::from_secs(10);
 
 /// Upper bound for loading or registering the account.
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Upper bound for each question about the renewal window (ARI).
+const ARI_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound for one issuance, network included.
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -249,6 +254,8 @@ struct Attempt {
     /// The last failed orders. The backoff only applies to their CA, so
     /// switching `ca` retries at once.
     failed: Option<Failure>,
+    /// Why the last attempt obtained nothing, until the next one starts.
+    error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -316,12 +323,16 @@ impl Issuance {
             }
         }
         attempt.in_flight = true;
+        attempt.error = None;
         Claim::Granted
     }
 
     fn finish(&mut self, name: &str, ca: &str, outcome: Outcome, now: Instant) {
         let attempt = self.names.entry(name.to_owned()).or_default();
         attempt.in_flight = false;
+        if outcome == Outcome::Failed && attempt.error.is_none() {
+            attempt.error = Some(String::from("stopped before it finished"));
+        }
         match outcome {
             Outcome::Succeeded => attempt.failed = None,
             Outcome::Failed => {
@@ -338,6 +349,91 @@ impl Issuance {
             Outcome::NotAttempted => {}
         }
     }
+
+    /// Remembers why the running attempt for `name` fails.
+    fn note_error(&mut self, name: &str, error: &str) {
+        self.names.entry(name.to_owned()).or_default().error = Some(error.to_owned());
+    }
+
+    fn status(&self, name: &str, served: bool, now: Instant) -> NameStatus {
+        let attempt = self.names.get(name);
+        let error = attempt.and_then(|attempt| attempt.error.clone());
+        let state = if attempt.is_some_and(|attempt| attempt.in_flight) {
+            NameState::Ordering
+        } else if error.is_some() {
+            NameState::Failed
+        } else if served {
+            NameState::Valid
+        } else {
+            NameState::Waiting
+        };
+        let retry_in_seconds = attempt
+            .and_then(|attempt| attempt.failed.as_ref())
+            .filter(|_| state == NameState::Failed)
+            .map(|failure| {
+                let elapsed = now.saturating_duration_since(failure.at);
+                failure.delay().saturating_sub(elapsed).as_secs()
+            });
+        NameStatus {
+            name: name.to_owned(),
+            state,
+            served,
+            error,
+            retry_in_seconds,
+        }
+    }
+}
+
+/// Where the certificate of one `tls = "auto"` name stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum NameState {
+    /// A certificate is served and nothing is going on.
+    Valid,
+
+    /// No certificate yet and no order started.
+    Waiting,
+
+    /// An order is running.
+    Ordering,
+
+    /// The last order, or the preparation for it, failed.
+    Failed,
+}
+
+/// One name of `GET /acme`.
+#[derive(Debug, Serialize)]
+pub(crate) struct NameStatus {
+    name: String,
+    state: NameState,
+    /// Whether handshakes for the name get a certificate: a failed or
+    /// running renewal keeps the previous one.
+    served: bool,
+    error: Option<String>,
+    /// Shortest time until the next order after a failed one.
+    retry_in_seconds: Option<u64>,
+}
+
+/// State of every `tls = "auto"` name of the listeners of `resolvers`, by
+/// name.
+pub(crate) fn statuses<'a>(
+    resolvers: impl Iterator<Item = &'a Arc<CertResolver>>,
+) -> Vec<NameStatus> {
+    let mut names: BTreeMap<String, bool> = BTreeMap::new();
+    for resolver in resolvers {
+        for name in resolver.reserved() {
+            let served = resolver.select(Some(&name)).is_some();
+            *names.entry(name).or_insert(true) &= served;
+        }
+    }
+    let issuance = ISSUANCE
+        .lock()
+        .expect("nothing panics while holding the issuance lock");
+    let now = Instant::now();
+    names
+        .iter()
+        .map(|(name, served)| issuance.status(name, *served, now))
+        .collect()
 }
 
 /// A granted claim on the global [`ISSUANCE`]; finishes it when dropped
@@ -351,6 +447,13 @@ struct ClaimGuard {
 impl ClaimGuard {
     fn set_outcome(&mut self, outcome: Outcome) {
         self.outcome = outcome;
+    }
+
+    fn note_error(&self, error: &str) {
+        ISSUANCE
+            .lock()
+            .expect("nothing panics while holding the issuance lock")
+            .note_error(&self.name, error);
     }
 }
 
@@ -450,32 +553,6 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     written
-}
-
-/// Decodes a base64url string (with or without padding) into bytes, or
-/// returns `None` for invalid input.
-fn decode_base64url(text: &str) -> Option<Vec<u8>> {
-    let trimmed = text.trim_end_matches('=');
-    let mut bytes = Vec::with_capacity(trimmed.len() * 3 / 4);
-    let (mut buffer, mut bits) = (0u32, 0);
-    for byte in trimmed.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'-' => 62, // base64url uses - instead of +
-            b'_' => 63, // base64url uses _ instead of /
-            _ => return None,
-        };
-        buffer = (buffer << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((buffer >> bits) as u8);
-        }
-    }
-    // A lone leftover character carries no whole byte.
-    (trimmed.len() % 4 != 1).then_some(bytes)
 }
 
 /// Expiry of the first certificate of a PEM chain.
@@ -640,6 +717,8 @@ impl Manager {
         let now = SystemTime::now();
         let mut wait = CHECK_INTERVAL;
         let mut due = Vec::new();
+        // Loaded once per check, by the first certificate not due yet.
+        let mut ari_account: Option<Option<Account>> = None;
         for domain in &self.domains {
             if !domain.served() {
                 // Possibly ordered by another generation in the meantime.
@@ -647,16 +726,20 @@ impl Manager {
             }
             let cert = self.storage.load(&domain.name).ok();
             // A stored pair that does not install is replaced too.
-            let needed = !domain.served()
+            let mut needed = !domain.served()
                 || renewal_due(
                     cert.as_ref().map(|(cert, _)| cert.as_slice()),
                     now,
                     self.settings.renew_before,
-                )
-                // ARI: check the CA's suggested renewal window when the cert
-                // is not yet due by renew_before but ARI is enabled.
-                || (self.settings.ari && cert.is_some()
-                    && self.ari_window_started(cert.as_ref().map(|(c, _)| c.as_slice())).await);
+                );
+            if !needed && let Some((cert, _)) = &cert {
+                if ari_account.is_none() {
+                    ari_account = Some(self.ari_account().await);
+                }
+                if let Some(Some(account)) = &ari_account {
+                    needed = self.ari_window_started(account, &domain.name, cert).await;
+                }
+            }
             if !needed {
                 continue;
             }
@@ -724,6 +807,7 @@ impl Manager {
         let mut not_attempted = |message: String| {
             eprintln!("ACME => {message}; retrying in {RETRY_INTERVAL:?} or on reload");
             for (_, guard) in &mut due {
+                guard.note_error(&message);
                 guard.set_outcome(Outcome::NotAttempted);
             }
         };
@@ -745,14 +829,17 @@ impl Manager {
                 return false;
             }
         };
-        let account = match tokio::time::timeout(ACCOUNT_TIMEOUT, self.account()).await {
-            Ok(Ok(account)) => account,
-            Ok(Err(err)) => {
-                eprintln!("ACME => Account at {}: {err}", self.settings.ca);
-                return false;
-            }
-            Err(_) => {
-                eprintln!("ACME => Account at {}: timed out", self.settings.ca);
+        let account = tokio::time::timeout(ACCOUNT_TIMEOUT, self.account())
+            .await
+            .unwrap_or_else(|_| Err(String::from("timed out")));
+        let account = match account {
+            Ok(account) => account,
+            Err(err) => {
+                let message = format!("Account at {}: {err}", self.settings.ca);
+                eprintln!("ACME => {message}");
+                for (_, guard) in &due {
+                    guard.note_error(&message);
+                }
                 return false;
             }
         };
@@ -788,6 +875,7 @@ impl Manager {
                 }
                 Err(err) => {
                     eprintln!("ACME => Certificate for {} failed: {err}", domain.name);
+                    guard.note_error(&err);
                     ok = false;
                 }
             }
@@ -804,43 +892,39 @@ impl Manager {
         }
     }
 
-    /// True when the CA's ARI suggested renewal window for `cert_pem` has
-    /// already started. Returns `false` on any error (CA does not support ARI,
-    /// network failure, parse error), so the normal `renew_before` logic still
-    /// applies.
-    async fn ari_window_started(&self, cert_pem: Option<&[u8]>) -> bool {
-        let Some(pem_bytes) = cert_pem else {
-            return false;
-        };
-        // Parse the PEM into a DER certificate.
-        let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(pem_bytes) else {
-            return false;
-        };
-        let der = rustls_pki_types::CertificateDer::from(pem.contents);
-        let Ok(cert_id) = CertificateIdentifier::try_from(&der) else {
-            return false; // certificate has no AKI extension
-        };
-        let Ok(account) = self.account().await else {
-            return false;
-        };
-        match tokio::time::timeout(Duration::from_secs(10), account.renewal_info(&cert_id)).await {
-            Ok(Ok((info, _retry_after))) => {
-                let window = &info.suggested_window;
-                // Check whether the suggested window start has arrived.
-                let now_ts = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let start_ts = window.start.unix_timestamp();
-                if start_ts <= now_ts {
-                    println!("ACME => ARI suggests renewing this certificate (window started)");
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false, // CA does not support ARI or request timed out
+    /// The account ARI is asked with, or `None` when ARI is off, no account
+    /// is stored (asking about a renewal must not register one) or the CA
+    /// does not answer.
+    async fn ari_account(&self) -> Option<Account> {
+        if !self.settings.ari || !self.storage.account_path().exists() {
+            return None;
         }
+        tokio::time::timeout(ARI_TIMEOUT, self.account())
+            .await
+            .ok()?
+            .ok()
+    }
+
+    /// True when the renewal window the CA suggests (ARI, RFC 9773) for the
+    /// certificate `pem` of `name` has started. False on any error, so
+    /// `renew_before` decides alone.
+    async fn ari_window_started(&self, account: &Account, name: &str, pem: &[u8]) -> bool {
+        let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(pem) else {
+            return false;
+        };
+        let certificate = CertificateDer::from(pem.contents);
+        let Ok(id) = CertificateIdentifier::try_from(&certificate) else {
+            return false;
+        };
+        let answer = tokio::time::timeout(ARI_TIMEOUT, account.renewal_info(&id)).await;
+        let Ok(Ok((info, _))) = answer else {
+            return false;
+        };
+        let started = SystemTime::from(info.suggested_window.start) <= SystemTime::now();
+        if started {
+            println!("ACME => The CA suggests renewing the certificate of {name} now");
+        }
+        started
     }
 
     /// Loads the stored account for the CA, or registers a new one (agreeing
@@ -879,15 +963,16 @@ impl Manager {
             only_return_existing: false,
         };
 
-        // Build the External Account Binding key when both EAB fields are set.
-        let eab = match (&self.settings.eab_kid, &self.settings.eab_hmac_key) {
-            (Some(kid), Some(hmac_key_b64)) => {
-                let key_bytes = decode_base64url(hmac_key_b64)
-                    .ok_or_else(|| String::from("eab_hmac_key is not valid base64url"))?;
-                Some(ExternalAccountKey::new(kid.clone(), &key_bytes))
-            }
-            _ => None,
-        };
+        let eab_key = self
+            .settings
+            .eab_hmac_key_bytes()
+            .map_err(|err| format!("eab_hmac_key {err}"))?;
+        let eab = self
+            .settings
+            .eab_kid
+            .clone()
+            .zip(eab_key)
+            .map(|(kid, key)| ExternalAccountKey::new(kid, &key));
 
         let (account, credentials) = builder()?
             .create(&new_account, self.settings.ca.clone(), eab.as_ref())
@@ -1329,6 +1414,44 @@ mod tests {
         assert_eq!(issuance.claim("b.test", CA, start), Claim::Granted);
         issuance.finish("b.test", CA, Outcome::Succeeded, start);
         assert_eq!(issuance.claim("b.test", CA, start), Claim::Granted);
+    }
+
+    #[test]
+    fn status_follows_the_orders_of_a_name() {
+        let now = Instant::now();
+        let mut issuance = Issuance::default();
+        let state = |issuance: &Issuance, served| issuance.status("a.test", served, now).state;
+        assert_eq!(state(&issuance, false), NameState::Waiting);
+        assert_eq!(state(&issuance, true), NameState::Valid);
+
+        issuance.claim("a.test", "ca", now);
+        assert_eq!(state(&issuance, true), NameState::Ordering);
+        issuance.note_error("a.test", "rejected");
+        issuance.finish("a.test", "ca", Outcome::Failed, now);
+        let failed = issuance.status("a.test", true, now + Duration::from_secs(60));
+        assert_eq!(failed.state, NameState::Failed);
+        assert!(failed.served, "a failed renewal keeps the certificate");
+        assert_eq!(failed.error.as_deref(), Some("rejected"));
+        assert_eq!(failed.retry_in_seconds, Some(RETRY_INTERVAL.as_secs() - 60));
+
+        // The next order forgets the error; one cut short has its own.
+        let later = now + RETRY_INTERVAL;
+        assert_eq!(issuance.claim("a.test", "ca", later), Claim::Granted);
+        assert_eq!(issuance.status("a.test", true, later).error, None);
+        issuance.finish("a.test", "ca", Outcome::Failed, later);
+        assert!(issuance.status("a.test", true, later).error.is_some());
+
+        issuance.claim("a.test", "other", later);
+        issuance.finish("a.test", "other", Outcome::Succeeded, later);
+        assert_eq!(state(&issuance, true), NameState::Valid);
+
+        // A local problem fails the name without a backoff.
+        issuance.claim("a.test", "ca", later);
+        issuance.note_error("a.test", "port 80 is taken");
+        issuance.finish("a.test", "ca", Outcome::NotAttempted, later);
+        let blocked = issuance.status("a.test", false, later);
+        assert_eq!(blocked.state, NameState::Failed);
+        assert_eq!(blocked.retry_in_seconds, None);
     }
 
     #[test]

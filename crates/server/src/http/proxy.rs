@@ -418,7 +418,12 @@ pub(crate) async fn forward(
             &route.response_replace,
             &site.via,
         );
-        note_upstream(&mut client_response, connection, &selection.upstream, upstream_elapsed);
+        note_upstream(
+            &mut client_response,
+            connection,
+            &selection.upstream,
+            upstream_elapsed,
+        );
         return client_response;
     }
 
@@ -430,7 +435,12 @@ pub(crate) async fn forward(
         && let Some(mut replaced) = handler.apply(request, host, &mut upstream_response).await
     {
         // The upstream response is dropped unread.
-        note_upstream(&mut replaced, connection, &selection.upstream, upstream_elapsed);
+        note_upstream(
+            &mut replaced,
+            connection,
+            &selection.upstream,
+            upstream_elapsed,
+        );
         return replaced;
     }
 
@@ -477,7 +487,12 @@ pub(crate) async fn forward(
             .append(header::SET_COOKIE, cookie);
     }
 
-    note_upstream(&mut client_response, connection, &selection.upstream, upstream_elapsed);
+    note_upstream(
+        &mut client_response,
+        connection,
+        &selection.upstream,
+        upstream_elapsed,
+    );
     client_response.map(|body| Guarded::new(body, (guard, permit, retry_permit)).boxed())
 }
 
@@ -526,9 +541,9 @@ impl Exchange<'_> {
 
         let transport = &self.group.transport;
         let sent = transport.send(&selection.upstream, self.preface, connection, request);
-        let timeout = self
-            .response_header_timeout
-            .or(self.group.pool.settings().response_header_timeout);
+        let timeout =
+            self.response_header_timeout
+                .or(self.group.pool.settings().response_header_timeout);
         let sent = match timeout {
             Some(limit) => match tokio::time::timeout(limit, sent).await {
                 Ok(sent) => Some(sent),
@@ -671,9 +686,7 @@ fn note_upstream<B>(
         response
             .extensions_mut()
             .insert(UpstreamAddress(Arc::clone(upstream)));
-        response
-            .extensions_mut()
-            .insert(UpstreamLatency(elapsed));
+        response.extensions_mut().insert(UpstreamLatency(elapsed));
     }
 }
 

@@ -161,3 +161,50 @@ serve = "/nonexistent-rxh-dir"
     let sampled = lines.iter().filter(|line| line["server"] == "half").count();
     assert!((50..=150).contains(&sampled), "{sampled} of 200 sampled");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_lines_tell_the_upstream_latency_and_the_body_size() {
+    let slow = util::backend_with(|_| async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Response::new(Full::from("12345"))
+    })
+    .await;
+    let (admin, web) = (free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let log_path = directory.path().join("access.log");
+    start(
+        directory.path(),
+        admin,
+        &format!(
+            "[admin]\nlisten = \"{admin}\"\n\
+             [log]\nformat = \"json\"\noutput = '{}'\n\
+             [[server]]\nlisten = \"{web}\"\n\
+             [[server.match]]\nuri = \"/moved\"\nredirect = \"/\"\n\
+             [[server.match]]\nforward = \"{slow}\"\n",
+            log_path.display()
+        ),
+    )
+    .await;
+
+    util::get(web, "/get").await;
+    let head = hyper::Request::head("/head")
+        .header("host", "a.test")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .expect("valid request");
+    util::send(web, head).await;
+    util::get(web, "/moved").await;
+    util::eventually(async || read(&log_path).len() == 3).await;
+
+    let lines = read(&log_path);
+    let line = |uri: &str| lines.iter().find(|line| line["uri"] == uri).expect("line");
+    assert_eq!(line("/get")["bytes_sent"], 5);
+    let latency = line("/get")["upstream_latency_ms"].as_f64();
+    assert!(latency.is_some_and(|ms| ms >= 100.0), "{latency:?}");
+    assert_eq!(line("/head")["bytes_sent"], 0, "HEAD sends no body");
+    assert!(line("/moved")["upstream_latency_ms"].is_null());
+    let ids: std::collections::BTreeSet<&str> = lines
+        .iter()
+        .map(|line| line["request_id"].as_str().expect("request_id"))
+        .collect();
+    assert_eq!(ids.len(), 3, "one id per request: {ids:?}");
+}

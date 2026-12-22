@@ -3002,7 +3002,7 @@
           "default": true
         },
         "strict_sni": {
-          "description": "Rejects TLS handshakes whose SNI name matches no `host` of the\nlistener, instead of falling back to the default certificate.\nUseful when unrecognized names must not receive any response.",
+          "description": "Rejects TLS handshakes whose SNI name matches no `host` of the\nlistener, and those without SNI, instead of falling back to the\ndefault certificate. Needs `host`.",
           "type": "boolean",
           "default": false
         }

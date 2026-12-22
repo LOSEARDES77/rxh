@@ -236,10 +236,10 @@ impl Generation {
         if let Some(acme) = acme {
             health_checks.spawn(acme.run());
         }
-        let logger = Arc::new(
-            Logger::new(&config.log)
-                .unwrap_or_else(|_| Logger::new(&rxh_core::config::Log::default()).expect("stdout")),
-        );
+        let logger =
+            Arc::new(Logger::new(&config.log).unwrap_or_else(|_| {
+                Logger::new(&rxh_core::config::Log::default()).expect("stdout")
+            }));
 
         Ok(Self {
             tcp_listeners,
@@ -664,6 +664,9 @@ impl Daemon {
                             }
                             Err(message) => Err(message),
                         };
+                        if let Err(message) = &outcome {
+                            generation.logger.op_json("error", "reload_failed", message);
+                        }
                         let _ = reply.send(outcome);
                         continue;
                     }
@@ -748,17 +751,20 @@ impl Daemon {
                         eprintln!(
                             "Main => Reload failed, keeping the running configuration: {message}"
                         );
-                        generation.logger.op_json("error", "reload_failed", &message);
                     }
                 }
             }
         }
 
         println!("Main => Shutting down");
-        generation.logger.op_json("info", "stopped", "Shutting down");
         systemd::notify("STOPPING=1");
+        let logger = Arc::clone(&generation.logger);
         let stopped = generation.stop().await;
         endpoints.close();
+        match &stopped {
+            Ok(()) => logger.op_json("info", "stopped", "Shutdown complete"),
+            Err(err) => logger.op_json("error", "stopped", &err.to_string()),
+        }
         stopped
     }
 
@@ -786,6 +792,9 @@ impl Daemon {
     ) -> Result<(), String> {
         systemd::reloading();
         let outcome = self.reload_file(generation, admin, endpoints).await;
+        if let Err(message) = &outcome {
+            generation.logger.op_json("error", "reload_failed", message);
+        }
         // The previous configuration keeps running after a failure, so the
         // service is ready either way.
         systemd::notify(&match &outcome {
@@ -971,7 +980,9 @@ impl Daemon {
         });
 
         println!("Main => Reload complete");
-        generation.logger.op_json("info", "reloaded", "Reload complete");
+        generation
+            .logger
+            .op_json("info", "reloaded", "Reload complete");
         Ok(())
     }
 }
