@@ -7,6 +7,11 @@
 - A pre-release is published without the macOS archives when their builds did not
   run; running them again adds the archives and `rxh.rb`.
 
+### Fixed
+
+- The `debian` image, the default one, has the certificate authorities:
+  `tls = "auto"` failed there with "No CA certificates were loaded from the system".
+
 ## 0.4.0-rc.1 (2026-12-23)
 
 Read these before upgrading from 0.3.0. [docs/migration.md](docs/migration.md)

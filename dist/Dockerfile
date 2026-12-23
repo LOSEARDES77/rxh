@@ -100,6 +100,8 @@ CMD ["run"]
 
 # Last stage: what `docker build` without --target produces.
 FROM debian:bookworm-slim AS debian
+# The slim image has no certificate authorities, and `tls = "auto"` needs them.
+COPY --from=build-gnu /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build-gnu /out/rxh /usr/local/bin/rxh
 COPY --from=build-gnu --chown=65532:65532 /out/data /var/lib/rxh
 ENV RXH_INIT_ADMIN=0.0.0.0:81

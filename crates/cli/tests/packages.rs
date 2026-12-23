@@ -177,6 +177,16 @@ fn the_service_is_sandboxed() {
     }
 }
 
+/// Debian slim has no certificate authorities: without them the daemon cannot
+/// talk to the ACME server. The bases of the other images have them.
+#[test]
+fn debian_image_has_certificate_authorities() {
+    let dockerfile = fs::read_to_string(dist("Dockerfile")).unwrap();
+    let (_, debian) = dockerfile.split_once(" AS debian\n").unwrap();
+    let bundle = "/etc/ssl/certs/ca-certificates.crt";
+    assert!(debian.contains(&format!("\nCOPY --from=build-gnu {bundle} {bundle}\n")));
+}
+
 /// Every image binds ports below 1024 as UID 65532 through the file
 /// capability, and the binary of the packages has none.
 #[test]
