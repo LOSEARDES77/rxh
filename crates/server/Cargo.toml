@@ -47,7 +47,7 @@ toml_edit.workspace = true
 webpki-roots.workspace = true
 x509-parser.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

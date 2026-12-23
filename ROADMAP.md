@@ -275,6 +275,16 @@ A release people can run without reading the source.
 - [] Scripting to transform requests
   - Plugin system, with no need to recompile the project
 - [] Beat Nginx in performance
+- [] Move the web UI tooling to Bun 1.5 (released 2026-12-18). Only the tooling:
+  its native compiler (`bun compile`) makes server programs, and the UI runs in
+  the browser from inside the Rust binary, so there is nothing to compile.
+  - Pin 1.5 instead of 1.4.2 in `ci.yml` and `dist/Dockerfile`. Tried with
+    1.5.0: `vite build` writes the same `dist/`, byte for byte.
+  - `bun test` in place of `vitest`, and `bun check` in place of
+    `svelte-check`: fewer dependencies, and no Node.js in CI. Not a drop-in:
+    `bun test` does not read the Vitest configuration, and 30 of 41 tests fail
+    until the Svelte plugin and jsdom are set up for it.
+  - Measure `bun build` against Vite: `app.js` is 170 kB (55 kB with gzip).
 
 ## Far future
 
