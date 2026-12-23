@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0-rc.2 (2026-12-23)
+
 ### Changed
 
 - A pre-release is published without the macOS archives when their builds did not
