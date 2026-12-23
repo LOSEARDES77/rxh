@@ -1,10 +1,11 @@
 name: Docs
 
 # Builds the documentation site (mdBook, `docs/book.toml`) on every pull
-# request, and publishes it to GitHub Pages from master.
+# request, and publishes it to GitHub Pages from main once Pages is enabled in
+# the repository settings (source: GitHub Actions).
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -27,7 +28,7 @@ jobs:
 
   deploy:
     name: publish to GitHub Pages
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.event.repository.has_pages
     needs: build
     runs-on: ubuntu-latest
     permissions:
