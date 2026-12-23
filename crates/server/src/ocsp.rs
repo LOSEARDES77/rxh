@@ -72,7 +72,7 @@ async fn round(resolver: &CertResolver) {
         let ocsp = match query.fetch().await {
             Ok(response) => Some(response),
             Err(err) => {
-                eprintln!("OCSP => {}: {err}", query.url);
+                error!("OCSP => {}: {err}", query.url);
                 if stapled.is_some_and(|stapled| !stapled.is_expired(unix_now())) {
                     continue;
                 }

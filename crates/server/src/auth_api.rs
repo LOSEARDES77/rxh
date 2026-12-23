@@ -150,7 +150,7 @@ pub(crate) async fn login(
     };
     let wrong = || admin::error(StatusCode::UNAUTHORIZED, "wrong name or password");
     if name.len() > MAX_NAME_BYTES {
-        println!(
+        info!(
             "Admin => Failed sign-in with a name that is too long from {}",
             client(peer)
         );
@@ -159,13 +159,13 @@ pub(crate) async fn login(
     let checked = check_password(state, &name, password, peer).await;
     match checked.map(|hash| hash.and_then(|hash| signed_in_with(state, &name, &hash, peer))) {
         Ok(Some(response)) => {
-            println!("Admin => {name} signed in from {}", client(peer));
+            info!("Admin => {name} signed in from {}", client(peer));
             response
         }
         // An unknown name and a wrong password get the same answer, and so
         // does a password changed or a user removed during the check.
         Ok(None) => {
-            println!("Admin => Failed sign-in as {name:?} from {}", client(peer));
+            info!("Admin => Failed sign-in as {name:?} from {}", client(peer));
             wrong()
         }
         Err(response) => *response,
@@ -187,7 +187,7 @@ pub(crate) fn logout<B>(
         }
         if let Some(session) = state.sessions.get(id) {
             state.sessions.end(id);
-            println!("{}", signed_out(&session, peer));
+            info!("{}", signed_out(&session, peer));
         }
     }
     no_content(Some(session::expired_cookie(peer.tls)))
@@ -231,7 +231,7 @@ async fn create_first_user(
     }
     // A guess of the code is a sign-in attempt of its address.
     if body.code.is_some() && !state.sessions.guess(peer.address) {
-        println!(
+        info!(
             "Admin => Setup refused from {}: too many attempts",
             client(peer)
         );
@@ -281,7 +281,7 @@ async fn create_first_user(
     };
     match created {
         Ok(Ok(())) => {
-            println!(
+            info!(
                 "Admin => First user {name} created by {creator} from {}",
                 client(peer)
             );
@@ -363,13 +363,13 @@ async fn change_password(
         Ok(Ok(Some(hash))) => {
             state.sessions.forget(name, peer.address);
             state.sessions.end_user(name);
-            println!("Admin => {name} changed its password from {}", client(peer));
+            info!("Admin => {name} changed its password from {}", client(peer));
             // Changed again or removed since: no new session.
             signed_in_with(state, name, &hash, peer).unwrap_or_else(|| no_content(None))
         }
         // Not `401`, which tells the page that the session ended.
         Ok(Ok(None)) => {
-            println!(
+            info!(
                 "Admin => {name} gave a wrong current password from {}",
                 client(peer)
             );
@@ -417,7 +417,7 @@ pub(crate) async fn create_user(
             access.add_user(&added, &password, &added_roles)
         })
         .await?;
-        println!("Admin => User {name} created by {}", caller.label());
+        info!("Admin => User {name} created by {}", caller.label());
         let user = json!({ "name": name, "roles": roles });
         Answer::Ok(admin::json_response(StatusCode::CREATED, &user))
     };
@@ -460,7 +460,7 @@ pub(crate) async fn change_user(
         if new_password {
             state.sessions.end_user(name);
         }
-        println!("Admin => User {name} changed by {}", caller.label());
+        info!("Admin => User {name} changed by {}", caller.label());
         Answer::Ok(no_content(None))
     };
     changed.await.unwrap_or_else(|response| *response)
@@ -481,7 +481,7 @@ pub(crate) async fn remove_user(
         return *response;
     }
     state.sessions.end_user(name);
-    println!("Admin => User {name} removed by {}", caller.label());
+    info!("Admin => User {name} removed by {}", caller.label());
     no_content(None)
 }
 
@@ -510,7 +510,7 @@ pub(crate) async fn create_role(
             access.put_role(added)
         })
         .await?;
-        println!("Admin => Role {} created by {}", role.name, caller.label());
+        info!("Admin => Role {} created by {}", role.name, caller.label());
         Answer::Ok(admin::json_response(StatusCode::CREATED, &role))
     };
     created.await.unwrap_or_else(|response| *response)
@@ -543,7 +543,7 @@ pub(crate) async fn replace_role(
             access.put_role(role)
         })
         .await?;
-        println!("Admin => Role {name} replaced by {}", caller.label());
+        info!("Admin => Role {name} replaced by {}", caller.label());
         Answer::Ok(no_content(None))
     };
     replaced.await.unwrap_or_else(|response| *response)
@@ -563,7 +563,7 @@ pub(crate) async fn remove_role(
     if let Err(response) = removed {
         return *response;
     }
-    println!("Admin => Role {name} removed by {}", caller.label());
+    info!("Admin => Role {name} removed by {}", caller.label());
     no_content(None)
 }
 
@@ -651,7 +651,7 @@ async fn off_workers<T: Send + 'static>(
     })
     .await;
     done.map_err(|err| {
-        eprintln!("Admin => A request was not completed: {err}");
+        error!("Admin => A request was not completed: {err}");
         Box::new(admin::error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "the request was not completed",
@@ -670,7 +670,7 @@ fn count_attempt(
     if state.sessions.attempt(name, peer.address) {
         return Ok(());
     }
-    println!(
+    info!(
         "Admin => Sign-in as {name:?} refused from {}: too many attempts",
         client(peer)
     );

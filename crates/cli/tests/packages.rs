@@ -310,6 +310,11 @@ fn pkgbuild_installs_the_archive() {
     assert!(pkgbuild.contains(&format!("sha256sums_x86_64=('{}')", "0".repeat(64))));
     assert!(pkgbuild.contains(&format!("sha256sums_aarch64=('{}')", "1".repeat(64))));
 
+    let install = pkgbuild
+        .lines()
+        .find_map(|line| line.strip_prefix("install="));
+    assert!(dist(install.expect("an install script")).is_file());
+
     // Run package() as makepkg would, on the extracted archive.
     let srcdir = dir.path().join("src");
     stage(&srcdir, &format!("rxh-{VERSION}-x86_64-unknown-linux-musl"));
@@ -323,6 +328,13 @@ fn pkgbuild_installs_the_archive() {
         .output()
         .unwrap();
     success(output);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let config = fs::metadata(pkgdir.join("etc/rxh/rxh.toml")).unwrap();
+        assert_eq!(config.permissions().mode() & 0o777, 0o640);
+    }
     for file in [
         "usr/bin/rxh",
         "etc/rxh/rxh.toml",
@@ -337,6 +349,62 @@ fn pkgbuild_installs_the_archive() {
         "usr/share/licenses/rxh-bin/LICENSE",
     ] {
         assert!(pkgdir.join(file).is_file(), "{file}");
+    }
+}
+
+/// The configuration can hold tokens: every package makes it `0640 root:rxh`,
+/// also the one an earlier version installed as `0644`, and leaves a mode or
+/// an owner somebody chose alone.
+#[test]
+fn packages_give_the_configuration_to_root_and_the_group_rxh() {
+    let nfpm = fs::read_to_string(dist("nfpm.yaml")).unwrap();
+    let entry = nfpm
+        .split("- src: ")
+        .find(|entry| entry.starts_with("./rxh.toml"));
+    let entry = entry.expect("the configuration is packaged");
+    for line in ["mode: 0640", "owner: root", "group: rxh"] {
+        assert!(entry.contains(&format!("      {line}\n")), "{entry}");
+    }
+
+    // The scripts with stand-ins for the commands they run, which need root.
+    let dir = TempDir::new().unwrap();
+    let run = |source: &str, found: &str| -> String {
+        let script = format!(
+            "systemd-sysusers() {{ echo \"sysusers $*\"; }}\n\
+             stat() {{ echo '{found}'; }}\n\
+             chgrp() {{ echo \"chgrp $*\"; }}\n\
+             chmod() {{ echo \"chmod $*\"; }}\n\
+             {source}\n"
+        );
+        success(
+            Command::new("bash")
+                .args(["-euc", &script])
+                .current_dir(dir.path())
+                .output()
+                .unwrap(),
+        )
+    };
+    let group = "sysusers /usr/lib/sysusers.d/rxh.conf\n";
+    let given = "chgrp rxh /etc/rxh/rxh.toml\nchmod 0640 /etc/rxh/rxh.toml\n";
+    let postinstall = fs::read_to_string(dist("postinstall.sh")).unwrap();
+    let pacman = fs::read_to_string(dist("rxh-bin.install")).unwrap();
+    for source in [
+        postinstall,
+        format!("{pacman}\npost_install"),
+        format!("{pacman}\npost_upgrade"),
+    ] {
+        for found in ["644 root:root", "640 root:root"] {
+            assert_eq!(run(&source, found), format!("{group}{given}"), "{source}");
+        }
+        for found in [
+            "640 root:rxh",
+            "600 root:root",
+            "644 root:rxh",
+            "640 web:web",
+            "",
+        ] {
+            assert_eq!(run(&source, found), group, "{found}: {source}");
+        }
     }
 }
 

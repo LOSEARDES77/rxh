@@ -52,7 +52,9 @@
 //! order waits `propagation_wait` and the record is deleted when the
 //! validation ends, however it ends. It is the only challenge for wildcard
 //! names. DNS-01 orders of the whole process run one at a time, because a
-//! wildcard and its base name are validated at the same record name.
+//! wildcard and its base name are validated at the same record name. A
+//! daemon that stops ends its DNS-01 orders and waits for them to delete
+//! their record, see [`finish`]; the next process orders again.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
@@ -77,6 +79,7 @@ use rxh_core::config::{self, AcmeChallenge, AcmeDns, Config, Protocol, Tls};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Semaphore;
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::sign::CertifiedKey;
@@ -122,6 +125,10 @@ const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Upper bound for each question about the renewal window (ARI).
 const ARI_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest wait of a stopping daemon without `grace_period` for its DNS-01
+/// orders to delete their records.
+const WITHDRAW_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound for one issuance, network included.
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -205,6 +212,9 @@ struct Published {
     names: Vec<String>,
     /// DNS-01 TXT records and the provider settings they were created with.
     records: Vec<(AcmeDns, dns01::Record)>,
+    /// The record being created. An order that is stopped meanwhile cannot
+    /// tell whether the provider has it: the task goes on.
+    creating: Option<(AcmeDns, JoinHandle<Result<dns01::Record, String>>)>,
 }
 
 impl Published {
@@ -224,17 +234,45 @@ impl Published {
         self.names.push(name.to_owned());
     }
 
+    /// Creates the TXT record `name` with `value`.
+    async fn create_record(
+        &mut self,
+        dns: &AcmeDns,
+        name: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        let task = {
+            let (dns, name, value) = (dns.clone(), name.to_owned(), value.to_owned());
+            tokio::task::spawn(async move { dns01::publish(&dns, &name, &value).await })
+        };
+        let (_, task) = self.creating.insert((dns.clone(), task));
+        let created = task.await;
+        self.creating = None;
+        let record = created.map_err(|err| err.to_string())??;
+        self.records.push((dns.clone(), record));
+        Ok(())
+    }
+
     /// Deletes the DNS-01 records now. What is left when the order is
     /// cancelled is deleted by a task started on drop.
     async fn withdraw_records(&mut self) {
-        withdraw(self.records.drain(..)).await;
+        withdraw(self.creating.take(), std::mem::take(&mut self.records)).await;
     }
 }
 
-async fn withdraw(records: impl Iterator<Item = (AcmeDns, dns01::Record)>) {
+/// Deletes `records`, and the one `creating` once it is there.
+async fn withdraw(
+    creating: Option<(AcmeDns, JoinHandle<Result<dns01::Record, String>>)>,
+    mut records: Vec<(AcmeDns, dns01::Record)>,
+) {
+    if let Some((dns, task)) = creating
+        && let Ok(Ok(record)) = task.await
+    {
+        records.push((dns, record));
+    }
     for (dns, record) in records {
         if let Err(err) = dns01::withdraw(&dns, &record).await {
-            eprintln!(
+            error!(
                 "ACME => Deleting a DNS-01 record at {}: {err}",
                 dns.provider
             );
@@ -260,14 +298,30 @@ impl Drop for Published {
                 challenges.remove(name);
             }
         }
-        if !self.records.is_empty()
+        if (!self.records.is_empty() || self.creating.is_some())
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             // Not a `Published`: a runtime that is shutting down drops the
             // task at once, which would end up here again, without end.
             let records = std::mem::take(&mut self.records);
-            runtime.spawn(withdraw(records.into_iter()));
+            runtime.spawn(withdraw(self.creating.take(), records));
         }
+    }
+}
+
+/// Ends the DNS-01 orders of the managers with this `stopping` and waits
+/// until they have deleted their records, at most until `deadline`, the end
+/// of `grace_period`.
+pub(crate) async fn finish(stopping: &watch::Sender<bool>, deadline: Option<tokio::time::Instant>) {
+    stopping.send_replace(true);
+    let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + WITHDRAW_TIMEOUT);
+    // Each running order has a receiver.
+    let ended = tokio::time::timeout_at(deadline, stopping.closed()).await;
+    if ended.is_err() {
+        warn!(
+            "ACME => Stopping before a DNS-01 record is deleted: look for TXT records named \
+             _acme-challenge at the DNS provider"
+        );
     }
 }
 
@@ -900,6 +954,9 @@ pub(crate) struct Manager {
     challenge_port: ChallengePort,
     /// Names whose backoff was already logged, to log it once.
     backoff_logged: Arc<Mutex<HashSet<String>>>,
+    /// Raised by [`finish`]. A DNS-01 order has a receiver while it may have
+    /// records.
+    stopping: watch::Sender<bool>,
 }
 
 impl Manager {
@@ -935,6 +992,7 @@ impl Manager {
             storage: Storage::new(base.join(&settings.storage), &settings.ca),
             challenge_port: ChallengePort::of(config),
             backoff_logged: Arc::default(),
+            stopping: watch::Sender::new(false),
             settings,
             domains,
         };
@@ -943,14 +1001,14 @@ impl Manager {
             if let Err(err) = manager.load_stored(domain)
                 && err.kind() != io::ErrorKind::NotFound
             {
-                eprintln!("ACME => Stored certificate of {}: {err}", domain.name);
+                error!("ACME => Stored certificate of {}: {err}", domain.name);
             }
             match manager.storage.load_failure(&domain.name) {
                 Ok(Some(saved)) if saved.ca == manager.settings.ca => {
                     issuance().restore(&domain.name, saved, Instant::now(), SystemTime::now());
                 }
                 Ok(_) => {}
-                Err(err) => eprintln!(
+                Err(err) => warn!(
                     "ACME => Ignoring the last failed order of {} (failed.json): {err}",
                     domain.name
                 ),
@@ -991,7 +1049,7 @@ impl Manager {
             let Some(unsaved) = unsaved else { continue };
             if self.storage.save(name, &unsaved.cert, &unsaved.key).is_ok() {
                 issuance().set_unsaved(name, None);
-                println!("ACME => Certificate for {name} stored");
+                info!("ACME => Certificate for {name} stored");
             } else {
                 left = true;
             }
@@ -999,8 +1057,16 @@ impl Manager {
         left
     }
 
+    /// The same manager, whose orders end when `stopping` is given to
+    /// [`finish`], the ones of [`Manager::renew`] too.
+    pub(crate) fn stopped_by(mut self, stopping: watch::Sender<bool>) -> Self {
+        self.stopping = stopping;
+        self
+    }
+
     /// Obtains missing and expiring certificates now, then checks daily.
-    /// Runs until aborted; an order already started finishes anyway.
+    /// Runs until aborted; an order already started finishes anyway, unless
+    /// `stopping` is given to [`finish`].
     pub(crate) async fn run(self) {
         loop {
             let wait = self.check().await;
@@ -1030,7 +1096,7 @@ impl Manager {
                 && !domain.serves(cert)
                 && install(domain, cert, key).is_ok()
             {
-                println!("ACME => Stored certificate for {} installed", domain.name);
+                info!("ACME => Stored certificate for {} installed", domain.name);
             }
             if in_flight {
                 wait = wait.min(IN_FLIGHT_POLL);
@@ -1067,7 +1133,7 @@ impl Manager {
                 Claim::InFlight => wait = wait.min(IN_FLIGHT_POLL),
                 Claim::BackingOff(left) => {
                     if backoff_logged.insert(domain.name.clone()) {
-                        println!(
+                        info!(
                             "ACME => Next order for {} in {}s, after a failed one at {}",
                             domain.name,
                             left.as_secs(),
@@ -1125,12 +1191,12 @@ impl Manager {
         }
         let guard = self.guard(domain);
         if let Err(err) = self.storage.clear_failure(&domain.name) {
-            eprintln!(
+            error!(
                 "ACME => Deleting the last failed order of {} (failed.json): {err}",
                 domain.name
             );
         }
-        println!("ACME => Renewal of {} asked for", domain.name);
+        info!("ACME => Renewal of {} asked for", domain.name);
         drop(self.start_round(vec![(domain.clone(), guard)]));
         Ok(())
     }
@@ -1145,7 +1211,7 @@ impl Manager {
         let round = self.clone().issue_round(due);
         tokio::task::spawn(async move {
             if tokio::time::timeout(deadline, round).await.is_err() {
-                eprintln!("ACME => Issuance stopped after {deadline:?}");
+                error!("ACME => Issuance stopped after {deadline:?}");
             }
         })
     }
@@ -1155,7 +1221,7 @@ impl Manager {
         // Local problems are not the CA's: no backoff, so a fixed
         // configuration is retried as soon as it is reloaded.
         let local_problem = |message: String, guards: &mut [(Domain, ClaimGuard)]| {
-            eprintln!("ACME => {message}; retrying in {RETRY_INTERVAL:?} or on reload");
+            error!("ACME => {message}; retrying in {RETRY_INTERVAL:?} or on reload");
             let stopped = Stopped::not_attempted(message);
             for (_, guard) in guards {
                 guard.stop(&stopped);
@@ -1208,7 +1274,7 @@ impl Manager {
             Ok(account) => account,
             Err(mut stopped) => {
                 stopped.error = format!("Account at {}: {}", self.settings.ca, stopped.error);
-                eprintln!("ACME => {}", stopped.error);
+                error!("ACME => {}", stopped.error);
                 for (domain, guard) in due {
                     self.record_failure(&domain.name, guard, &stopped);
                 }
@@ -1237,16 +1303,34 @@ impl Manager {
     /// Obtains and installs the certificate of `domain`, claimed by `guard`.
     async fn order(&self, account: &Account, domain: &Domain, mut guard: ClaimGuard) {
         // Before the timeout: the wait is not this order's time.
-        let _one_dns_order = match self.settings.challenge {
+        let one_dns_order = match self.settings.challenge {
             AcmeChallenge::Dns01 => Some(DNS_ORDER.lock().await),
             AcmeChallenge::Http01 | AcmeChallenge::TlsAlpn01 => None,
         };
-        println!("ACME => Obtaining a certificate for {}", domain.name);
-        let order = issue(account, domain, &self.settings);
-        let issued = match tokio::time::timeout(self.issue_timeout(), order).await {
-            Ok(issued) => issued,
-            Err(_) => Err(Stopped::from("timed out")),
+        let mut stopping = one_dns_order.as_ref().map(|_| self.stopping.subscribe());
+        let stopped = async {
+            match &mut stopping {
+                // Fails without a sender, and `self` is one.
+                Some(stopping) => drop(stopping.wait_for(|stopping| *stopping).await),
+                None => std::future::pending().await,
+            }
         };
+        let mut published = Published::default();
+        let order = async {
+            info!("ACME => Obtaining a certificate for {}", domain.name);
+            issue(account, domain, &self.settings, &mut published).await
+        };
+        let issued = tokio::select! {
+            biased;
+            () = stopped => Err(Stopped::not_attempted(String::from("rxh is stopping"))),
+            issued = tokio::time::timeout(self.issue_timeout(), order) => {
+                issued.unwrap_or_else(|_| Err(Stopped::from("timed out")))
+            }
+        };
+        // Before the next DNS-01 order starts and a stopping daemon exits.
+        published.withdraw_records().await;
+        drop(published);
+        drop(stopping);
         let installed = issued.and_then(|(cert, key)| {
             install(domain, cert.as_bytes(), key.as_bytes())?;
             Ok((cert, key))
@@ -1254,7 +1338,7 @@ impl Manager {
         let (cert, key) = match installed {
             Ok(pair) => pair,
             Err(stopped) => {
-                eprintln!(
+                error!(
                     "ACME => Certificate for {} failed: {}",
                     domain.name, stopped.error
                 );
@@ -1262,10 +1346,10 @@ impl Manager {
                 return;
             }
         };
-        println!("ACME => Certificate for {} installed", domain.name);
+        info!("ACME => Certificate for {} installed", domain.name);
         self.keep(&domain.name, cert.as_bytes(), key.as_bytes());
         if let Err(err) = self.storage.clear_failure(&domain.name) {
-            eprintln!(
+            error!(
                 "ACME => Deleting the last failed order of {} (failed.json): {err}",
                 domain.name
             );
@@ -1273,7 +1357,7 @@ impl Manager {
         guard.set_outcome(Outcome::Succeeded);
         let renew_before = self.settings.renew_before;
         if renewal_due(Some(cert.as_bytes()), SystemTime::now(), renew_before) {
-            eprintln!(
+            warn!(
                 "ACME => The new certificate of {} is already within renew_before \
                  ({renew_before:?}) of its expiry, it will be renewed at every \
                  daily check; lower [acme] renew_before",
@@ -1287,7 +1371,7 @@ impl Manager {
         let unsaved = self.storage.save(name, cert, key).err().map(|err| {
             let root = self.storage.root.display();
             let error = format!("not stored in {root}, served from memory only: {err}");
-            eprintln!("ACME => Certificate for {name} {error}; retrying every {SAVE_INTERVAL:?}");
+            warn!("ACME => Certificate for {name} {error}; retrying every {SAVE_INTERVAL:?}");
             Unsaved {
                 ca: self.settings.ca.clone(),
                 cert: cert.to_vec(),
@@ -1310,7 +1394,7 @@ impl Manager {
         if let Some(saved) = saved
             && let Err(err) = self.storage.save_failure(name, &saved)
         {
-            eprintln!(
+            error!(
                 "ACME => The failed order of {name} is not stored, a restart orders again: {err}"
             );
         }
@@ -1355,7 +1439,7 @@ impl Manager {
         };
         let started = SystemTime::from(info.suggested_window.start) <= SystemTime::now();
         if started {
-            println!("ACME => The CA suggests renewing the certificate of {name} now");
+            info!("ACME => The CA suggests renewing the certificate of {name} now");
         }
         started
     }
@@ -1416,7 +1500,7 @@ impl Manager {
             .map_err(|err| Stopped::before_order(&err))?;
         let json = serde_json::to_vec(&credentials).map_err(|err| err.to_string())?;
         write_private(&path, &json).map_err(|err| format!("{}: {err}", path.display()))?;
-        println!("ACME => Registered an account at {}", self.settings.ca);
+        info!("ACME => Registered an account at {}", self.settings.ca);
         Ok(account)
     }
 }
@@ -1433,11 +1517,13 @@ fn install(domain: &Domain, cert: &[u8], key: &[u8]) -> Result<(), String> {
 }
 
 /// Runs one order for `domain`, validated with the challenge of `settings`.
-/// Returns the PEM certificate chain and the PEM private key.
+/// Returns the PEM certificate chain and the PEM private key. What is left in
+/// `published` is for the caller to withdraw.
 async fn issue(
     account: &Account,
     domain: &Domain,
     settings: &config::Acme,
+    published: &mut Published,
 ) -> Result<(String, String), Stopped> {
     let error = |err: instant_acme::Error| err.to_string();
     let challenge = settings.challenge;
@@ -1447,7 +1533,6 @@ async fn issue(
         .await
         .map_err(|err| Stopped::before_order(&err))?;
 
-    let mut published = Published::default();
     let mut authorizations = order.authorizations();
     while let Some(authorization) = authorizations.next().await {
         let mut authorization = authorization.map_err(error)?;
@@ -1484,11 +1569,11 @@ async fn issue(
                     .ok_or("the CA offers no dns-01 challenge")?;
                 let name = format!("_acme-challenge.{}", domain.name.trim_start_matches("*."));
                 let value = offered.key_authorization().dns_value();
-                let record = dns01::publish(dns, &name, &value)
+                published
+                    .create_record(dns, &name, &value)
                     .await
                     .map_err(|err| format!("TXT record {name} at {}: {err}", dns.provider))?;
-                published.records.push((dns.clone(), record));
-                println!(
+                info!(
                     "ACME => TXT record {name} created at {}, validating in {:?}",
                     dns.provider, dns.propagation_wait
                 );
@@ -1502,7 +1587,7 @@ async fn issue(
     let retries = RetryPolicy::new().timeout(Duration::from_secs(120));
     let status = order.poll_ready(&retries).await;
     published.withdraw_records().await;
-    drop(published);
+    *published = Published::default();
     let status = status.map_err(error)?;
     if status != OrderStatus::Ready {
         return Err(format!("order is {status:?} after validation").into());
@@ -1542,7 +1627,7 @@ impl ChallengeListener {
             port: socket.local_addr()?.port(),
             task: Mutex::new(Some(tokio::task::spawn(serve_challenges(socket)))),
         });
-        println!("ACME => Answering HTTP-01 challenges on {address}");
+        info!("ACME => Answering HTTP-01 challenges on {address}");
         *current = Arc::downgrade(&listener);
         Ok(listener)
     }
@@ -1637,9 +1722,9 @@ pub(crate) async fn reopen_challenge_port(released: Option<ReleasedListener>) {
         None => Ok(None),
     });
     match reopened.await {
-        Ok(Some(port)) => println!("ACME => Answering HTTP-01 challenges on port {port} again"),
+        Ok(Some(port)) => info!("ACME => Answering HTTP-01 challenges on port {port} again"),
         Ok(None) => {}
-        Err(err) => eprintln!("ACME => Cannot answer HTTP-01 challenges again: {err}"),
+        Err(err) => error!("ACME => Cannot answer HTTP-01 challenges again: {err}"),
     }
 }
 
@@ -1661,7 +1746,7 @@ async fn release(port: u16) -> Option<ReleasedListener> {
     task.abort();
     // Resolves once the task, and with it the socket, is dropped.
     let _ = task.await;
-    println!("ACME => Closed the challenge listener on port {port} for the new configuration");
+    info!("ACME => Closed the challenge listener on port {port} for the new configuration");
     Some(ReleasedListener(released))
 }
 
@@ -1687,7 +1772,7 @@ async fn serve_challenges(listener: TcpListener) {
             Ok((stream, _)) => stream,
             Err(err) => {
                 // Usually out of file descriptors; give it a moment.
-                eprintln!("ACME => Challenge listener accept failed: {err}");
+                error!("ACME => Challenge listener accept failed: {err}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }

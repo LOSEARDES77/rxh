@@ -352,3 +352,64 @@ async fn a_moved_log_file_is_opened_again() {
     fs::create_dir(&logs).expect("mkdir");
     reaches("/back").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_forgets_the_counters_of_removed_servers_only() {
+    let (admin, stays, goes, raw) = (
+        free_address(),
+        free_address(),
+        free_address(),
+        free_address(),
+    );
+    let echo = util::tcp_echo("e:").await;
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("rxh.toml");
+    let web = |name: &str, listen| {
+        format!("[[server]]\nname = \"{name}\"\nlisten = \"{listen}\"\nredirect = \"/x\"\n")
+    };
+    let kept = format!("[admin]\nlisten = \"{admin}\"\n{}", web("obs-stays", stays));
+    let removed = format!(
+        "{}[[server]]\nname = \"obs-goes-raw\"\nlisten = \"{raw}\"\nprotocol = \"tcp\"\n\
+         forward = \"{echo}\"\n",
+        web("obs-goes", goes)
+    );
+    let metrics = async || {
+        let (_, _, body) = util::get(admin, "/metrics").await;
+        String::from_utf8(body.to_vec()).expect("utf8")
+    };
+    let reload = async |config: &str| {
+        fs::write(&path, config).expect("write config");
+        let (status, body) = util::admin::send(admin, hyper::Method::POST, "/reload", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+
+    fs::write(&path, format!("{kept}{removed}")).expect("write config");
+    tokio::task::spawn(Daemon::new(&path).run());
+    util::eventually(async || TcpStream::connect(admin).await.is_ok()).await;
+    util::get(stays, "/").await;
+    util::get(goes, "/").await;
+    let mut stream = TcpStream::connect(raw).await.expect("connect");
+    stream.write_all(b"hi").await.expect("write");
+    let mut reply = [0; 4];
+    stream.read_exact(&mut reply).await.expect("read");
+    let text = metrics().await;
+    assert!(text.contains("server=\"obs-goes\"") && text.contains("server=\"obs-goes-raw\""));
+
+    reload(&kept).await;
+    util::eventually(async || !metrics().await.contains("server=\"obs-goes\"")).await;
+    // Its last connection is open: it is still one of the servers.
+    assert!(metrics().await.contains("server=\"obs-goes-raw\""));
+    drop(stream);
+    util::eventually(async || !metrics().await.contains("obs-goes")).await;
+    util::get(stays, "/").await;
+    let count = "rxh_http_request_duration_seconds_count";
+    let line = format!("{count}{{server=\"obs-stays\"}} 2\n");
+    util::eventually(async || metrics().await.contains(&line)).await;
+
+    // One that comes back starts at zero.
+    reload(&format!("{kept}{removed}")).await;
+    assert!(!metrics().await.contains("server=\"obs-goes\""));
+    util::get(goes, "/").await;
+    let line = format!("{count}{{server=\"obs-goes\"}} 1\n");
+    util::eventually(async || metrics().await.contains(&line)).await;
+}

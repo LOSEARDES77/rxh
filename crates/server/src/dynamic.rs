@@ -36,7 +36,7 @@ pub(crate) async fn run(group: Arc<Group>) {
     let resolvers = match resolvers {
         Ok(resolvers) => resolvers,
         Err(reason) => {
-            eprintln!(
+            error!(
                 "{} => dynamic upstreams disabled: {reason}",
                 group.pool.name()
             );
@@ -50,7 +50,7 @@ pub(crate) async fn run(group: Arc<Group>) {
         interval.tick().await;
         match lookup(&resolvers, &settings, &group.pool).await {
             Ok(backends) => group.pool.sync_dynamic(backends),
-            Err(reason) => eprintln!("{} => dns refresh failed: {reason}", group.pool.name()),
+            Err(reason) => error!("{} => dns refresh failed: {reason}", group.pool.name()),
         }
     }
 }

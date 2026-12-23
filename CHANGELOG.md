@@ -4,6 +4,8 @@
 
 ### Added
 
+- `rxh_cluster_refused_datagrams_total{reason}` counts the cluster datagrams an
+  instance refuses. A wrong `[cluster] secret` is also logged, once a minute at most.
 - `rxh cert renew NAME` and `POST /acme/{name}/renew` (administrators) order the
   certificate of a `tls = "auto"` host now, once, whatever its expiry and the wait
   after a failed order.
@@ -154,6 +156,14 @@
 
 ### Changed
 
+- With `[log] format = "json"` every line of the daemon is a JSON object with `ts`,
+  `level` and `msg`, not only requests. The events `started`, `reloaded`,
+  `reload_failed` and `stopped` no longer need `access = true`.
+- The packages install `/etc/rxh/rxh.toml` as `0640 root:rxh`, and an upgrade changes
+  a file that still has the old mode and owner. Add a user to the group `rxh` to let
+  them read it.
+- Routing many containers is much faster: 600 routes are planned in milliseconds
+  instead of seconds.
 - **`rxh service rm ADDRESS` no longer removes several virtual hosts at once**: it
   lists them and asks for `--name`, `--host` or `--all`. `remove_service` of
   `POST /config/edit` does the same.
@@ -295,6 +305,10 @@
 
 ### Fixed
 
+- The metrics of servers that a reload or a provider removes go away with their last
+  connection. Those of the other servers keep counting.
+- A daemon that stops during a DNS-01 order deletes its TXT record first, within
+  `grace_period`.
 - The number columns of `rxh status` line up with their headers.
 - An unknown key gets the closest valid one instead of the whole list, and a
   top-level key after a table is told to go before the first table.

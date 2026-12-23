@@ -171,12 +171,12 @@ mod linux {
     pub(crate) fn ready() {
         let mut received = locked(&RECEIVED);
         for (address, _) in received.sockets.drain(..) {
-            eprintln!("Main => Closing the handed over socket {address}, no listener uses it");
+            warn!("Main => Closing the handed over socket {address}, no listener uses it");
         }
         if let Some(pipe) = received.ready.take()
             && let Err(err) = std::fs::File::from(pipe).write_all(b"1")
         {
-            eprintln!("Main => Cannot tell the previous process to stop: {err}");
+            error!("Main => Cannot tell the previous process to stop: {err}");
         }
     }
 

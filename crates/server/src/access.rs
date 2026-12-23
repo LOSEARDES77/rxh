@@ -656,7 +656,7 @@ impl Store {
         match Access::load(&self.path) {
             Ok(access) => cache.access = access,
             Err(err) => {
-                eprintln!("Main => Users file not read, keeping the last good content: {err}")
+                error!("Main => Users file not read, keeping the last good content: {err}")
             }
         }
     }

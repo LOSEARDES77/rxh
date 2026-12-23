@@ -44,6 +44,9 @@ pub(crate) struct UdpSettings {
     /// Server name or listen address, for metrics and JSON lines.
     pub(crate) server: Arc<str>,
     pub(crate) logger: Arc<Logger>,
+
+    /// Every session has the settings: see `ConnectionContext`.
+    pub(crate) _counters: Arc<metrics::Held>,
 }
 
 /// A client and the address of this machine it sends to, known on wildcard
@@ -210,7 +213,7 @@ async fn receive_loop(
             Some(session) => session,
             None => {
                 if sessions.len() >= settings.max_sessions {
-                    eprintln!(
+                    warn!(
                         "{} => max UDP sessions reached, dropping datagram from {client}",
                         settings.log_name
                     );
@@ -218,7 +221,7 @@ async fn receive_loop(
                 }
                 let Some((selection, guard)) = pool.try_acquire(&SelectContext::l4(client.ip()))
                 else {
-                    eprintln!("{} => {client}: no upstreams available", settings.log_name);
+                    error!("{} => {client}: no upstreams available", settings.log_name);
                     continue;
                 };
                 let session = Arc::new(Session::new(selection.upstream));
@@ -239,7 +242,7 @@ async fn receive_loop(
         };
         match backend.send(datagram).await {
             Ok(sent) => session.sent(sent),
-            Err(err) => eprintln!(
+            Err(err) => error!(
                 "{} => {client}: send to backend failed: {err}",
                 settings.log_name
             ),
@@ -304,7 +307,7 @@ async fn run_session(
             }
         }
         Err(err) => {
-            eprintln!("{} => {client}: {err}", settings.log_name);
+            error!("{} => {client}: {err}", settings.log_name);
             return (key, session);
         }
     }
@@ -350,14 +353,14 @@ async fn reply_loop(
                     .bytes_received
                     .fetch_add(len as u64, Ordering::Relaxed);
                 if let Err(err) = packet_info::send(listener, &buffer[..len], client, local).await {
-                    eprintln!("UDP reply to {client} failed: {err}");
+                    warn!("UDP reply to {client} failed: {err}");
                 }
             }
             Ok(Err(err)) => {
                 // Usually ICMP port unreachable surfacing as ECONNREFUSED.
                 session.upstream.record_failure();
                 session.upstream.record_dial_error(&err);
-                eprintln!(
+                error!(
                     "UDP backend {} for {client} failed: {err}",
                     session.upstream.address()
                 );

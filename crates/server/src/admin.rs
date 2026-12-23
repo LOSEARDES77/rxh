@@ -576,7 +576,7 @@ pub(crate) async fn serve(listener: Listener, state: Arc<AdminState>) {
         if let Err(err) = &accepted {
             // Once for each run of failures: they repeat with every try.
             if !is_failing {
-                eprintln!("Admin => accept failed: {err}");
+                error!("Admin => accept failed: {err}");
             }
             tokio::time::sleep(ACCEPT_PAUSE).await;
         }
@@ -1591,7 +1591,7 @@ fn add_upstream(state: &AdminState, name: &str, body: UpstreamBody) -> Response<
         backup: body.backup,
     }) {
         Ok(()) => {
-            println!("Admin => added {} to {name}", body.address);
+            info!("Admin => added {} to {name}", body.address);
             json_response(StatusCode::CREATED, &group.pool.status())
         }
         Err(err @ PoolError::InvalidAddress(_)) => error(StatusCode::BAD_REQUEST, &err.to_string()),
@@ -1604,7 +1604,7 @@ fn set_state(state: &AdminState, name: &str, body: &StateBody) -> Response<Full<
         return error(StatusCode::NOT_FOUND, &format!("no pool named {name}"));
     };
     if group.pool.set_state(&body.address, body.state) {
-        println!("Admin => {} of {name} is now {}", body.address, body.state);
+        info!("Admin => {} of {name} is now {}", body.address, body.state);
         json_response(StatusCode::OK, &group.pool.status())
     } else {
         error(
@@ -1619,7 +1619,7 @@ fn remove_upstream(state: &AdminState, name: &str, address: &str) -> Response<Fu
         return error(StatusCode::NOT_FOUND, &format!("no pool named {name}"));
     };
     if group.pool.remove(address) {
-        println!("Admin => removed {address} from {name}");
+        info!("Admin => removed {address} from {name}");
         json_response(StatusCode::OK, &group.pool.status())
     } else {
         error(

@@ -772,7 +772,7 @@ impl Plan {
 pub(crate) fn log_ignored(ignored: &[String], known: &[String]) {
     for reason in ignored {
         if !known.contains(reason) {
-            eprintln!("{reason}");
+            warn!("{reason}");
         }
     }
 }
@@ -795,15 +795,13 @@ pub(crate) fn plan_checked(
     containers: &[Container],
     can_listen: impl Fn(SocketAddr) -> io::Result<()>,
 ) -> (Config, Plan) {
-    // Checked once each: many pools share the address of their provider.
-    let mut checked: BTreeMap<SocketAddr, Result<(), String>> = config
+    let checked: BTreeMap<SocketAddr, Result<(), String>> = config
         .servers
         .iter()
         .filter(|server| server.protocol != Protocol::Udp)
         .flat_map(|server| &server.listen)
         .map(|address| (*address, Ok(())))
         .collect();
-    let mut effective = config.clone();
     let mut plan = Plan::default();
 
     let mut sorted: Vec<&Container> = containers
@@ -897,49 +895,113 @@ pub(crate) fn plan_checked(
             .push(target.backend);
     }
 
-    let Plan {
-        routes,
-        members,
-        ignored,
-        blocked,
-    } = &mut plan;
-    routes.retain(|route| {
-        let mut candidate = effective.clone();
-        // Checked with the redirects that run with it.
-        let outcome = route.add_to(&mut candidate).and_then(|()| {
-            candidate
-                .with_https_redirects()
-                .validate()
-                .map_err(|err| err.to_string())
-        });
-        let outcome = outcome.and_then(|()| {
-            let added = candidate.servers.last().expect("add_to added a server");
-            for &address in &added.listen {
-                checked
-                    .entry(address)
-                    .or_insert_with(|| can_listen(address).map_err(|err| err.to_string()))
-                    .clone()
-                    .inspect_err(|_| *blocked = true)?;
-            }
-            Ok(())
-        });
-        match outcome {
-            Ok(()) => {
-                effective = candidate;
-                true
-            }
+    let mut additions = Additions {
+        effective: config.clone(),
+        checked,
+        can_listen,
+        routes: Vec::new(),
+        refused: Vec::new(),
+        blocked: false,
+    };
+    additions.add(&plan.routes);
+    for (route, reason) in &additions.refused {
+        plan.ignored.push(format!(
+            "{} => ignored pool {}: {reason}",
+            route.source.label(),
+            route.pool
+        ));
+        plan.members.remove(&route.pool);
+    }
+    plan.routes = additions.routes;
+    plan.blocked = additions.blocked;
+    (additions.effective.with_https_redirects(), plan)
+}
+
+/// Adds routes to a configuration that stays valid.
+struct Additions<F> {
+    effective: Config,
+    /// Outcome of `can_listen` for each address, asked once: many pools share
+    /// the address of their provider.
+    checked: BTreeMap<SocketAddr, Result<(), String>>,
+    can_listen: F,
+    /// Added to `effective`, in order.
+    routes: Vec<Route>,
+    /// Left out, with the reason.
+    refused: Vec<(Route, String)>,
+    /// See [`Plan::blocked`].
+    blocked: bool,
+}
+
+impl<F: Fn(SocketAddr) -> io::Result<()>> Additions<F> {
+    /// Adds each of `routes` that is valid with the ones before it. Every
+    /// attempt copies and validates the whole configuration, so all of them
+    /// are tried at once and halved only when that fails: what is valid with
+    /// more servers is valid with fewer.
+    // ponytail: two attempts for each route when most are invalid; validate
+    // only what a route adds if that shows up.
+    fn add(&mut self, routes: &[Route]) {
+        let mut candidate = match self.with(routes) {
+            Ok(candidate) => candidate,
             Err(reason) => {
-                ignored.push(format!(
-                    "{} => ignored pool {}: {reason}",
-                    route.source.label(),
-                    route.pool
-                ));
-                members.remove(&route.pool);
-                false
+                match routes {
+                    [] => {}
+                    [route] => self.refused.push((route.clone(), reason)),
+                    _ => {
+                        let (first, second) = routes.split_at(routes.len() / 2);
+                        self.add(first);
+                        self.add(second);
+                    }
+                }
+                return;
+            }
+        };
+        let mut index = self.effective.servers.len();
+        for route in routes {
+            match self.check_addresses(&candidate.servers[index].listen) {
+                Ok(()) => {
+                    self.routes.push(route.clone());
+                    index += 1;
+                }
+                Err(reason) => {
+                    self.refused.push((route.clone(), reason));
+                    self.blocked = true;
+                    candidate.servers.remove(index);
+                    candidate.upstreams.remove(&route.pool);
+                }
             }
         }
-    });
-    (effective.with_https_redirects(), plan)
+        self.effective = candidate;
+    }
+
+    /// The configuration with `routes`, if it is valid.
+    fn with(&self, routes: &[Route]) -> Result<Config, String> {
+        let mut candidate = self.effective.clone();
+        for route in routes {
+            route.add_to(&mut candidate)?;
+        }
+        // A server that takes the port of the redirects turns them off, and
+        // could hide that an earlier route is not valid with them.
+        let has_redirects = |config: &Config| config.http_port_blocker().is_none();
+        if routes.len() > 1 && has_redirects(&self.effective) != has_redirects(&candidate) {
+            return Err(String::from("tried one by one"));
+        }
+        // Checked with the redirects that run with it.
+        candidate
+            .with_https_redirects()
+            .validate()
+            .map_err(|err| err.to_string())?;
+        Ok(candidate)
+    }
+
+    fn check_addresses(&mut self, addresses: &[SocketAddr]) -> Result<(), String> {
+        for &address in addresses {
+            self.checked
+                .entry(address)
+                .or_insert_with(|| (self.can_listen)(address).map_err(|err| err.to_string()))
+                .clone()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -973,7 +1035,7 @@ pub(crate) async fn watch(settings: Docker, updates: Updates) {
             Ok(()) => return,
             Err(reason) => {
                 if reason != last_error {
-                    eprintln!("Docker => {endpoint}: {reason}, retrying every {RETRY:?}");
+                    warn!("Docker => {endpoint}: {reason}, retrying every {RETRY:?}");
                     last_error = reason;
                     if updates.send((Provider::Docker, None)).await.is_err() {
                         return;
@@ -1021,7 +1083,7 @@ async fn follow(
     loop {
         let body = list(endpoint, CONTAINERS, "container list").await?;
         let mut containers = parse_containers(&body, provider)?;
-        containers.retain(|container| !dead.contains(&container.id));
+        leave_out_dead(&mut containers, &mut dead);
         if updates
             .send((Provider::Docker, Some(containers)))
             .await
@@ -1046,6 +1108,14 @@ async fn follow(
             dead.remove(&event.actor.id);
         }
     }
+}
+
+/// Takes the `dead` off the list `containers`, and forgets the ones that are
+/// no longer on it: the engine has taken them off itself.
+fn leave_out_dead(containers: &mut Vec<Container>, dead: &mut BTreeSet<String>) {
+    let listed: BTreeSet<&String> = containers.iter().map(|container| &container.id).collect();
+    dead.retain(|id| listed.contains(id));
+    containers.retain(|container| !dead.contains(&container.id));
 }
 
 /// Body of the list at `path`, `what` naming it in errors.
@@ -1487,6 +1557,107 @@ mod tests {
             "{:?}",
             plan.ignored
         );
+    }
+
+    #[test]
+    fn dead_containers_are_remembered_only_while_listed() {
+        let listed = |names: &[&str]| -> Vec<Container> {
+            names
+                .iter()
+                .map(|name| container(name, "10.0.0.1", &[80], &[]))
+                .collect()
+        };
+        let mut dead = BTreeSet::from([String::from("id-a")]);
+
+        let mut containers = listed(&["a", "b"]);
+        leave_out_dead(&mut containers, &mut dead);
+        assert_eq!(containers, listed(&["b"]));
+        assert_eq!(dead.len(), 1, "still on the list of the engine");
+
+        let mut containers = listed(&["b"]);
+        leave_out_dead(&mut containers, &mut dead);
+        assert_eq!(containers, listed(&["b"]));
+        assert!(dead.is_empty());
+    }
+
+    /// Routes added all at once and one by one have the same outcome, with
+    /// invalid ones, taken addresses and one that turns the redirects off at
+    /// any place among them.
+    #[test]
+    fn routes_added_together_are_those_added_one_by_one() {
+        let base = "tls_listen = \"127.0.0.1:8443\"\n\
+             [acme]\nhttp_port = 8080\n\
+             [upstream.p5]\nbackends = [\"127.0.0.1:1\"]\n\
+             [[server]]\nname = \"docker-p9\"\nlisten = \"127.0.0.1:1\"\nforward = \"@p5\"\n";
+        // The redirect of `x.test` takes the limit of the first plain server,
+        // so no other one fits next to it, unless redirects are off.
+        let limited = format!(
+            "{base}[[server]]\nlisten = \"127.0.0.2:8080\"\nmax_connections_per_ip = 5\n\
+             forward = \"@p5\"\n\
+             [[server]]\nlisten = [\"127.0.0.2:8444\", \"127.0.0.1:8444\"]\nhost = \"x.test\"\n\
+             tls = \"auto\"\nforward = \"@p5\"\n"
+        );
+        let bases = [config(base), config(&limited)];
+        let kinds: [&[(&str, &str)]; 7] = [
+            &[("rxh.http.host", "a.test")],
+            &[("rxh.http.host", "b.test"), ("rxh.http.tls", "auto")],
+            &[("rxh.http.host", "10.0.0.1"), ("rxh.http.tls", "auto")],
+            &[("rxh.tcp.listen", "127.0.0.3:8080")],
+            &[("rxh.tcp.listen", "127.0.0.1:8080")],
+            &[("rxh.tcp.listen", ":5432")],
+            &[("rxh.tcp.listen", ":9")],
+        ];
+        let can_listen = |address: SocketAddr| {
+            if address.port() == 9 {
+                return Err(io::Error::from(io::ErrorKind::AddrInUse));
+            }
+            Ok(())
+        };
+        let mut seed: usize = 1;
+        for round in 0..200 {
+            let base = &bases[round % 2];
+            let routes: Vec<Route> = (0..12)
+                .map(|index| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let labels = kinds[(seed >> 33) % kinds.len()];
+                    let one = [container(&format!("c{index}"), "10.0.0.1", &[80], labels)];
+                    let target = one[0].target().expect("the labels are fine");
+                    Route {
+                        source: Provider::Docker,
+                        pool: format!("p{index}"),
+                        owner: None,
+                        policy: None,
+                        hosts: target.hosts,
+                        groups: Vec::new(),
+                        tcp_listen: target.tcp_listen,
+                        tls: target.tls,
+                        health: None,
+                    }
+                })
+                .collect();
+            let additions = || Additions {
+                effective: base.clone(),
+                checked: BTreeMap::new(),
+                can_listen,
+                routes: Vec::new(),
+                refused: Vec::new(),
+                blocked: false,
+            };
+            let (mut together, mut single) = (additions(), additions());
+            together.add(&routes);
+            for route in &routes {
+                single.add(std::slice::from_ref(route));
+            }
+            assert_eq!(together.routes, single.routes, "round {round}");
+            assert_eq!(together.refused, single.refused, "round {round}");
+            assert_eq!(together.blocked, single.blocked, "round {round}");
+            let json = |config: &Config| serde_json::to_value(config).unwrap();
+            assert_eq!(
+                json(&together.effective),
+                json(&single.effective),
+                "round {round}"
+            );
+        }
     }
 
     #[test]

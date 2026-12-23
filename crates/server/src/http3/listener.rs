@@ -161,7 +161,7 @@ impl Listener {
             }
         };
         if !drained {
-            eprintln!(
+            warn!(
                 "{} => Grace period over, closing {} HTTP/3 connections",
                 self.context.log.log_name,
                 *self.open.borrow()

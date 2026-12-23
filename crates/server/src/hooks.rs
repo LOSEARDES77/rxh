@@ -71,7 +71,7 @@ impl Hooks {
                 .await
                 .unwrap_or_else(|_| Err(format!("no exit within {HOOK_TIMEOUT:?}")))
         {
-            eprintln!("{} => health hook command failed: {err}", event.pool);
+            error!("{} => health hook command failed: {err}", event.pool);
         }
         if let Some(webhook) = &self.webhook
             && let Err(err) = webhook
@@ -81,7 +81,7 @@ impl Hooks {
                 )
                 .await
         {
-            eprintln!(
+            error!(
                 "{} => health hook webhook {} failed: {err}",
                 event.pool, webhook.uri
             );

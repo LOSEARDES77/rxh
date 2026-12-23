@@ -440,7 +440,7 @@ workflow, [`.github/workflows/release.yml`](../.github/workflows/release.yml)):
 | `rxh-0.3.0-x86_64-apple-darwin.tar.gz`, `rxh-0.3.0-aarch64-apple-darwin.tar.gz` | macOS binary |
 | `rxh_0.3.0_amd64.deb`, `rxh_0.3.0_arm64.deb` | Debian and Ubuntu |
 | `rxh-0.3.0-1.x86_64.rpm`, `rxh-0.3.0-1.aarch64.rpm` | Fedora, RHEL, openSUSE |
-| `PKGBUILD` | the `rxh-bin` AUR package |
+| `PKGBUILD`, `rxh-bin.install` | the `rxh-bin` AUR package |
 | `rxh.rb` | the Homebrew formula (macOS and Linux) |
 | `SHA256SUMS` | checksums of every file above it |
 
@@ -450,7 +450,13 @@ completions (`completions/`), the systemd units with `ExecStart=/usr/bin/rxh`
 The `.deb`, `.rpm` and AUR packages install them in the usual places:
 `/usr/bin/rxh`, `/etc/rxh/rxh.toml` (kept on upgrade when edited),
 `/usr/lib/systemd/system/rxh.service` and `rxh.socket`, man pages and
-completions. They do not enable or start the service. The default
+completions. They do not enable or start the service. The configuration can
+hold tokens, so it is installed as `0640 root:rxh`: root and the members of
+the group `rxh` read it, and a save of the daemon keeps that mode and owner.
+An upgrade changes a file that is still `0644 root:root`, as earlier versions
+installed it, and leaves any other mode or owner as it is. A unit of your own
+that runs the daemon as another user needs `Group=rxh` (or
+`SupplementaryGroups=rxh`) to read it. The default
 configuration has no `[[server]]`, so the daemon only runs the admin API on
 `127.0.0.1:2019` until servers are added.
 
@@ -467,7 +473,8 @@ The AUR package and the Homebrew tap are updated by the workflow for
 releases only (not pre-releases), and only when the repository has the
 `AUR_SSH_PRIVATE_KEY` secret, or the `HOMEBREW_TAP` variable
 (`owner/homebrew-rxh`) and the `HOMEBREW_TAP_TOKEN` secret; otherwise the
-`PKGBUILD` and `rxh.rb` of the release can be published by hand. To build the
+`PKGBUILD` (with its `rxh-bin.install`) and `rxh.rb` of the release can be
+published by hand. To build the
 same files locally, see the comments of [`dist/stage.sh`](../dist/stage.sh),
 [`dist/nfpm.yaml`](../dist/nfpm.yaml), [`dist/pkgbuild.sh`](../dist/pkgbuild.sh)
 and [`dist/homebrew.sh`](../dist/homebrew.sh).
@@ -2289,7 +2296,7 @@ curl -X PUT localhost:2019/pools/web/upstreams/state \
 
 | Key | Default | Description |
 |---|---|---|
-| `format` | `"text"` | `"text"` keeps one human readable line per request. `"json"` writes one JSON object per line. |
+| `format` | `"text"` | `"text"` keeps one human readable line per request. `"json"` writes one JSON object per line, for requests and for the messages of the daemon. |
 | `output` | `"stdout"` | `"stdout"`, `"stderr"` or a file path (created if missing, always appended to). Only access lines go here; startup and error messages stay on stdout and stderr. |
 | `access` | `true` | `false` disables access lines. |
 | `status` | `[]` | HTTP statuses whose lines are always written: codes (`404`) or classes (`"5xx"`). |
@@ -2354,14 +2361,20 @@ backends busy for nobody. `tcp` servers do pass a half-closed connection on.
 {"ts":"2025-01-01T12:00:00.123Z","server":"web","remote":"203.0.113.5:51000","client_ip":"203.0.113.5","method":"GET","uri":"/api/users","proto":"HTTP/1.1","status":200,"duration_ms":3.4,"upstream":"10.0.0.1:8080","upstream_latency_ms":3.1,"bytes_sent":512,"cut":false,"trace_id":null,"request_id":"f10cc687ec03d102"}
 ```
 
-With `format = "json"` and `access = true` the daemon also tells its life as
-JSON lines with `ts`, `level`, `event` and `msg`, next to the text messages
-and, like them, on stdout (`info`) or stderr (`error`) whatever `output`
-says. `event` is `started`, `reloaded` (any new configuration running, also
-from the admin API or Docker), `reload_failed` or `stopped`:
+With `format = "json"` every other line of the daemon is a JSON object too,
+whatever `access` says, with `ts`, `level` and `msg`, the text that
+`format = "text"` writes. `level` is `info` (on stdout), `warn` for what was
+refused, given up or left out, often because of a client (on stderr), or
+`error` for what failed (on stderr): a dial, a health check, a reload. A
+reload changes the format of the lines that follow. Lines about the life of
+the daemon have an `event` as well: `started`, `reloaded` (any new
+configuration running, also from the admin API or Docker), `reload_failed` or
+`stopped`. Only what is written before the configuration is read, like an
+error in the file at the start, and a crash of rxh itself are plain text:
 
 ```json
 {"ts":"2025-01-01T12:00:00.123Z","level":"error","event":"reload_failed","msg":"server[0]: unknown upstream group @api"}
+{"ts":"2025-01-01T12:00:03.456Z","level":"error","msg":"api => dial 10.0.0.1:8080 failed: Connection refused (os error 111)"}
 ```
 
 ### Rotating the log file
@@ -2401,7 +2414,11 @@ be opened again: use `copytruncate` for that file.
 ### Metrics
 
 `GET /metrics` on the admin API returns Prometheus text format 0.0.4.
-Counters survive reloads; upstream series are read from the live pools.
+Counters survive reloads; upstream series are read from the live pools. The
+series of a server that a reload or a provider (`[docker]`, the catalogs)
+removes go away once its last connection ends, so short-lived containers do
+not add up. A server that comes back after that starts at zero, like after a
+restart, which `rate()` and `increase()` handle.
 
 | Metric | Labels | Type |
 |---|---|---|
@@ -2419,6 +2436,7 @@ Counters survive reloads; upstream series are read from the live pools.
 | `rxh_upstream_response_seconds_total` | `pool`, `upstream` | counter, time to the response headers summed over the responses |
 | `rxh_upstream_active_requests` | `pool`, `upstream` | gauge |
 | `rxh_upstream_healthy` | `pool`, `upstream` | gauge, 1 or 0 |
+| `rxh_cluster_refused_datagrams_total` | `reason` | counter, only with `[cluster]`: datagrams ignored because they are signed with another `secret` (or not at all), are too old or too new (`time`), were seen before (`replay`), or are `malformed` |
 
 `server` is the server name, or its listen address when unnamed (requests that
 match no route use the listener name).
@@ -2644,6 +2662,10 @@ With `challenge = "dns-01"` the CA looks up a TXT record at
 `_acme-challenge.NAME`. rxh creates it through the API of the DNS provider
 in `[acme.dns]`, waits `propagation_wait`, asks the CA to validate and
 deletes the record afterwards (also when the order fails or times out).
+A reload lets the order go on. When the daemon stops or is upgraded, the
+order ends and its record is deleted first, within `grace_period` (10 seconds
+without one; the log says if that was not enough), and the next process
+orders again.
 Nothing has to be reachable from the internet, and it is the only challenge
 that certifies wildcards:
 
@@ -3111,7 +3133,10 @@ same backend.
 
 Messages are UDP datagrams of at most 1200 bytes, signed with HMAC-SHA256 of
 `secret`; altered ones, replays and ones more than 30 seconds away from the
-receiver's clock are dropped, so the clocks must be roughly in sync (NTP). The
+receiver's clock are dropped, so the clocks must be roughly in sync (NTP).
+They count in `rxh_cluster_refused_datagrams_total` by reason, and a datagram
+signed with another `secret` is logged with its sender, once a minute at most
+for the peers and once for all other addresses. The
 content is not encrypted: it names pools, backend addresses and rate limits,
 but clients only appear as hashes keyed with `secret`, never as IP addresses
 or header values. Keep the port on a private network (in Swarm, an overlay

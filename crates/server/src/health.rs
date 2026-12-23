@@ -82,11 +82,11 @@ pub(crate) async fn run(group: Arc<Group>) {
         let change = upstream.record_check(result.is_ok(), settings.passes, settings.fails);
         let (kind, reason) = match (change, result) {
             (Some(true), _) => {
-                println!("{} => {} is healthy", group.pool.name(), upstream.address());
+                info!("{} => {} is healthy", group.pool.name(), upstream.address());
                 ("healthy", None)
             }
             (Some(false), Err(reason)) => {
-                eprintln!(
+                error!(
                     "{} => {} is unhealthy: {reason}",
                     group.pool.name(),
                     upstream.address()

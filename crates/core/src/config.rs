@@ -868,7 +868,8 @@ impl Config {
 
     /// Label of the first server on `[acme] http_port` that is not a plain
     /// `http` server, which keeps HTTP to HTTPS redirects off that port.
-    fn http_port_blocker(&self) -> Option<String> {
+    #[must_use]
+    pub fn http_port_blocker(&self) -> Option<String> {
         let port = self.acme.http_port;
         self.servers
             .iter()

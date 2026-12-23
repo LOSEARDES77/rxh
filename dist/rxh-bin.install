@@ -1,0 +1,19 @@
+# Install script of the rxh-bin AUR package (dist/pkgbuild.sh), which does
+# what dist/postinstall.sh does for the .deb and .rpm packages.
+
+post_install() {
+    # pacman runs systemd-sysusers by itself, but only after this.
+    systemd-sysusers /usr/lib/sysusers.d/rxh.conf
+
+    local config=/etc/rxh/rxh.toml
+    case $(stat -c '%a %U:%G' "$config" 2>/dev/null) in
+    '644 root:root' | '640 root:root')
+        chgrp rxh "$config"
+        chmod 0640 "$config"
+        ;;
+    esac
+}
+
+post_upgrade() {
+    post_install
+}

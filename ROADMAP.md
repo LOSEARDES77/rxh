@@ -190,6 +190,8 @@ goal of this milestone is to close most of that gap and to keep it closed.
 - [x] Manual certificate renewal (`rxh cert renew`), the `unchecked` state and
       last connection error of backends, repair of a broken configuration file
       from the dashboard.
+- [x] JSON for every line of the daemon, metrics without series of removed
+      servers.
 
 ## 1.0: stable
 

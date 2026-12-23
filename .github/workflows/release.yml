@@ -7,6 +7,7 @@ name: Release
 #   rxh_VERSION_ARCH.deb        dist/nfpm.yaml
 #   rxh-VERSION-1.ARCH.rpm      dist/nfpm.yaml
 #   PKGBUILD                    `rxh-bin` AUR package (dist/pkgbuild.sh)
+#   rxh-bin.install             install script of that package
 #   rxh.rb                      Homebrew formula (dist/homebrew.sh)
 #   SHA256SUMS
 #
@@ -111,6 +112,7 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           (cd packages && sha256sum * > SHA256SUMS)
           sh dist/pkgbuild.sh "$version" packages/SHA256SUMS > packages/PKGBUILD
+          cp dist/rxh-bin.install packages/
           sh dist/homebrew.sh "$version" packages/SHA256SUMS > packages/rxh.rb
       - name: Publish the release
         id: publish
@@ -130,6 +132,7 @@ jobs:
           name: recipes
           path: |
             packages/PKGBUILD
+            packages/rxh-bin.install
             packages/rxh.rb
           retention-days: 1
 
@@ -148,6 +151,7 @@ jobs:
         with:
           pkgname: rxh-bin
           pkgbuild: ./PKGBUILD
+          assets: ./rxh-bin.install
           commit_username: ${{ github.actor }}
           commit_email: ${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

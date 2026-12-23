@@ -18,6 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -50,6 +51,10 @@ const MAX_AGE: Duration = Duration::from_secs(30);
 /// forgotten.
 const MAX_SENDERS: usize = 1024;
 
+/// Shortest time between two log lines about datagrams with another secret,
+/// for the senders that are peers and for all others.
+const REFUSED_INTERVAL: Duration = Duration::from_secs(60);
+
 /// State shared with the instances of a cluster.
 pub(crate) struct Cluster {
     settings: config::Cluster,
@@ -68,6 +73,61 @@ pub(crate) struct Cluster {
 
     /// Pools of the running generation and of the ones still draining.
     registries: Mutex<Vec<Weak<Registry>>>,
+
+    /// Datagrams refused so far, by [`Refusal`].
+    refused: [AtomicU64; Refusal::ALL.len()],
+}
+
+/// Why a datagram was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// Not signed with the secret of this instance.
+    Secret,
+    /// Signed, but not a message this version reads.
+    Malformed,
+    /// Older or newer than [`MAX_AGE`].
+    Time,
+    /// Seen before, or from one sender too many.
+    Replay,
+}
+
+impl Refusal {
+    const ALL: [Self; 4] = [Self::Secret, Self::Malformed, Self::Time, Self::Replay];
+
+    /// Value of the `reason` label.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Secret => "secret",
+            Self::Malformed => "malformed",
+            Self::Time => "time",
+            Self::Replay => "replay",
+        }
+    }
+}
+
+/// When a refused secret was logged last. Anyone can send datagrams, from
+/// any address: two times are kept, not one for each sender, and strangers
+/// do not use up the line of a peer.
+#[derive(Default)]
+struct SecretWarnings {
+    peer: Option<Instant>,
+    stranger: Option<Instant>,
+}
+
+impl SecretWarnings {
+    /// Whether to log a datagram that arrives at `now`.
+    fn admit(&mut self, is_peer: bool, now: Instant) -> bool {
+        let last = if is_peer {
+            &mut self.peer
+        } else {
+            &mut self.stranger
+        };
+        let due = last.is_none_or(|last| now.duration_since(last) >= REFUSED_INTERVAL);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
 }
 
 impl fmt::Debug for Cluster {
@@ -158,7 +218,16 @@ impl Cluster {
             node: u64::from_le_bytes(node),
             limiters: Mutex::default(),
             registries: Mutex::default(),
+            refused: Default::default(),
         }
+    }
+
+    /// Datagrams refused so far for each reason.
+    pub(crate) fn refused(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        Refusal::ALL
+            .into_iter()
+            .zip(&self.refused)
+            .map(|(reason, count)| (reason.label(), count.load(Ordering::Relaxed)))
     }
 
     /// The `[cluster]` table this cluster runs with.
@@ -201,6 +270,7 @@ impl Cluster {
         let mut seq = 0;
         let mut peers = BTreeSet::new();
         let mut problems = Vec::new();
+        let mut warnings = SecretWarnings::default();
         loop {
             tokio::select! {
                 _ = ticks.tick() => {
@@ -208,12 +278,12 @@ impl Cluster {
                     if resolved != peers {
                         let list: Vec<String> =
                             resolved.iter().map(SocketAddr::to_string).collect();
-                        println!("Cluster => {} peer addresses: {}", list.len(), list.join(", "));
+                        info!("Cluster => {} peer addresses: {}", list.len(), list.join(", "));
                         peers = resolved;
                     }
                     if failed != problems {
                         for problem in &failed {
-                            eprintln!("Cluster => peer {problem}");
+                            error!("Cluster => peer {problem}");
                         }
                         problems = failed;
                     }
@@ -230,11 +300,26 @@ impl Cluster {
                     }
                 }
                 received = socket.recv_from(&mut buffer) => {
-                    let Ok((length, _)) = received else {
+                    let Ok((length, sender)) = received else {
                         continue;
                     };
-                    if let Some(message) = self.open(&buffer[..length], unix_time(), &mut seen) {
-                        self.apply(message.items);
+                    let refusal = match self.open(&buffer[..length], unix_time(), &mut seen) {
+                        Ok(Some(message)) => {
+                            self.apply(message.items);
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(refusal) => refusal,
+                    };
+                    self.refused[refusal as usize].fetch_add(1, Ordering::Relaxed);
+                    let is_peer = peers.contains(&sender);
+                    if refusal == Refusal::Secret && warnings.admit(is_peer, Instant::now()) {
+                        let who = if is_peer { "peer " } else { "" };
+                        warn!(
+                            "Cluster => ignoring datagrams of {who}{sender}: not signed with the \
+                             `secret` of this instance (logged once a minute at most, counted in \
+                             rxh_cluster_refused_datagrams_total)"
+                        );
                     }
                 }
             }
@@ -341,19 +426,27 @@ impl Cluster {
         registries.iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// The message of `datagram`, if it is signed with `secret`, comes from
-    /// another process, is recent and was not seen before. `now` is the Unix
-    /// time in seconds.
-    fn open(&self, datagram: &[u8], now: u64, seen: &mut Seen) -> Option<Message> {
-        let (tag, body) = datagram.split_at_checked(TAG_LENGTH)?;
+    /// The message of `datagram`, if it is signed with `secret`, is recent
+    /// and was not seen before; `None` if this process sent it. `now` is the
+    /// Unix time in seconds.
+    fn open(&self, datagram: &[u8], now: u64, seen: &mut Seen) -> Result<Option<Message>, Refusal> {
+        let (tag, body) = datagram
+            .split_at_checked(TAG_LENGTH)
+            .ok_or(Refusal::Secret)?;
         let mut mac = self.mac.clone();
         mac.update(body);
-        mac.verify_slice(tag).ok()?;
-        let message: Message = serde_json::from_slice(body).ok()?;
-        if message.node == self.node || message.time.abs_diff(now) > MAX_AGE.as_secs() {
-            return None;
+        mac.verify_slice(tag).map_err(|_| Refusal::Secret)?;
+        let message: Message = serde_json::from_slice(body).map_err(|_| Refusal::Malformed)?;
+        if message.node == self.node {
+            return Ok(None);
         }
-        seen.admit(message.node, message.seq).then_some(message)
+        if message.time.abs_diff(now) > MAX_AGE.as_secs() {
+            return Err(Refusal::Time);
+        }
+        if !seen.admit(message.node, message.seq) {
+            return Err(Refusal::Replay);
+        }
+        Ok(Some(message))
     }
 }
 
@@ -504,37 +597,55 @@ mod tests {
 
         assert_eq!(
             b.open(&datagram, now, &mut seen),
-            Some(message(a.node, 1, now))
+            Ok(Some(message(a.node, 1, now)))
         );
-        assert_eq!(b.open(&datagram, now, &mut seen), None, "a replay");
+        let refused = |reason| Err::<Option<Message>, _>(reason);
+        assert_eq!(
+            b.open(&datagram, now, &mut seen),
+            refused(Refusal::Replay),
+            "a replay"
+        );
         let older = seal(&a.mac, &message(a.node, 1, now));
         assert_eq!(
             b.open(&older, now, &mut seen),
-            None,
+            refused(Refusal::Replay),
             "a sequence already seen"
         );
         let next = seal(&a.mac, &message(a.node, 2, now + 30));
-        assert!(
-            b.open(&next, now, &mut seen).is_some(),
-            "30s of skew is fine"
-        );
+        assert!(b.open(&next, now, &mut seen).is_ok(), "30s of skew is fine");
 
         let stale = seal(&a.mac, &message(a.node, 3, now - 31));
-        assert_eq!(b.open(&stale, now, &mut seen), None, "too old");
+        assert_eq!(
+            b.open(&stale, now, &mut seen),
+            refused(Refusal::Time),
+            "too old"
+        );
         let future = seal(&a.mac, &message(a.node, 4, now + 31));
-        assert_eq!(b.open(&future, now, &mut seen), None, "too new");
+        assert_eq!(
+            b.open(&future, now, &mut seen),
+            refused(Refusal::Time),
+            "too new"
+        );
 
         let own = seal(&b.mac, &message(b.node, 1, now));
-        assert_eq!(b.open(&own, now, &mut seen), None, "its own datagram");
+        assert_eq!(b.open(&own, now, &mut seen), Ok(None), "its own datagram");
 
         let other = cluster("another secret!!");
         let forged = seal(&other.mac, &message(a.node, 10, now));
-        assert_eq!(b.open(&forged, now, &mut seen), None, "another secret");
+        assert_eq!(
+            b.open(&forged, now, &mut seen),
+            refused(Refusal::Secret),
+            "another secret"
+        );
 
         let mut altered = seal(&a.mac, &message(a.node, 11, now));
         let last = altered.len() - 3;
         altered[last] ^= 1;
-        assert_eq!(b.open(&altered, now, &mut seen), None, "altered body");
+        assert_eq!(
+            b.open(&altered, now, &mut seen),
+            refused(Refusal::Secret),
+            "altered body"
+        );
 
         let mut garbage = a.mac.clone();
         garbage.update(b"not json");
@@ -542,10 +653,28 @@ mod tests {
         signed.extend(b"not json");
         assert_eq!(
             b.open(&signed, now, &mut seen),
-            None,
+            refused(Refusal::Malformed),
             "signed, not a message"
         );
-        assert_eq!(b.open(&[0; 10], now, &mut seen), None, "shorter than a tag");
+        assert_eq!(
+            b.open(&[0; 10], now, &mut seen),
+            refused(Refusal::Secret),
+            "shorter than a tag"
+        );
+    }
+
+    #[test]
+    fn a_wrong_secret_is_logged_once_a_minute_for_peers_and_for_strangers() {
+        let mut warnings = SecretWarnings::default();
+        let start = Instant::now();
+        assert!(warnings.admit(/* is_peer= */ false, start));
+        for second in 0..60 {
+            let now = start + Duration::from_secs(second);
+            assert!(!warnings.admit(/* is_peer= */ false, now));
+            // The flood of strangers does not hide a peer.
+            assert_eq!(warnings.admit(/* is_peer= */ true, now), second == 0);
+        }
+        assert!(warnings.admit(/* is_peer= */ false, start + REFUSED_INTERVAL));
     }
 
     #[test]

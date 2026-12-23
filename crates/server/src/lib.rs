@@ -5,6 +5,12 @@
 //! [`rxh_core`]. This crate puts them on the network with [`tokio`] and
 //! [`hyper`].
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+// First, for its macros `info!`, `warn!` and `error!`.
+#[macro_use]
+mod log;
+
 pub mod access;
 mod acme;
 mod admin;
@@ -39,7 +45,6 @@ mod idle;
 mod include;
 mod kubernetes;
 mod l4match;
-mod log;
 mod master;
 mod metrics;
 mod ocsp;
@@ -69,6 +74,7 @@ pub use admin::{Audience, ROUTES as ADMIN_ROUTES};
 pub use daemon::{Daemon, config_files, load_config};
 pub use error::Error;
 pub use include::covers as include_covers;
+pub use log::{LogLevel, log_line, use_log_format};
 pub use master::{Master, ServerInfo};
 pub use registry::{Group, Registry};
 pub use rxh_core::{VERSION, config, pool};

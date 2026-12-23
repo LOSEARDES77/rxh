@@ -1180,3 +1180,145 @@ async fn pebble_issues(challenge: &str, address: SocketAddr) {
     }
     daemon.abort();
 }
+
+/// Stops `daemon` through the admin API and waits until it has ended.
+async fn stop(site: &Site, daemon: tokio::task::JoinHandle<Result<(), rxh_server::Error>>) {
+    util::admin::send(site.admin, hyper::Method::POST, "/stop", "").await;
+    let ended = tokio::time::timeout(Duration::from_secs(20), daemon).await;
+    let outcome = ended.expect("the daemon stops").expect("no panic");
+    outcome.expect("a clean stop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dns_01_record_is_deleted_before_the_daemon_ends_and_outlives_a_reload() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let dns = rxh_test_util::DnsServer::spawn("127.0.0.1:0", "stop.test").await;
+    let acme = format!(
+        "challenge = \"dns-01\"\n[acme.dns]\nprovider = \"rfc2136\"\nserver = \"{}\"\n\
+         propagation_wait = \"5m\"\n",
+        dns.address()
+    );
+    let site = Site::new(ca, &root, &["a.stop.test", "b.stop.test"], &acme);
+    let daemon = site.start().await;
+    let record = "_acme-challenge.a.stop.test";
+    util::eventually(async || !dns.txt(record).is_empty()).await;
+
+    // The order goes on after a reload, so its record stays.
+    assert_eq!(site.reload().await, StatusCode::OK);
+    assert_eq!(dns.txt(record).len(), 1);
+
+    stop(&site, daemon).await;
+    assert!(dns.txt(record).is_empty(), "deleted before the end");
+    assert_eq!(log.order_count(), 1, "the next name is not ordered");
+    // It did not fail: the next process orders again at once.
+    let failure = site.ca_dir(ca).join("a.stop.test/failed.json");
+    assert!(!failure.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dns_01_record_of_a_renewal_asked_for_is_deleted_on_stop_too() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(log).await;
+    let dns = rxh_test_util::DnsServer::spawn("127.0.0.1:0", "stop.test").await;
+    let acme = format!(
+        "challenge = \"dns-01\"\n[acme.dns]\nprovider = \"rfc2136\"\nserver = \"{}\"\n\
+         propagation_wait = \"5m\"\n",
+        dns.address()
+    );
+    let site = Site::new(ca, &root, &["c.stop.test"], &acme);
+    // A failure to wait for, so that only the renewal orders.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let failure = json!({
+        "ca": format!("https://{ca}/directory"),
+        "count": 1,
+        "retry_at": now.unwrap().as_secs() + 3000,
+        "error": "refused before",
+    });
+    let stored = site.ca_dir(ca).join("c.stop.test");
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join("failed.json"), failure.to_string()).unwrap();
+    let daemon = site.start().await;
+
+    let path = "/acme/c.stop.test/renew";
+    let (status, json) = util::admin::send(site.admin, hyper::Method::POST, path, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    let record = "_acme-challenge.c.stop.test";
+    util::eventually(async || !dns.txt(record).is_empty()).await;
+    stop(&site, daemon).await;
+    assert!(dns.txt(record).is_empty(), "deleted before the end");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dns_01_record_being_created_when_the_daemon_stops_is_deleted() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    // A Cloudflare API that takes a second to create a record.
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&calls);
+    let api = util::backend_with(move |request| {
+        let call = format!("{} {}", request.method(), request.uri().path());
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.lock().unwrap().push(call.clone());
+            if call.starts_with("POST") {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let answer = "{\"success\":true,\"result\":{\"id\":\"r1\"}}";
+            hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(answer)))
+        }
+    })
+    .await;
+    let acme = format!(
+        "challenge = \"dns-01\"\n[acme.dns]\nprovider = \"cloudflare\"\napi_token = \"t\"\n\
+         zone_id = \"z1\"\napi_url = \"http://{api}\"\n"
+    );
+    let site = Site::new(ca, &root, &["slow.test"], &acme);
+    let daemon = site.start().await;
+    util::eventually(async || !calls.lock().unwrap().is_empty()).await;
+
+    stop(&site, daemon).await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "POST /zones/z1/dns_records",
+            "DELETE /zones/z1/dns_records/r1"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dns_provider_that_hangs_does_not_hold_the_stop_past_grace_period() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let api = util::backend_with(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        std::future::pending()
+    })
+    .await;
+    let acme = format!(
+        "challenge = \"dns-01\"\n[acme.dns]\nprovider = \"cloudflare\"\napi_token = \"t\"\n\
+         zone_id = \"z1\"\napi_url = \"http://{api}\"\n"
+    );
+    let site = Site::new(ca, &root, &["hangs.test"], &acme);
+    let config = format!("grace_period = \"1s\"\n{}", site.config);
+    std::fs::write(site.dir.path().join("rxh.toml"), config).unwrap();
+    let daemon = site.start().await;
+    util::eventually(async || calls.load(Ordering::SeqCst) == 1).await;
+    // The requests of the provider have a limit of a minute.
+    stop(&site, daemon).await;
+}

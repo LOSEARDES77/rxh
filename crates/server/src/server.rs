@@ -7,7 +7,7 @@
 //! connections finish (up to `grace_period`) and reports progress through
 //! [`State`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -161,6 +161,9 @@ pub(crate) struct ConnectionContext {
     limit_logged: Mutex<Option<Instant>>,
     /// The HTTP/3 listener of the same server, to ask for `Alt-Svc`.
     http3: OnceLock<Weak<http3::Listener>>,
+    /// Every connection has the context, so the counters of a removed server
+    /// last until its last connection ends.
+    _counters: metrics::Held,
 }
 
 impl ConnectionContext {
@@ -226,7 +229,7 @@ impl ConnectionContext {
             Handler::Http { .. } => "idle connections are closed for new clients",
             Handler::Tcp { .. } => "new clients wait until a connection ends",
         };
-        println!(
+        info!(
             "{} => Reached max connections: {max_connections}, {next}",
             self.log.log_name
         );
@@ -415,6 +418,14 @@ impl Server {
         let log_name: Arc<str> = site_log_name(name.as_deref()).into();
         let label: Arc<str> = name.clone().unwrap_or_else(|| address.to_string()).into();
         let logger = Arc::new(Logger::new(&config.log)?);
+        // The names requests and connections are counted under: that of their
+        // server, or of the listener for those of no route.
+        let mut counted: BTreeSet<String> = servers
+            .iter()
+            .map(|server| server.name.clone().unwrap_or_else(|| address.to_string()))
+            .collect();
+        counted.extend([log_name.to_string(), label.to_string()]);
+        let counters = metrics::global().hold(counted);
 
         let max_connections = server
             .max_connections
@@ -445,6 +456,7 @@ impl Server {
                     log_name: Arc::clone(&log_name),
                     server: Arc::clone(&label),
                     logger: Arc::clone(&logger),
+                    _counters: Arc::new(counters),
                 };
                 (Socket::Udp(socket, settings), None, None)
             }
@@ -559,6 +571,7 @@ impl Server {
                     connections: idle::Connections::default(),
                     limit_logged: Mutex::new(None),
                     http3: OnceLock::new(),
+                    _counters: counters,
                 };
                 let context = Arc::new(context);
                 // A `udp` server on the same port turns HTTP/3 off there.
@@ -755,7 +768,7 @@ impl Server {
 
         state.send_replace(State::Listening);
         if announce {
-            println!("{log_name} => Listening ({})", self.protocol);
+            info!("{log_name} => Listening ({})", self.protocol);
         }
 
         let (socket, settings) = match socket {
@@ -769,7 +782,7 @@ impl Server {
                     () = accept_loop(&listener, &state, &permits, max_connections, &mut connections, &context, &stop_receiver) => {}
                     () = shutdown => {
                         if announce {
-                            println!("{log_name} => Received shutdown signal");
+                            info!("{log_name} => Received shutdown signal");
                         }
                     }
                 }
@@ -783,7 +796,7 @@ impl Server {
                 let quic_pending = http3.as_ref().map_or(0, |http3| http3.open_connections());
                 let pending = connections.len() + quic_pending;
                 if pending > 0 {
-                    println!("{log_name} => Can't shutdown yet, {pending} pending connections");
+                    info!("{log_name} => Can't shutdown yet, {pending} pending connections");
                     state.send_replace(State::ShuttingDown(ShutdownState::PendingConnections(
                         pending,
                     )));
@@ -801,7 +814,7 @@ impl Server {
                         }
                     };
                     if !drained {
-                        eprintln!(
+                        warn!(
                             "{log_name} => Grace period over, closing {} connections",
                             connections.len()
                         );
@@ -818,7 +831,7 @@ impl Server {
 
                 state.send_replace(State::ShuttingDown(ShutdownState::Done));
                 if announce {
-                    println!("{log_name} => Shutdown complete");
+                    info!("{log_name} => Shutdown complete");
                 }
                 return Ok(());
             }
@@ -827,17 +840,17 @@ impl Server {
         let shutdown_log_name = Arc::clone(&log_name);
         let shutdown = async move {
             shutdown.await;
-            println!("{shutdown_log_name} => Received shutdown signal");
+            info!("{shutdown_log_name} => Received shutdown signal");
             // Before the socket: the duplicate it stands for keeps the port
             // open.
             drop(lease);
         };
         if let Err(err) = udp::serve(socket, settings, shutdown).await {
-            eprintln!("{log_name} => UDP socket failed: {err}");
+            error!("{log_name} => UDP socket failed: {err}");
         }
 
         state.send_replace(State::ShuttingDown(ShutdownState::Done));
-        println!("{log_name} => Shutdown complete");
+        info!("{log_name} => Shutdown complete");
         Ok(())
     }
 }
@@ -987,7 +1000,7 @@ async fn accept_loop(
             let waiting = || descriptors::has_waiting_client(listener);
             drop(context.free_place(permits, waiting).await);
             if logged {
-                println!("{} => Accepting connections again", context.log.log_name);
+                info!("{} => Accepting connections again", context.log.log_name);
             }
             state.send_replace(State::Listening);
         }
@@ -996,7 +1009,7 @@ async fn accept_loop(
             Ok(accepted) => accepted,
             Err(err) => {
                 // Usually EMFILE or ECONNABORTED: back off instead of dying.
-                eprintln!("{} => accept failed: {err}", context.log.log_name);
+                error!("{} => accept failed: {err}", context.log.log_name);
                 if descriptors::ran_out(&err) {
                     context.close_idle();
                 }
@@ -1073,7 +1086,7 @@ async fn serve_client(
     if context.proxy_protocol_in {
         let trusted = &context.trusted_proxies;
         if !trusted.is_empty() && !trusted.iter().any(|range| range.contains(peer.ip())) {
-            eprintln!("{log_name} => {peer}: PROXY header from an untrusted peer, closing");
+            warn!("{log_name} => {peer}: PROXY header from an untrusted peer, closing");
             return;
         }
         match proxy_protocol::read(&mut stream, &mut buffer, context.match_timeout).await {
@@ -1084,17 +1097,17 @@ async fn serve_client(
                 local = header.destination.unwrap_or(local);
             }
             Err(err) => {
-                eprintln!("{log_name} => {peer}: invalid PROXY header: {err}");
+                warn!("{log_name} => {peer}: invalid PROXY header: {err}");
                 return;
             }
         }
     }
     if !net::permitted(peer.ip(), &context.ip_allow, &context.ip_deny) {
-        eprintln!("{log_name} => {peer}: rejected by ip_allow or ip_deny, closing");
+        warn!("{log_name} => {peer}: rejected by ip_allow or ip_deny, closing");
         return;
     }
     if !context.countries.permits(peer.ip()) {
-        eprintln!("{log_name} => {peer}: rejected by country_allow or country_deny, closing");
+        warn!("{log_name} => {peer}: rejected by country_allow or country_deny, closing");
         return;
     }
     // Closed without a log line: a client over its limit could flood it.
@@ -1121,7 +1134,7 @@ async fn serve_client(
                 let mut first = [0_u8; 1];
                 match tokio::time::timeout_at(handshake_deadline, stream.peek(&mut first)).await {
                     Err(_) => {
-                        eprintln!("{log_name} => TLS handshake with {peer} timed out");
+                        warn!("{log_name} => TLS handshake with {peer} timed out");
                         return;
                     }
                     Ok(Ok(1)) => first[0],
@@ -1132,7 +1145,7 @@ async fn serve_client(
         // A TLS record starts with a byte below 0x20, an HTTP method with a
         // letter.
         if first.is_ascii_uppercase() {
-            eprintln!("{log_name} => {peer}: plain HTTP on a TLS listener, answering 400");
+            warn!("{log_name} => {peer}: plain HTTP on a TLS listener, answering 400");
             reject_plain_http(stream).await;
             return;
         }
@@ -1146,7 +1159,7 @@ async fn serve_client(
     match &context.tls {
         Some(acceptor) => {
             match tokio::time::timeout_at(handshake_deadline, acceptor.accept(stream)).await {
-                Err(_) => eprintln!("{log_name} => TLS handshake with {peer} timed out"),
+                Err(_) => warn!("{log_name} => TLS handshake with {peer} timed out"),
                 Ok(Ok(stream)) => {
                     let (_, connection) = stream.get_ref();
                     // A TLS-ALPN-01 validation ends with the handshake.
@@ -1178,7 +1191,7 @@ async fn serve_client(
                     )
                     .await;
                 }
-                Ok(Err(err)) => eprintln!("{log_name} => TLS handshake with {peer} failed: {err}"),
+                Ok(Err(err)) => warn!("{log_name} => TLS handshake with {peer} failed: {err}"),
             }
         }
         None => {
@@ -1252,7 +1265,7 @@ async fn serve<S>(
                 match l4match::sniff(&mut stream, &mut buffer, context.match_timeout, want).await {
                     Ok(detected) => detected,
                     Err(err) => {
-                        eprintln!("{log_name} => {peer}: reading the first bytes failed: {err}");
+                        warn!("{log_name} => {peer}: reading the first bytes failed: {err}");
                         return;
                     }
                 }
@@ -1267,7 +1280,7 @@ async fn serve<S>(
             let accepts =
                 |route: &&tcp::Route| route.matcher.matches(&detected, peer.ip(), &buffer);
             let Some(route) = routes.iter().find(accepts) else {
-                eprintln!("{log_name} => {peer}: no match entry accepts the connection, closing");
+                warn!("{log_name} => {peer}: no match entry accepts the connection, closing");
                 return;
             };
             tcp::proxy(
@@ -1346,7 +1359,7 @@ async fn serve<S>(
             };
 
             if let Err(err) = result {
-                eprintln!("{} => connection from {peer}: {err}", context.log.log_name);
+                warn!("{} => connection from {peer}: {err}", context.log.log_name);
             }
         }
     }

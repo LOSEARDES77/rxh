@@ -152,7 +152,7 @@ impl Master {
             ) {
                 Ok(server) => server,
                 Err(Error::Io(err)) if skips_redirect(config, &members, &err) => {
-                    eprintln!(
+                    warn!(
                         "Master => HTTP to HTTPS redirect not started: {err}; set \
                          https_redirect = false on the TLS server or another [acme] http_port \
                          to silence this, or https_redirect = true to make it an error"
@@ -347,12 +347,12 @@ impl Master {
 
         tokio::select! {
             Some(Ok(Err(err))) = set.join_next() => {
-                eprintln!("Master => A server failed, shutting down the rest: {err}");
+                error!("Master => A server failed, shutting down the rest: {err}");
                 first_error = Some(err);
             }
             () = self.shutdown => {
                 if announce {
-                    println!("Master => Sending shutdown signal to all servers");
+                    info!("Master => Sending shutdown signal to all servers");
                 }
             }
         }
@@ -365,7 +365,7 @@ impl Master {
                     first_error.get_or_insert(err);
                 }
                 Err(join_error) if join_error.is_panic() => {
-                    eprintln!("Master => A server panicked: {join_error}");
+                    error!("Master => A server panicked: {join_error}");
                 }
                 _ => {}
             }

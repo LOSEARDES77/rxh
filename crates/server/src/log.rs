@@ -1,4 +1,6 @@
 //! Access log sink: text or JSON lines on stdout, stderr or an appended file.
+//! And the other lines of the daemon, written with [`info!`], [`warn!`] and
+//! [`error!`], which take the arguments of `println!`.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -14,6 +16,100 @@ use rxh_core::status::StatusMatcher;
 use serde_json::Value;
 
 use crate::tracer;
+
+/// Whether the lines of the daemon are JSON. Process wide, like stdout: the
+/// `[log] format` of the running configuration.
+static JSON: AtomicBool = AtomicBool::new(false);
+
+/// How much a line of the daemon matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LogLevel {
+    /// The daemon at work.
+    Info,
+
+    /// Something was refused, given up or left out, often because of a client.
+    Warn,
+
+    /// Something failed that should work.
+    Error,
+}
+
+impl LogLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Logs what the daemon does. Text lines go to stdout.
+macro_rules! info {
+    ($($argument:tt)*) => {
+        $crate::log::log_line($crate::log::LogLevel::Info, format_args!($($argument)*))
+    };
+}
+
+/// Logs what was refused or left out. Text lines go to stderr.
+macro_rules! warn {
+    ($($argument:tt)*) => {
+        $crate::log::log_line($crate::log::LogLevel::Warn, format_args!($($argument)*))
+    };
+}
+
+/// Logs what failed. Text lines go to stderr.
+macro_rules! error {
+    ($($argument:tt)*) => {
+        $crate::log::log_line($crate::log::LogLevel::Error, format_args!($($argument)*))
+    };
+}
+
+/// Writes the lines of the daemon in the `[log] format` of `config` from now
+/// on. [`crate::Daemon`] does it for every configuration it runs.
+pub fn use_log_format(config: &Log) {
+    JSON.store(config.format == LogFormat::Json, Ordering::Relaxed);
+}
+
+/// Whether [`log_line`] writes JSON.
+pub(crate) fn is_json() -> bool {
+    JSON.load(Ordering::Relaxed)
+}
+
+/// Writes `message` as a line of the daemon, on stdout for
+/// [`LogLevel::Info`] and on stderr for the others: as it is, or as a JSON
+/// object with `ts`, `level` and `msg` (see [`use_log_format`]).
+pub fn log_line(level: LogLevel, message: fmt::Arguments<'_>) {
+    if is_json() {
+        print(
+            level,
+            format_args!("{}", json_line(level, None, &message.to_string())),
+        );
+    } else {
+        print(level, message);
+    }
+}
+
+// The one place that prints, see the lints in `lib.rs`.
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn print(level: LogLevel, line: fmt::Arguments<'_>) {
+    match level {
+        LogLevel::Info => println!("{line}"),
+        LogLevel::Warn | LogLevel::Error => eprintln!("{line}"),
+    }
+}
+
+/// One JSON object without line breaks: those of `message` are escaped.
+fn json_line(level: LogLevel, event: Option<&str>, message: &str) -> String {
+    let event = event.map_or_else(String::new, |event| format!("\"event\":\"{event}\","));
+    format!(
+        "{{\"ts\":\"{}\",\"level\":\"{}\",{event}\"msg\":{}}}",
+        now(),
+        level.as_str(),
+        Value::String(message.to_owned())
+    )
+}
 
 /// Capacity the line buffer of a thread may keep between lines.
 const MAX_KEPT_LINE: usize = 4096;
@@ -174,21 +270,12 @@ impl Logger {
         self.access && self.format == LogFormat::Json
     }
 
-    /// Emits a structured JSON operational event when format is JSON and access
-    /// logging is enabled. Each event has `{ts, level, event, msg}`. In text
-    /// format the caller is expected to use `println!`/`eprintln!` as usual.
-    pub(crate) fn op_json(&self, level: &str, event: &str, msg: &str) {
-        if self.access && self.format == LogFormat::Json {
-            let line = format!(
-                "{{\"ts\":\"{}\",\"level\":\"{level}\",\"event\":\"{event}\",\"msg\":{msg_json}}}\n",
-                now(),
-                msg_json = serde_json::Value::String(msg.to_owned()),
-            );
-            if level == "error" {
-                eprint!("{line}");
-            } else {
-                print!("{line}");
-            }
+    /// Writes a line with an `event`, for programs that follow the daemon, in
+    /// JSON format only. Text format has the lines of the macros.
+    pub(crate) fn event(&self, level: LogLevel, event: &str, message: &str) {
+        if self.format == LogFormat::Json {
+            let line = json_line(level, Some(event), message);
+            print(level, format_args!("{line}"));
         }
     }
 
@@ -225,7 +312,7 @@ impl Logger {
         if let Err(err) = result
             && !self.write_failed.swap(true, Ordering::Relaxed)
         {
-            eprintln!("Log => writing access log failed: {err}");
+            error!("Log => writing access log failed: {err}");
         }
     }
 }
@@ -295,6 +382,21 @@ mod tests {
     fn logger(toml: &str) -> Logger {
         let config = rxh_core::config::Config::from_toml(toml).expect("valid");
         Logger::new(&config.log).expect("stdout opens")
+    }
+
+    #[test]
+    fn json_lines_hold_any_message_in_one_line() {
+        let message = "Main => \"a\"\nb\u{1b}[31m \u{f1}";
+        for (event, keys) in [(None, 3), (Some("started"), 4)] {
+            let line = json_line(LogLevel::Warn, event, message);
+            assert!(!line.contains('\n') && !line.contains('\u{1b}'), "{line}");
+            let value: Value = serde_json::from_str(&line).expect("JSON");
+            assert_eq!(value["msg"], message);
+            assert_eq!(value["level"], "warn");
+            assert_eq!(value["event"].as_str(), event);
+            assert!(value["ts"].is_string());
+            assert_eq!(value.as_object().expect("an object").len(), keys);
+        }
     }
 
     #[test]

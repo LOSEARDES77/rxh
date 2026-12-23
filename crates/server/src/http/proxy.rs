@@ -392,7 +392,7 @@ pub(crate) async fn forward(
                         ),
                         Err(err) => {
                             selection.upstream.record_failure();
-                            eprintln!("{} => hedge dial {address} failed: {err}", site.log_name);
+                            warn!("{} => hedge dial {address} failed: {err}", site.log_name);
                             None
                         }
                     }
@@ -459,7 +459,7 @@ pub(crate) async fn forward(
             }
             Err(SendError::Stale(_)) => {
                 selection.upstream.record_failure();
-                eprintln!(
+                error!(
                     "{} => upstream {address} keeps closing connections",
                     site.log_name
                 );
@@ -475,14 +475,14 @@ pub(crate) async fn forward(
                 if upload.as_ref().is_some_and(|upload| upload.is_waiting())
                     && transport::is_idle_timeout(&err) =>
             {
-                eprintln!(
+                warn!(
                     "{} => the client sent nothing more of the request body within read_timeout",
                     site.log_name
                 );
                 return response::request_timeout();
             }
             Err(SendError::Refused(err)) => {
-                eprintln!(
+                error!(
                     "{} => upstream {address} refused a request too long to send again: {err}",
                     site.log_name
                 );
@@ -490,7 +490,7 @@ pub(crate) async fn forward(
             }
             Err(SendError::Failed(err)) => {
                 selection.upstream.record_failure();
-                eprintln!("{} => upstream {address} failed: {err}", site.log_name);
+                error!("{} => upstream {address} failed: {err}", site.log_name);
                 match &replay {
                     Some(head)
                         if in_budget(round_trip_retries, &tried)
@@ -590,7 +590,7 @@ pub(crate) async fn forward(
             }
             Err(err) => {
                 selection.upstream.record_failure();
-                eprintln!(
+                error!(
                     "{} => upstream {} failed: {err}",
                     site.log_name,
                     selection.upstream.address()
@@ -729,7 +729,7 @@ impl Exchange<'_> {
             sent = sent => Some(sent),
             () = expired => {
                 selection.upstream.record_failure();
-                eprintln!(
+                error!(
                     "{} => upstream {address} sent no response headers within {:?}",
                     self.site.log_name,
                     timeout.unwrap_or_default()
@@ -829,7 +829,7 @@ fn unreadable_body(
     if let Some(response) = refusal {
         return response;
     }
-    eprintln!(
+    warn!(
         "{} => reading the request body failed: {err}",
         site.log_name
     );
@@ -1021,7 +1021,7 @@ async fn tunnel(
         return;
     };
     if let Err(err) = result {
-        eprintln!("tunnel error: {err}");
+        warn!("tunnel error: {err}");
     }
 }
 

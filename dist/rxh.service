@@ -2,8 +2,9 @@
 #   sudo install -Dm755 target/release/rxh /usr/local/bin/rxh
 #   sudo install -Dm644 dist/rxh.service /etc/systemd/system/rxh.service
 #   sudo install -Dm644 dist/rxh.sysusers /etc/sysusers.d/rxh.conf
-#   sudo install -Dm644 dist/rxh.toml /etc/rxh/rxh.toml
-#   sudo systemd-sysusers && sudo systemctl enable --now rxh
+#   sudo systemd-sysusers
+#   sudo install -Dm640 -g rxh dist/rxh.toml /etc/rxh/rxh.toml
+#   sudo systemctl enable --now rxh
 #   sudo usermod -aG rxh $USER   # rxh commands without sudo; log in again
 # Manage it with `rxh status`, `rxh service add ...` and the dashboard on
 # http://127.0.0.1:81/dashboard.

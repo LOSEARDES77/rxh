@@ -1,10 +1,12 @@
 //! Prometheus metrics in the text exposition format 0.0.4, written by hand.
 //!
 //! Request and connection counters live in a process wide registry keyed by
-//! label values, so they survive configuration reloads. Upstream metrics are
-//! read from the live pools when scraped.
+//! label values, so they survive configuration reloads. A server keeps its
+//! counters while a listener or a connection holds them, see
+//! [`Metrics::hold`]. Upstream metrics are read from the live pools when
+//! scraped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -18,7 +20,7 @@ pub(crate) const BUCKETS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Histogram {
     /// Observations at most each bound, not cumulative.
     buckets: [u64; BUCKETS.len()],
@@ -26,22 +28,24 @@ struct Histogram {
     sum: f64,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct HttpStats {
     codes: BTreeMap<u16, u64>,
     duration: Histogram,
 }
 
 /// Keyed by server so that lookups by `&str` do not allocate.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Counters {
+    /// How many [`Held`] name each server. Only these are counted.
+    holders: BTreeMap<String, usize>,
     http: BTreeMap<String, HttpStats>,
     l4: BTreeMap<String, BTreeMap<&'static str, u64>>,
     limits: BTreeMap<String, LimitStats>,
 }
 
 /// What `max_connections` did to the clients of a server.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct LimitStats {
     /// Times the limit was reached.
     reached: u64,
@@ -71,17 +75,41 @@ fn entry<'a, V: Default>(map: &'a mut BTreeMap<String, V>, key: &str) -> &'a mut
 }
 
 /// Process wide metrics.
+#[derive(Debug, Default)]
 pub(crate) struct Metrics {
     // ponytail: one mutex for all counters, shard per server if contention shows up.
     counters: Mutex<Counters>,
 }
 
+/// Keeps the counters of some servers, until dropped.
+#[derive(Debug)]
+pub(crate) struct Held {
+    metrics: &'static Metrics,
+    servers: BTreeSet<String>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut counters = self.metrics.lock();
+        for server in &self.servers {
+            let Some(holders) = counters.holders.get_mut(server) else {
+                continue;
+            };
+            *holders -= 1;
+            if *holders == 0 {
+                counters.holders.remove(server);
+                counters.http.remove(server);
+                counters.l4.remove(server);
+                counters.limits.remove(server);
+            }
+        }
+    }
+}
+
 /// The metrics of this process.
 pub(crate) fn global() -> &'static Metrics {
     static METRICS: OnceLock<Metrics> = OnceLock::new();
-    METRICS.get_or_init(|| Metrics {
-        counters: Mutex::default(),
-    })
+    METRICS.get_or_init(Metrics::default)
 }
 
 impl Metrics {
@@ -89,9 +117,29 @@ impl Metrics {
         self.counters.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Counts the requests and connections of `servers` until the result is
+    /// dropped. A reload holds the servers of the new configuration before
+    /// the old one lets go, so the counters of those that stay go on. The
+    /// last holder of a server takes its counters away: one that comes back
+    /// later starts at zero, like after a restart.
+    pub(crate) fn hold(&'static self, servers: BTreeSet<String>) -> Held {
+        let mut counters = self.lock();
+        for server in &servers {
+            *entry(&mut counters.holders, server) += 1;
+        }
+        drop(counters);
+        Held {
+            metrics: self,
+            servers,
+        }
+    }
+
     /// Counts a finished HTTP request.
     pub(crate) fn record_http(&self, server: &str, status: u16, duration: Duration) {
         let mut counters = self.lock();
+        if !counters.holders.contains_key(server) {
+            return;
+        }
         let stats = entry(&mut counters.http, server);
         *stats.codes.entry(status).or_default() += 1;
 
@@ -106,20 +154,25 @@ impl Metrics {
 
     /// Counts an accepted layer 4 connection or UDP session.
     pub(crate) fn record_l4(&self, server: &str, protocol: &'static str) {
-        *entry(&mut self.lock().l4, server)
-            .entry(protocol)
-            .or_default() += 1;
+        let mut counters = self.lock();
+        if counters.holders.contains_key(server) {
+            *entry(&mut counters.l4, server).entry(protocol).or_default() += 1;
+        }
     }
 
     /// Counts one time that a listener reached `max_connections`.
     pub(crate) fn record_limit_reached(&self, server: &str) {
-        entry(&mut self.lock().limits, server).reached += 1;
+        let mut counters = self.lock();
+        if counters.holders.contains_key(server) {
+            entry(&mut counters.limits, server).reached += 1;
+        }
     }
 
     /// Counts `count` idle connections closed to make room for new clients.
     pub(crate) fn record_idle_closed(&self, server: &str, count: usize) {
-        if count > 0 {
-            entry(&mut self.lock().limits, server).idle_closed += count as u64;
+        let mut counters = self.lock();
+        if count > 0 && counters.holders.contains_key(server) {
+            entry(&mut counters.limits, server).idle_closed += count as u64;
         }
     }
 
@@ -244,6 +297,15 @@ impl Metrics {
         }
         drop(counters);
 
+        if let Some(cluster) = registry.cluster() {
+            let name = "rxh_cluster_refused_datagrams_total";
+            let help = "Datagrams sent to the [cluster] address that were ignored.";
+            header(&mut out, name, help, "counter");
+            for (reason, count) in cluster.refused() {
+                let _ = writeln!(out, "{name}{{reason=\"{reason}\"}} {count}");
+            }
+        }
+
         let upstreams: Vec<_> = registry
             .groups()
             .flat_map(|group| {
@@ -347,6 +409,38 @@ fn escape(value: &str) -> String {
 mod tests {
     use super::*;
 
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().copied().map(String::from).collect()
+    }
+
+    #[test]
+    fn counters_go_with_the_last_holder_of_their_server() {
+        let metrics: &'static Metrics = Box::leak(Box::default());
+        let old = metrics.hold(names(&["stays", "goes"]));
+        metrics.record_http("stays", 200, Duration::ZERO);
+        metrics.record_http("goes", 200, Duration::ZERO);
+        metrics.record_l4("goes", "tcp");
+
+        let new = metrics.hold(names(&["stays"]));
+        assert_eq!(metrics.snapshot().len(), 2, "the old one still drains");
+        metrics.record_limit_reached("goes");
+        drop(old);
+        metrics.record_http("goes", 200, Duration::ZERO);
+        metrics.record_l4("goes", "tcp");
+        metrics.record_limit_reached("goes");
+        metrics.record_idle_closed("goes", 1);
+        assert!(metrics.lock().limits.is_empty());
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.keys().collect::<Vec<_>>(), ["stays"]);
+        assert_eq!(snapshot["stays"].duration_count, 1);
+
+        let _back = metrics.hold(names(&["goes"]));
+        metrics.record_http("goes", 200, Duration::ZERO);
+        assert_eq!(metrics.snapshot()["goes"].duration_count, 1);
+        drop(new);
+        assert_eq!(metrics.snapshot().len(), 1);
+    }
+
     #[test]
     fn escapes_label_values() {
         assert_eq!(escape("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
@@ -354,9 +448,8 @@ mod tests {
 
     #[test]
     fn histogram_is_cumulative() {
-        let metrics = Metrics {
-            counters: Mutex::default(),
-        };
+        let metrics: &'static Metrics = Box::leak(Box::default());
+        let _held = metrics.hold(names(&["s", "t"]));
         metrics.record_http("s", 200, Duration::from_millis(7));
         metrics.record_http("s", 500, Duration::from_secs(20));
         let registry = Registry::build(&rxh_core::config::Config::default()).expect("empty");
@@ -370,9 +463,8 @@ mod tests {
 
     #[test]
     fn snapshot_groups_status_classes() {
-        let metrics = Metrics {
-            counters: Mutex::default(),
-        };
+        let metrics: &'static Metrics = Box::leak(Box::default());
+        let _held = metrics.hold(names(&["s", "t"]));
         for status in [200, 204, 404, 503] {
             metrics.record_http("s", status, Duration::from_millis(7));
         }

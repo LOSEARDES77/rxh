@@ -443,14 +443,14 @@ pub(crate) async fn proxy<S>(
         Err(DialError::NoUpstream) => {
             json(None, 0, 0);
             if text {
-                eprintln!("{log_name} => {peer}: no upstreams available");
+                error!("{log_name} => {peer}: no upstreams available");
             }
             return;
         }
         Err(DialError::Connect(err)) => {
             json(None, 0, 0);
             if text {
-                eprintln!("{log_name} => {peer}: all dial attempts failed: {err}");
+                error!("{log_name} => {peer}: all dial attempts failed: {err}");
             }
             return;
         }
@@ -501,7 +501,7 @@ pub(crate) async fn proxy<S>(
                 let (sent, received) = moved();
                 json(Some(address), sent, received);
                 if text {
-                    eprintln!("{peer} -> {log_name} TCP {address} closed: {err}");
+                    warn!("{peer} -> {log_name} TCP {address} closed: {err}");
                 }
             }
         },
@@ -509,14 +509,14 @@ pub(crate) async fn proxy<S>(
             let (sent, received) = moved();
             json(Some(address), sent, received);
             if text {
-                println!("{peer} -> {log_name} TCP {address} closed: idle timeout");
+                info!("{peer} -> {log_name} TCP {address} closed: idle timeout");
             }
         }
         () = lifetime => {
             let (sent, received) = moved();
             json(Some(address), sent, received);
             if text {
-                println!("{peer} -> {log_name} TCP {address} closed: stream timeout");
+                info!("{peer} -> {log_name} TCP {address} closed: stream timeout");
             }
         }
     }

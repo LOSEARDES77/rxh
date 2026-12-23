@@ -76,7 +76,7 @@ impl Endpoints {
                 }
                 Err(err) => {
                     let log_name = &listener.context.log.log_name;
-                    eprintln!(
+                    error!(
                         "{log_name} => HTTP/3 disabled: cannot bind UDP {}: {err}",
                         listener.address
                     );
@@ -172,7 +172,7 @@ impl Endpoints {
         if tokio::time::timeout(RELEASE_TIMEOUT, closed).await.is_err() {
             for (address, socket) in &released {
                 if socket.strong_count() > 0 {
-                    eprintln!(
+                    warn!(
                         "Main => HTTP/3 on {address} (UDP): the socket is still open after {RELEASE_TIMEOUT:?}"
                     );
                 }

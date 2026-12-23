@@ -82,7 +82,7 @@ where
             .await;
             // Dropping the stream resets it.
             if !ended {
-                eprintln!(
+                warn!(
                     "{log_name} => {peer}: the client took nothing of a response for {limit:?}, \
                      resetting its stream"
                 );

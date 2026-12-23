@@ -451,7 +451,7 @@ impl ResolvesServerCert for CertResolver {
         if key.is_none() {
             let name = server_name.unwrap_or("a client without SNI");
             if self.should_log_failure(name, Instant::now()) {
-                eprintln!("TLS => No certificate for {name}, failing the handshake");
+                warn!("TLS => No certificate for {name}, failing the handshake");
             }
         }
         key
@@ -472,8 +472,8 @@ pub(crate) async fn watch_files(resolver: Arc<CertResolver>) {
 pub(crate) fn log_reloads(outcomes: &[(String, Result<(), String>)]) {
     for (cert, outcome) in outcomes {
         match outcome {
-            Ok(()) => println!("TLS => Reloaded {cert}"),
-            Err(err) => eprintln!("TLS => {err}, keeping the previous certificate"),
+            Ok(()) => info!("TLS => Reloaded {cert}"),
+            Err(err) => error!("TLS => {err}, keeping the previous certificate"),
         }
     }
 }

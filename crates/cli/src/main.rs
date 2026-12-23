@@ -26,6 +26,7 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser};
 use rxh_core::config::{AdminListen, BasicAuth, Config};
 use rxh_core::placeholder::{self, Lookup};
+use rxh_server::LogLevel;
 
 use crate::cli::{Adapter, Cli, Command};
 
@@ -84,7 +85,8 @@ fn main() -> ExitCode {
     match result.and_then(|()| output::finish()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("rxh: {message}");
+            // JSON in a daemon whose configuration says so.
+            rxh_server::log_line(LogLevel::Error, format_args!("rxh: {message}"));
             ExitCode::FAILURE
         }
     }
@@ -105,15 +107,25 @@ fn run(cli: &Cli, ready: Option<fs::File>) -> Result<(), String> {
             path.display()
         );
     }
+    // The daemon reports what is wrong with the file.
+    if let Ok(config) = rxh_server::load_config(&path) {
+        rxh_server::use_log_format(&config.log);
+    }
     let shown = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
-    println!("Main => Configuration file {}", shown.display());
+    rxh_server::log_line(
+        LogLevel::Info,
+        format_args!("Main => Configuration file {}", shown.display()),
+    );
     if let Some(ignored) = ignored {
-        eprintln!(
-            "Main => Warning: {} is ignored, {} comes first; delete {} or set RXH_CONFIG \
-             (--config) to use the other one",
-            ignored.display(),
-            shown.display(),
-            shown.display()
+        rxh_server::log_line(
+            LogLevel::Warn,
+            format_args!(
+                "Main => Warning: {} is ignored, {} comes first; delete {} or set RXH_CONFIG \
+                 (--config) to use the other one",
+                ignored.display(),
+                shown.display(),
+                shown.display()
+            ),
         );
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -238,7 +238,7 @@ impl Transport {
                 if let Err(err) = connection.await
                     && !is_idle_timeout(&err)
                 {
-                    eprintln!("upstream h2c connection error: {err}");
+                    error!("upstream h2c connection error: {err}");
                 }
             });
             let sender = Http2Sender {
@@ -347,7 +347,7 @@ impl Transport {
                 && !is_idle_timeout(&err)
                 && !is_unwanted_body(&err)
             {
-                eprintln!("upstream connection error: {err}");
+                error!("upstream connection error: {err}");
             }
         });
         Ok(sender)

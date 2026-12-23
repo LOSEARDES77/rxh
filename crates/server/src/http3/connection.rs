@@ -107,11 +107,11 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
         // The endpoint was closed: the daemon stops.
         Ok(Err(QuicError::LocallyClosed)) => return,
         Ok(Err(err)) => {
-            eprintln!("{log_name} => TLS handshake with {peer} failed: {err}");
+            warn!("{log_name} => TLS handshake with {peer} failed: {err}");
             return;
         }
         Err(_) => {
-            eprintln!("{log_name} => TLS handshake with {peer} timed out");
+            warn!("{log_name} => TLS handshake with {peer} timed out");
             return;
         }
     };
@@ -151,7 +151,7 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
     let mut connection = match built {
         Some(Ok(connection)) => connection,
         Some(Err(err)) => {
-            eprintln!("{log_name} => HTTP/3 connection from {peer}: {err}");
+            warn!("{log_name} => HTTP/3 connection from {peer}: {err}");
             return;
         }
         None => {
@@ -211,7 +211,7 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
                 Err(err) => {
                     // Closes and timeouts from the client side are routine.
                     if matches!(err, ConnectionError::Local { .. }) && !err.is_h3_no_error() {
-                        eprintln!("{log_name} => HTTP/3 connection from {peer}: {err}");
+                        warn!("{log_name} => HTTP/3 connection from {peer}: {err}");
                     }
                     return;
                 }
@@ -466,7 +466,7 @@ async fn serve_request(resolver: Resolver, service: Service, send_timeout: Durat
     }
     // Any other error means the client reset the stream: it wants no answer.
     if let Err(SendFailure::Stalled) = send_response(send, response, send_timeout).await {
-        eprintln!(
+        warn!(
             "{log_name} => {peer}: the client took nothing of a response for {send_timeout:?}, \
              resetting its stream"
         );

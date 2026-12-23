@@ -550,7 +550,7 @@ pub(crate) async fn edit(
     };
     match edited.await {
         Ok((message, reloaded)) => {
-            println!("Admin => {message}");
+            info!("Admin => {message}");
             let mut answer = json!({ "message": message, "reloaded": reloaded });
             if reloaded {
                 answer = with_restart(answer, state, caller);
@@ -926,7 +926,7 @@ async fn save_file(
             blocking(move || write(&main, index, revision.as_deref(), target, change)).await?;
         let path: PathBuf = file.path().to_owned();
         reload_or_restore(&state, vec![file]).await?;
-        println!("Admin => Saved {}", path.display());
+        info!("Admin => Saved {}", path.display());
         Ok(())
     });
     saved

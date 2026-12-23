@@ -230,7 +230,10 @@ pub(crate) fn take_over_pid_file(pid_file: &Path) -> io::Result<()> {
             .and_then(|()| pid.set_len(0))
             .and_then(|()| writeln!(pid, "{}", process::id()));
         if let Err(err) = written {
-            eprintln!("Main => Cannot take over the PID file: {err}");
+            rxh_server::log_line(
+                rxh_server::LogLevel::Error,
+                format_args!("Main => Cannot take over the PID file: {err}"),
+            );
         }
         // Locked for as long as the descriptor stays open.
         std::mem::forget(pid);

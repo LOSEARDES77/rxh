@@ -1,6 +1,7 @@
 #!/bin/sh
 # Prints the PKGBUILD of the `rxh-bin` AUR package of a release, which
 # installs the static musl archives published by .github/workflows/release.yml.
+# makepkg needs dist/rxh-bin.install next to it.
 #
 # Usage: pkgbuild.sh VERSION SHA256SUMS
 #
@@ -37,6 +38,7 @@ license=('MIT')
 provides=('rxh')
 conflicts=('rxh')
 backup=('etc/rxh/rxh.toml')
+install=rxh-bin.install
 options=('!strip' '!debug')
 source_x86_64=("$repository/releases/download/v$version/rxh-$version-x86_64-unknown-linux-musl.tar.gz")
 source_aarch64=("$repository/releases/download/v$version/rxh-$version-aarch64-unknown-linux-musl.tar.gz")
@@ -46,7 +48,7 @@ sha256sums_aarch64=('$aarch64')
 package() {
   cd "rxh-$version-\$CARCH-unknown-linux-musl"
   install -Dm755 rxh "\$pkgdir/usr/bin/rxh"
-  install -Dm644 rxh.toml "\$pkgdir/etc/rxh/rxh.toml"
+  install -Dm640 rxh.toml "\$pkgdir/etc/rxh/rxh.toml"
   install -Dm644 systemd/rxh.service "\$pkgdir/usr/lib/systemd/system/rxh.service"
   install -Dm644 systemd/rxh.socket "\$pkgdir/usr/lib/systemd/system/rxh.socket"
   install -Dm644 systemd/rxh.sysusers "\$pkgdir/usr/lib/sysusers.d/rxh.conf"

@@ -514,13 +514,13 @@ in this order:
       needed, so a new token looks active when it is not.
 - [x] **T71.** `[audit]` `rxh upstream add` after `--no-save` saves, then fails with
       `409`. Treat "already applied" as success, also in `rm`.
-- [ ] **T72.** `[audit]` Metrics of removed servers are kept forever
+- [x] **T72.** `[audit]` Metrics of removed servers are kept forever
       (`metrics.rs:38`): 40 short-lived containers left 600 series.
-- [ ] **T73.** `[audit]` A wrong `[cluster]` secret is silent (`cluster.rs:340`). Log
+- [x] **T73.** `[audit]` A wrong `[cluster]` secret is silent (`cluster.rs:340`). Log
       it and count it.
-- [ ] **T74.** `[code]` Packages install `/etc/rxh/rxh.toml` as `0644`, and it can
+- [x] **T74.** `[code]` Packages install `/etc/rxh/rxh.toml` as `0644`, and it can
       hold tokens. Use `0640 root:rxh`.
-- [ ] **T75.** `[audit]` Route planning clones and validates everything per route
+- [x] **T75.** `[audit]` Route planning clones and validates everything per route
       (`docker.rs:839`): 0.31s at 600 routes. `[code]` `docker.rs:932` never forgets
       removed containers.
 - [x] **T76.** `[run]` Reloading a file with an unknown key prints every valid key.
@@ -574,10 +574,10 @@ in this order:
 - [x] **T94. `rxh cert renew NAME`.** `[code]` The wait after a failed order now
       survives a restart. After fixing the cause, the only way to try at once is
       to delete `failed.json` and restart. Add a command and an admin endpoint.
-- [ ] **T95. DNS-01 records left behind.** `[run]` Stopping rxh in the middle of a
+- [x] **T95. DNS-01 records left behind.** `[run]` Stopping rxh in the middle of a
       DNS-01 order leaves its TXT record at the provider. Delete it before the
       process ends, within `grace_period`.
-- [ ] **T91. JSON for every log line.** With `format = "json"`, dial errors, health
+- [x] **T91. JSON for every log line.** With `format = "json"`, dial errors, health
       changes and most daemon messages are still plain text on stderr. Add levels.
 - [x] **T92. Limit password guessing in `basic_auth`.** 200 wrong passwords cost 3s
       of every CPU. Limit bcrypt runs at once and attempts per client.

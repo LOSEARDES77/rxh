@@ -183,7 +183,7 @@ impl Tracer {
         if let Err(err) = result
             && !self.failing.load(Ordering::Relaxed)
         {
-            eprintln!(
+            error!(
                 "tracing => sending {count} spans to {} failed: {err}; spans are dropped until \
                  it answers",
                 self.collector.uri()

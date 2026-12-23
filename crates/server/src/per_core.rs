@@ -206,14 +206,14 @@ pub(crate) async fn start(
     }
     drop(done);
     let first = first.expect("there is at least one runtime, and the first one reports");
-    println!("Main => {count} per core runtimes");
+    info!("Main => {count} per core runtimes");
 
     let task = tokio::task::spawn(async move {
         let mut first_error = None;
         tokio::select! {
             _ = stopped => {}
             Some(result) = finished.recv() => {
-                eprintln!("Main => A per core runtime stopped, shutting down the rest");
+                error!("Main => A per core runtime stopped, shutting down the rest");
                 first_error = result.err();
             }
         }

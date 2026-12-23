@@ -11,7 +11,7 @@
 #   DIR/rxh.toml                  default /etc/rxh/rxh.toml of the packages
 #   DIR/LICENSE  DIR/README.md
 #   DIR/systemd/rxh.service  DIR/systemd/rxh.socket  DIR/systemd/rxh.sysusers
-#   DIR/postinstall.sh            creates the group rxh (.deb and .rpm)
+#   DIR/postinstall.sh            group rxh and its configuration (.deb, .rpm)
 #   DIR/man/*.1
 #   DIR/completions/rxh.bash  DIR/completions/_rxh  DIR/completions/rxh.fish
 set -eu

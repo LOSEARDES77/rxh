@@ -124,7 +124,7 @@ pub(crate) fn refused() -> io::Error {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        eprintln!(
+        warn!(
             "Admin => refused to proxy to the admin API of this process; set [admin] token to \
              allow it"
         );

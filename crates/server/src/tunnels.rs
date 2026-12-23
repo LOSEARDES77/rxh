@@ -65,13 +65,13 @@ pub(crate) async fn finish(deadline: Option<Instant>) {
     if ended(&open.borrow()) {
         return;
     }
-    println!("Main => Waiting for the open tunnels");
+    info!("Main => Waiting for the open tunnels");
     // The sender is a static: waiting cannot fail.
     let ended = open.wait_for(ended);
     match deadline {
         Some(deadline) => {
             if time::timeout_at(deadline, ended).await.is_err() {
-                eprintln!("Main => Grace period over, closing the open tunnels");
+                warn!("Main => Grace period over, closing the open tunnels");
             }
         }
         None => {

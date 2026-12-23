@@ -22,7 +22,7 @@ use rxh_core::config::{
 };
 use rxh_core::placeholder::{self, Lookup};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::access::{self, Store};
@@ -36,7 +36,7 @@ use crate::docker::{self, Container, Provider, Route};
 use crate::error::Error;
 use crate::http3::{self, Endpoints};
 use crate::include;
-use crate::log::Logger;
+use crate::log::{self, LogLevel, Logger};
 use crate::master::{Listeners, Master, ServerInfo};
 use crate::oidc;
 use crate::per_core;
@@ -198,6 +198,8 @@ struct Generation {
     /// The cluster started with the first configuration: a reload does not
     /// change it either.
     cluster: Option<Arc<Cluster>>,
+    /// Ends the DNS-01 orders of every generation, see [`acme::finish`].
+    stopping: watch::Sender<bool>,
     /// Logger for operational JSON events.
     logger: Arc<Logger>,
 }
@@ -233,7 +235,7 @@ impl SharedUdp {
         #[cfg(unix)]
         for socket in &self.0 {
             if let Err(err) = socket2::SockRef::from(&**socket).set_reuse_port(reuse_port) {
-                eprintln!("Main => SO_REUSEPORT of a UDP socket not changed: {err}");
+                warn!("Main => SO_REUSEPORT of a UDP socket not changed: {err}");
             }
         }
         #[cfg(not(unix))]
@@ -257,7 +259,8 @@ impl Generation {
     /// Starts `config` with routes to the Docker `containers`, and hands the
     /// new HTTP/3 connections of `endpoints` to it. Relative `[acme]` and
     /// `[geoip]` paths are joined to `base`. `admin` is the `[admin]` table in
-    /// force, and `cluster` the cluster the state is shared with.
+    /// force, `cluster` the cluster the state is shared with, and `stopping`
+    /// what ends the DNS-01 orders of the daemon.
     ///
     /// The generation that owns `running`, if any, is left as it was when
     /// this fails: every address is bound before anything is taken from it.
@@ -270,6 +273,7 @@ impl Generation {
         endpoints: &Endpoints,
         admin: &Admin,
         cluster: Option<&Arc<Cluster>>,
+        stopping: &watch::Sender<bool>,
         running: &[Listeners],
     ) -> Result<Self, Error> {
         // What runs has the implicit HTTP to HTTPS redirect servers and the
@@ -344,6 +348,7 @@ impl Generation {
         endpoints.release(&effective).await;
         // Health checks, the admin API and ACME stay on the calling runtime.
         let mut health_checks = registry.start_background_tasks();
+        let acme = acme.map(|acme| acme.stopped_by(stopping.clone()));
         if let Some(acme) = acme.clone() {
             health_checks.spawn(acme.run());
         }
@@ -368,6 +373,7 @@ impl Generation {
             blocked: plan.blocked,
             admin: admin.clone(),
             cluster: cluster.cloned(),
+            stopping: stopping.clone(),
             logger,
         })
     }
@@ -395,11 +401,13 @@ impl Generation {
     }
 
     /// [`Generation::stop`] before the process exits: gives the tunnels of
-    /// this and of earlier generations time too.
+    /// this and of earlier generations time too, and the DNS-01 orders to
+    /// delete their records.
     async fn finish(self) -> Result<(), Error> {
         let grace = self.config.grace_period;
         let deadline = grace.and_then(|grace| tokio::time::Instant::now().checked_add(grace));
-        let stopped = self.stop().await;
+        let stopping = self.stopping.clone();
+        let (stopped, ()) = tokio::join!(self.stop(), acme::finish(&stopping, deadline));
         tunnels::finish(deadline).await;
         stopped
     }
@@ -532,6 +540,7 @@ impl Daemon {
             }
             Source::File(path) => load_config(path)?,
         };
+        log::use_log_format(&config.log);
         let admin_settings = config.admin.clone();
         // Before anything listens: a certificate that cannot be read stops
         // the start.
@@ -569,7 +578,7 @@ impl Daemon {
                 let socket = cluster::bind(settings.listen).map_err(|err| {
                     io::Error::new(err.kind(), format!("cluster on {}: {err}", settings.listen))
                 })?;
-                println!("Cluster => Listening on udp://{}", settings.listen);
+                info!("Cluster => Listening on udp://{}", settings.listen);
                 let cluster = Arc::new(Cluster::new(settings));
                 let task = tokio::task::spawn(Arc::clone(&cluster).run(socket));
                 (Some(cluster), Some(AbortOnDrop(task)))
@@ -587,6 +596,7 @@ impl Daemon {
             &endpoints,
             &admin_settings,
             cluster.as_ref(),
+            &watch::Sender::new(false),
             &[],
         )
         .await?;
@@ -658,11 +668,11 @@ impl Daemon {
                     } else {
                         "http"
                     };
-                    println!("Admin => API listening on {scheme}://{address}");
-                    println!("Admin => Dashboard on {scheme}://{address}/dashboard");
+                    info!("Admin => API listening on {scheme}://{address}");
+                    info!("Admin => Dashboard on {scheme}://{address}/dashboard");
                 }
                 AdminListen::Unix(path) => {
-                    println!("Admin => API listening on unix socket {}", path.display());
+                    info!("Admin => API listening on unix socket {}", path.display());
                 }
             }
             if admin::announces_setup_code(
@@ -676,7 +686,7 @@ impl Daemon {
                 } else {
                     "the dashboard"
                 };
-                println!(
+                info!(
                     "Admin => no user exists yet; to create the first one over {over} use the \
                      setup code {}",
                     admin_state.sessions.setup_code()
@@ -698,7 +708,7 @@ impl Daemon {
                         format!("admin socket {}: {err}", path.display()),
                     )
                 })?;
-                println!("Admin => API listening on unix socket {}", path.display());
+                info!("Admin => API listening on unix socket {}", path.display());
                 let lease = listener.lease()?;
                 let task = admin::serve(listener, Arc::clone(&admin_state));
                 Some((AbortOnDrop(tokio::task::spawn(task)), lease))
@@ -716,12 +726,12 @@ impl Daemon {
                 .map(|s| s.address.to_string())
                 .collect();
             let msg = format!("Listening on {}", addrs.join(", "));
-            generation.logger.op_json("info", "started", &msg);
+            generation.logger.event(LogLevel::Info, "started", &msg);
         }
         if let Some(pipe) = &self.ready {
             use std::io::Write;
             if let Err(err) = (&**pipe).write_all(b"1") {
-                eprintln!("Main => Cannot tell `rxh start` that the daemon runs: {err}");
+                error!("Main => Cannot tell `rxh start` that the daemon runs: {err}");
             }
         }
         // Outcome of the hot binary upgrade in progress.
@@ -778,7 +788,7 @@ impl Daemon {
                         continue;
                     }
                     Control::Apply(change, reply) => {
-                        println!("Main => Applying a configuration change from the admin API");
+                        info!("Main => Applying a configuration change from the admin API");
                         // Patched on top of the live members, so backends
                         // added at runtime survive the swap.
                         let outcome = match change.apply(&generation.current().live_config()) {
@@ -796,7 +806,7 @@ impl Daemon {
                             Err(message) => Err(message),
                         };
                         if let Err(message) = &outcome {
-                            generation.logger.op_json("error", "reload_failed", message);
+                            generation.logger.event(LogLevel::Error, "reload_failed", message);
                         }
                         let _ = reply.send(outcome);
                         continue;
@@ -806,7 +816,7 @@ impl Daemon {
                     if !watcher.as_mut().is_some_and(Watcher::poll) {
                         continue;
                     }
-                    println!("Main => Configuration file changed");
+                    info!("Main => Configuration file changed");
                     Event::Watch
                 }
                 outcome = async { upgrading.as_mut().expect("guarded by the condition").await },
@@ -819,7 +829,7 @@ impl Daemon {
                     }
                     match outcome {
                         Ok(()) => {
-                            println!("Main => Process {successor} took over the listening sockets");
+                            info!("Main => Process {successor} took over the listening sockets");
                             // systemd follows the new process from here on,
                             // so this one must not report that it stops.
                             systemd::notify(&format!("MAINPID={successor}"));
@@ -834,7 +844,7 @@ impl Daemon {
                             return generation.finish().await;
                         }
                         Err(message) => {
-                            eprintln!("Main => Upgrade failed, this process keeps serving: {message}");
+                            error!("Main => Upgrade failed, this process keeps serving: {message}");
                         }
                     }
                     continue;
@@ -859,13 +869,13 @@ impl Daemon {
                     };
                     match started {
                         Ok((pid, wait)) => {
-                            println!("Main => Upgrading: starting process {pid}");
+                            info!("Main => Upgrading: starting process {pid}");
                             successor = pid;
                             upgrading = Some(tokio::task::spawn_blocking(wait));
                             upgrade_reply = reply;
                         }
                         Err(message) => {
-                            eprintln!("Main => {message}");
+                            error!("Main => {message}");
                             if let Some(reply) = reply {
                                 let _ = reply.send(Err(message));
                             }
@@ -878,8 +888,10 @@ impl Daemon {
                     }
                     if let Err(message) =
                         self.reload(&mut generation, &admin_state, &endpoints).await
+                        // JSON has the event.
+                        && !log::is_json()
                     {
-                        eprintln!(
+                        error!(
                             "Main => Reload failed, keeping the running configuration: {message}"
                         );
                     }
@@ -887,14 +899,14 @@ impl Daemon {
             }
         }
 
-        println!("Main => Shutting down");
+        info!("Main => Shutting down");
         systemd::notify("STOPPING=1");
         let logger = Arc::clone(&generation.logger);
         let stopped = generation.finish().await;
         endpoints.close();
         match &stopped {
-            Ok(()) => logger.op_json("info", "stopped", "Shutdown complete"),
-            Err(err) => logger.op_json("error", "stopped", &err.to_string()),
+            Ok(()) => logger.event(LogLevel::Info, "stopped", "Shutdown complete"),
+            Err(err) => logger.event(LogLevel::Error, "stopped", &err.to_string()),
         }
         stopped
     }
@@ -924,7 +936,9 @@ impl Daemon {
         systemd::reloading();
         let outcome = self.reload_file(generation, admin, endpoints).await;
         if let Err(message) = &outcome {
-            generation.logger.op_json("error", "reload_failed", message);
+            generation
+                .logger
+                .event(LogLevel::Error, "reload_failed", message);
         }
         // The previous configuration keeps running after a failure, so the
         // service is ready either way.
@@ -947,7 +961,7 @@ impl Daemon {
         let path = self
             .config_path()
             .ok_or("no configuration file to reload")?;
-        println!("Main => Reloading {}", path.display());
+        info!("Main => Reloading {}", path.display());
         let config = load_config(path).map_err(|err| err.to_string())?;
         let containers = generation.containers.clone();
         self.apply(config, containers, generation, admin, endpoints)
@@ -986,7 +1000,7 @@ impl Daemon {
                 },
                 () = tokio::time::sleep_until(deadline) => {
                     for source in &pending {
-                        eprintln!(
+                        warn!(
                             "{} => no answer in {FIRST_LISTING_TIMEOUT:?}, starting without its routes",
                             source.label()
                         );
@@ -1045,7 +1059,7 @@ impl Daemon {
             acme::reopen_challenge_port(released).await;
             return;
         }
-        println!("Main => {what}, updating the routes");
+        info!("Main => {what}, updating the routes");
         // On top of the live members, like a change from the admin API.
         let config = generation.current().live_config();
         if let Err(message) = self
@@ -1057,7 +1071,7 @@ impl Daemon {
             generation.containers = containers;
             generation.blocked = true;
             acme::reopen_challenge_port(released).await;
-            eprintln!("Main => Provider routes not updated, keeping the running ones: {message}");
+            error!("Main => Provider routes not updated, keeping the running ones: {message}");
         }
     }
 
@@ -1077,11 +1091,11 @@ impl Daemon {
 
         let in_force = generation.admin.clone();
         if admin_differs(&config.admin, &in_force) {
-            eprintln!("Main => [admin] changes take effect after a restart");
+            warn!("Main => [admin] changes take effect after a restart");
         }
         let cluster = generation.cluster.clone();
         if config.cluster.as_ref() != cluster.as_deref().map(Cluster::settings) {
-            eprintln!("Main => [cluster] changes take effect after a restart");
+            warn!("Main => [cluster] changes take effect after a restart");
         }
 
         let started = Generation::start(
@@ -1092,6 +1106,7 @@ impl Daemon {
             endpoints,
             &in_force,
             cluster.as_ref(),
+            &generation.stopping,
             &generation.listeners,
         )
         .await;
@@ -1104,6 +1119,7 @@ impl Daemon {
         };
         // A new configuration can clash with other containers.
         docker::log_ignored(&next.ignored, &generation.ignored);
+        log::use_log_format(&next.config.log);
         let old = std::mem::replace(generation, next);
         let udp: Vec<Weak<UdpSocket>> = old
             .listeners
@@ -1116,15 +1132,18 @@ impl Daemon {
             .unwrap_or_else(PoisonError::into_inner) = generation.current();
         tokio::task::spawn(async move {
             if let Err(err) = old.stop().await {
-                eprintln!("Main => Previous configuration stopped with error: {err}");
+                error!("Main => Previous configuration stopped with error: {err}");
             }
         });
         wait_until_closed(&udp).await;
 
-        println!("Main => Reload complete");
+        // JSON has the event.
+        if !log::is_json() {
+            info!("Main => Reload complete");
+        }
         generation
             .logger
-            .op_json("info", "reloaded", "Reload complete");
+            .event(LogLevel::Info, "reloaded", "Reload complete");
         Ok(())
     }
 }
@@ -1169,7 +1188,7 @@ impl Providers {
         let settings = config.docker.as_ref();
         if settings != self.docker.as_ref().map(|(settings, _)| settings) {
             self.docker = settings.map(|settings| {
-                println!(
+                info!(
                     "Docker => Following the {:?} containers of {}",
                     settings.provider,
                     settings.endpoint()
@@ -1185,7 +1204,7 @@ impl Providers {
             }
             match settings {
                 Some(settings) => {
-                    println!(
+                    info!(
                         "{} => Following the services of {}",
                         Provider::Catalog(kind).label(),
                         settings.endpoint(kind)
@@ -1230,7 +1249,7 @@ async fn wait_until_closed(sockets: &[Weak<UdpSocket>]) {
         .await
         .is_err()
     {
-        eprintln!("Main => The UDP sockets of the previous configuration are still open");
+        warn!("Main => The UDP sockets of the previous configuration are still open");
     }
 }
 
@@ -1517,6 +1536,7 @@ forward = "@api"
             &endpoints,
             &Admin::default(),
             None,
+            &watch::Sender::new(false),
             &[],
         )
         .await

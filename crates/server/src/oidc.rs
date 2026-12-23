@@ -386,7 +386,7 @@ impl Client {
             Ok(Ok(None)) => Err(format!("the answer of {host} is too long")),
             // The page is for anybody: what went wrong stays in the log.
             Ok(Err(err)) => {
-                eprintln!("Admin => The provider at {host} could not be reached: {err}");
+                error!("Admin => The provider at {host} could not be reached: {err}");
                 Err(format!("{host} could not be reached"))
             }
             Err(_) => Err(format!("{host} did not answer in time")),
@@ -803,7 +803,7 @@ fn counted(
     if state.sessions.guess(peer.address) {
         return Ok(());
     }
-    println!(
+    info!(
         "Admin => Sign-in through the provider refused from {}: too many attempts",
         auth_api::client(peer)
     );
@@ -824,7 +824,7 @@ fn counted(
 fn refused(client: &Client, peer: Peer, failure: &Failure) -> Response<Full<Bytes>> {
     let (status, sentence) = described(failure);
     // Names and groups are the provider's to choose: logged escaped.
-    println!(
+    info!(
         "Admin => Sign-in through the provider refused from {}: {sentence:?}",
         auth_api::client(peer)
     );
@@ -916,7 +916,7 @@ pub(crate) async fn callback(
                 roles,
                 groups,
             } = identity;
-            println!(
+            info!(
                 "Admin => {name:?} signed in through the provider from {} with the roles \
                  {roles:?} of the groups {:?}",
                 auth_api::client(peer),

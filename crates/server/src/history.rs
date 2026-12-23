@@ -114,7 +114,7 @@ impl History {
                     }
                 });
             if let Err(err) = sampler {
-                eprintln!("Admin => Statistics history not recorded: {err}");
+                error!("Admin => Statistics history not recorded: {err}");
             }
         });
     }
@@ -261,6 +261,7 @@ mod tests {
 
     #[test]
     fn a_dead_source_still_samples_the_servers() {
+        let _held = metrics::global().hold(BTreeSet::from([String::from("history-dead-source")]));
         metrics::global().record_http("history-dead-source", 200, Duration::from_millis(1));
         let history = History::default();
         let state = admin_state();

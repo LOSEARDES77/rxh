@@ -3427,6 +3427,102 @@ async fn health_follows_the_daemon_and_json_events_tell_its_life() {
     assert!(events.iter().all(|event| event["ts"].is_string()));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn every_line_of_a_daemon_with_json_logs_is_json() {
+    let (admin, web, direct, dead) = (
+        free_address(),
+        free_address(),
+        free_address(),
+        free_address(),
+    );
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let config = |format: &str| {
+        format!(
+            "[admin]\nlisten = \"{admin}\"\n[log]\nformat = \"{format}\"\naccess = false\n\
+             [upstream.api]\nbackends = [\"{dead}\"]\nhealth = {{ interval = \"100ms\" }}\n\
+             [[server]]\nlisten = \"{web}\"\nforward = \"@api\"\n\
+             [[server]]\nlisten = \"{direct}\"\nforward = \"{dead}\"\n"
+        )
+    };
+    std::fs::write(dir.join("rxh.toml"), config("json")).expect("write config");
+    let path = dir.join("out.log");
+    let run = || {
+        let output = std::fs::File::create(&path).expect("log");
+        let mut command = Command::new(RXH);
+        command
+            .current_dir(dir)
+            .args(["run", "--config", "rxh.toml"])
+            .stdout(output.try_clone().expect("log"))
+            .stderr(output);
+        Daemon(command.spawn().expect("daemon starts"))
+    };
+    let log = || std::fs::read_to_string(&path).expect("log");
+    let wait_for = async |text: &str| {
+        for _ in 0..200 {
+            if log().contains(text) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no {text:?} in\n{}", log());
+    };
+    let parsed = |text: &str| -> Vec<serde_json::Value> {
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{err}: {line}")))
+            .collect()
+    };
+
+    let mut daemon = run();
+    wait_for("is unhealthy").await;
+    let _ = try_get(direct).await;
+    wait_for(&format!("dial {dead} failed")).await;
+    std::fs::write(dir.join("rxh.toml"), "nonsense").expect("write config");
+    assert_failure(&rxh(dir, admin, &["--admin", &admin.to_string(), "reload"]));
+
+    // A reload changes the format, in both directions.
+    let json = log();
+    std::fs::write(dir.join("rxh.toml"), config("text")).expect("write config");
+    assert_success(&rxh(dir, admin, &["reload"]));
+    wait_for("\nMain => Reload complete\n").await;
+    std::fs::write(dir.join("rxh.toml"), config("json")).expect("write config");
+    assert_success(&rxh(dir, admin, &["reload"]));
+    let before = log().len();
+    assert_success(&rxh(dir, admin, &["stop"]));
+    daemon.0.wait().expect("daemon exits");
+
+    let mut lines = parsed(&json);
+    lines.extend(parsed(&log()[before..]));
+    for line in &lines {
+        let level = line["level"].as_str().expect("a level");
+        assert!(["info", "warn", "error"].contains(&level), "{line}");
+        assert!(line["ts"].is_string() && line["msg"].is_string(), "{line}");
+    }
+    let level = |text: &str| -> &serde_json::Value {
+        let line = lines
+            .iter()
+            .find(|line| line["msg"].as_str().is_some_and(|msg| msg.contains(text)));
+        &line.unwrap_or_else(|| panic!("no {text:?}"))["level"]
+    };
+    assert_eq!(level("Main => Configuration file"), "info");
+    assert_eq!(level("is unhealthy"), "error");
+    assert_eq!(level(&format!("dial {dead} failed")), "error");
+    assert_eq!(level("Shutdown complete"), "info");
+
+    // One that cannot start says so in JSON too.
+    let _taken = std::net::TcpListener::bind(web).expect("free again");
+    let mut failed = run();
+    assert!(!failed.0.wait().expect("ends").success());
+    let lines = parsed(&log());
+    let last = lines.last().expect("a line");
+    assert_eq!(last["level"], "error");
+    let message = last["msg"].as_str().expect("a message");
+    assert!(
+        message.starts_with("rxh: ") && message.contains("cannot listen on"),
+        "{message}"
+    );
+}
+
 /// Backend that switches protocols and then echoes.
 #[cfg(target_os = "linux")]
 async fn upgrading_backend() -> SocketAddr {

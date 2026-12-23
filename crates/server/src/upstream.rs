@@ -83,7 +83,7 @@ where
                 Err(err) => {
                     selection.upstream.record_failure();
                     selection.upstream.record_dial_error(&err);
-                    eprintln!(
+                    error!(
                         "{} => dial {} failed: {err}",
                         pool.name(),
                         selection.upstream.address()
@@ -134,7 +134,7 @@ async fn acquire(
     let limit = pool.settings().queue_timeout;
     let acquire = pool.acquire_avoiding(context, tried);
     tokio::time::timeout(limit, acquire).await.map_err(|_| {
-        eprintln!(
+        warn!(
             "{} => no backend below max_connections within {limit:?}",
             pool.name()
         );

@@ -168,6 +168,30 @@ async fn a_peer_with_another_secret_is_ignored() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn datagrams_with_another_secret_are_counted() {
+    let (admin, cluster) = (free_address(), free_udp_address());
+    let text = format!(
+        "[admin]\nlisten = \"{admin}\"\n\n\
+         [cluster]\nlisten = \"{cluster}\"\npeers = [\"127.0.0.1:1\"]\nsecret = \"{SECRET}\"\n"
+    );
+    let config = Config::from_toml(&text).unwrap();
+    let _daemon = Running(tokio::task::spawn(Daemon::from_config(config).run()));
+    util::eventually(async || TcpStream::connect(admin).await.is_ok()).await;
+    let count = async |line: &str| {
+        let (_, _, body) = util::get(admin, "/metrics").await;
+        String::from_utf8_lossy(&body).contains(line)
+    };
+    let secret = "rxh_cluster_refused_datagrams_total{reason=\"secret\"}";
+    assert!(count(&format!("{secret} 0\n")).await);
+
+    let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..3 {
+        stranger.send_to(&[7; 200], cluster).unwrap();
+    }
+    util::eventually(async || count(&format!("{secret} 3\n")).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_busy_cluster_address_fails_startup() {
     let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
     let text = format!(

@@ -51,7 +51,7 @@ pub(crate) async fn watch(kind: CatalogKind, settings: Catalog, updates: Updates
             }
             Err(reason) => {
                 if reason != last_error {
-                    eprintln!(
+                    warn!(
                         "{} => {endpoint}: {reason}, retrying every {:?}",
                         source.label(),
                         settings.refresh

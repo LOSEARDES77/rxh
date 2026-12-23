@@ -184,7 +184,7 @@ mod linux {
     pub(crate) fn warn_unused() {
         for socket in inherited() {
             if !socket.used.load(Ordering::Relaxed) {
-                eprintln!(
+                warn!(
                     "Main => systemd passed a socket {} that no listener uses",
                     socket.address
                 );
@@ -198,7 +198,7 @@ mod linux {
             return;
         };
         if let Err(err) = send(&path, state) {
-            eprintln!("Main => Cannot notify systemd: {err}");
+            error!("Main => Cannot notify systemd: {err}");
         }
     }
 

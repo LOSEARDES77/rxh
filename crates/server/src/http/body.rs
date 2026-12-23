@@ -563,7 +563,7 @@ impl<R: AsyncRead + Unpin> hyper::body::Body for ReaderBody<R> {
                     .as_ref()
                     .and_then(|slot| slot.lock().ok()?.take());
                 Poll::Ready(Some(Err(source.unwrap_or_else(|| {
-                    eprintln!("read error on {}: {err}", this.label);
+                    error!("read error on {}: {err}", this.label);
                     BodyError::Io(err)
                 }))))
             }

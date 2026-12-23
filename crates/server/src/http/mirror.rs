@@ -87,8 +87,8 @@ impl Mirror {
             let name = group.pool.name();
             match tokio::time::timeout(TIMEOUT, copy(&group, request, &client)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => eprintln!("{} => mirror @{name}: {err}", site.log_name),
-                Err(_) => eprintln!(
+                Ok(Err(err)) => warn!("{} => mirror @{name}: {err}", site.log_name),
+                Err(_) => warn!(
                     "{} => mirror @{name}: no complete response within {TIMEOUT:?}",
                     site.log_name
                 ),
