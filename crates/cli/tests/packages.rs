@@ -299,8 +299,10 @@ fn pkgbuild_installs_the_archive() {
         "pkgbuild.sh",
         &[Path::new(VERSION), &sums(dir.path(), VERSION)],
     ));
+    // AUR versions cannot hold `-`: a pre-release loses it.
+    let pkgver = VERSION.replace('-', "");
     assert!(
-        pkgbuild.contains(&format!("\npkgver={VERSION}\n")),
+        pkgbuild.contains(&format!("\npkgver={pkgver}\n")),
         "{pkgbuild}"
     );
     assert!(pkgbuild.contains(&format!(

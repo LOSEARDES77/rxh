@@ -19,7 +19,7 @@ This file orders the work into milestones. The detail lives elsewhere:
 Milestones are ordered by value, not by date. Version numbers are a plan,
 not a promise. An item moves to [CHANGELOG.md](CHANGELOG.md) when it ships.
 
-## Where RXH is today (0.3.0, unreleased)
+## Where RXH is today (0.4.0-rc.1)
 
 - HTTP/1.1, HTTP/2, HTTP/3, WebSocket, TCP and UDP proxying with one pool model.
 - Every Caddy load balancing policy (with nested `fallback`), retries with

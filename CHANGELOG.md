@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.4.0-rc.1 (2026-12-23)
+
+Read these before upgrading from 0.3.0. [docs/migration.md](docs/migration.md)
+has examples for the first two:
+
+- `serve` hides names that start with a dot and does not list directories.
+- `uri = "/old"` matches whole path segments: check the entries that protect a
+  path.
+- A refused connection goes to the other backends of the pool by default
+  (`retries = 0` turns it off).
+- `rxh service rm ADDRESS` asks which one when several services match.
+- Every `tls` server redirects HTTP to HTTPS (`https_redirect = false` turns it
+  off).
+- The packages install `/etc/rxh/rxh.toml` as `0640 root:rxh`.
+
 ### Added
 
 - `rxh_cluster_refused_datagrams_total{reason}` counts the cluster datagrams an
