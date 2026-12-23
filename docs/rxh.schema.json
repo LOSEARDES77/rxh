@@ -582,6 +582,10 @@
             "address": {
               "type": "string"
             },
+            "backup": {
+              "type": "boolean",
+              "default": false
+            },
             "weight": {
               "type": "integer",
               "format": "uint32",
@@ -2710,9 +2714,12 @@
           "default": "3s"
         },
         "max_connections": {
-          "type": "integer",
+          "description": "Maximum number of concurrent client connections, or of sessions of a\n`udp` server. By default 7/16 of the files the process may open, up\nto 65536, and 1024 sessions for `udp`.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint",
-          "default": 1024,
           "minimum": 0
         },
         "max_connections_per_ip": {
@@ -3350,10 +3357,12 @@
           "default": "1m"
         },
         "retries": {
-          "description": "Extra attempts after a failed connection (Caddy `lb_retries`).",
-          "type": "integer",
+          "description": "Extra attempts after a failed connection (Caddy `lb_retries`), and\nfor the requests of `retry_match` after a failure later on. Unset,\na failed connection sends the request to each other backend once,\nand nothing else is tried again. `0` never tries again.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
-          "default": 0,
           "minimum": 0
         },
         "retry_budget": {

@@ -2,8 +2,10 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::net::IpAddr;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
 use hyper::client::conn::http1;
@@ -12,15 +14,31 @@ use hyper::{HeaderMap, Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use rxh_core::config::{self, UpstreamGroup, UpstreamTls};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::admin_guard::AdminGuard;
 use crate::http::body::{self, Guarded};
 use crate::http::headers;
 use crate::http::response::{self, BoxResponse};
+use crate::session::{self, Attempts};
 use crate::stream::Dialer;
 
 /// Bytes of a password that bcrypt looks at.
 const BCRYPT_MAX: usize = 72;
+
+/// Passwords compared at a time, for all the sites of the process: half of
+/// the processors, so that guessing passwords leaves the rest to the other
+/// requests. The admin API has its own.
+static HASHING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let processors = thread::available_parallelism().map_or(1, usize::from);
+    Arc::new(Semaphore::new((processors / 2).max(1)))
+});
+
+/// Time a request waits for its turn in [`HASHING`].
+#[cfg(not(test))]
+const HASH_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const HASH_WAIT: Duration = Duration::from_millis(300);
 
 /// Runtime state of one `basic_auth` table.
 #[derive(Debug)]
@@ -34,6 +52,9 @@ pub(crate) struct BasicAuth {
     /// milliseconds, and browsers send the credentials with every request.
     /// One entry per user at most, since only correct passwords get in.
     verified: Mutex<HashSet<[u8; 32]>>,
+
+    /// Wrong passwords of each client.
+    failures: Mutex<Attempts>,
 }
 
 impl BasicAuth {
@@ -44,11 +65,15 @@ impl BasicAuth {
             challenge: HeaderValue::from_str(&challenge)
                 .expect("the configuration parser checked the realm"),
             verified: Mutex::default(),
+            failures: Mutex::default(),
         }
     }
 
-    /// Returns true if `headers` carry the name and password of a user.
-    pub(crate) async fn permits(&self, headers: &HeaderMap) -> bool {
+    /// `None` if `headers`, sent by `client`, carry the name and password of
+    /// a user, else the answer. A client that sent too many wrong passwords
+    /// gets `429` for any that is not known to be right, without a look at
+    /// it.
+    pub(crate) async fn check(&self, headers: &HeaderMap, client: IpAddr) -> Option<BoxResponse> {
         let credentials = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -56,7 +81,7 @@ impl BasicAuth {
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
             .and_then(|(_, credentials)| config::BasicAuth::decode_credentials(credentials));
         let Some((user, password)) = credentials else {
-            return false;
+            return Some(self.challenge());
         };
 
         // Only what bcrypt compares, or a user could fill the set with
@@ -69,17 +94,45 @@ impl BasicAuth {
             .finalize()
             .into();
         if self.verified().contains(&digest) {
-            return true;
+            return None;
+        }
+
+        let client = session::client(client);
+        let is_limited = || self.failures().are_too_many(client, Instant::now());
+        if is_limited() {
+            return Some(response::too_many_requests(session::LOCKOUT));
+        }
+        let permit = Arc::clone(&HASHING).acquire_owned();
+        let Ok(Ok(permit)) = tokio::time::timeout(HASH_WAIT, permit).await else {
+            return Some(response::too_many_requests(Duration::from_secs(1)));
+        };
+        // What requests sent at the same time found out in the meantime.
+        if self.verified().contains(&digest) {
+            return None;
+        }
+        if is_limited() {
+            return Some(response::too_many_requests(session::LOCKOUT));
         }
 
         let users = Arc::clone(&self.users);
-        let verified = tokio::task::spawn_blocking(move || users.verify(&user, &password))
-            .await
-            .unwrap_or(false);
-        if verified {
+        // The permit lasts as long as the work, also when the client leaves.
+        let work = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            users.verify(&user, &password)
+        });
+        if work.await.unwrap_or(false) {
             self.verified().insert(digest);
+            None
+        } else {
+            self.failures().count(client, Instant::now());
+            Some(self.challenge())
         }
-        verified
+    }
+
+    fn failures(&self) -> MutexGuard<'_, Attempts> {
+        self.failures
+            .lock()
+            .expect("nothing panics while holding the failures")
     }
 
     fn verified(&self) -> MutexGuard<'_, HashSet<[u8; 32]>> {
@@ -89,7 +142,7 @@ impl BasicAuth {
     }
 
     /// `401 Unauthorized` asking for credentials.
-    pub(crate) fn challenge(&self) -> BoxResponse {
+    fn challenge(&self) -> BoxResponse {
         let mut response = response::plain(StatusCode::UNAUTHORIZED, "HTTP 401 UNAUTHORIZED\n");
         response
             .headers_mut()
@@ -200,5 +253,38 @@ impl ForwardAuth {
             response.map(|incoming| Guarded::new(body::incoming(incoming), sender).boxed());
         headers::remove_hop_by_hop(response.headers_mut());
         Some(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn passwords_wait_for_their_turn_and_known_ones_do_not() {
+        let hash = bcrypt::hash("secret", 4).unwrap();
+        let auth = BasicAuth::new(&config::BasicAuth {
+            realm: String::from("a"),
+            users: BTreeMap::from([(String::from("alice"), hash)]),
+        });
+        let client = IpAddr::from([192, 0, 2, 1]);
+        let check = async |credentials: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static(credentials));
+            let answer = auth.check(&headers, client).await;
+            answer.map_or(StatusCode::OK, |answer| answer.status())
+        };
+        // base64 of "alice:secret" and of "alice:wrong".
+        let (right, wrong) = ("Basic YWxpY2U6c2VjcmV0", "Basic YWxpY2U6d3Jvbmc=");
+        assert_eq!(check(right).await, StatusCode::OK);
+
+        let all = u32::try_from(HASHING.available_permits()).unwrap();
+        let busy = HASHING.acquire_many(all).await.unwrap();
+        assert_eq!(check(wrong).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(check(right).await, StatusCode::OK);
+        drop(busy);
+        assert_eq!(check(wrong).await, StatusCode::UNAUTHORIZED);
     }
 }

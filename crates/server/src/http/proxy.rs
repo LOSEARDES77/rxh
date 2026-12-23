@@ -308,10 +308,12 @@ pub(crate) async fn forward(
     // Like Caddy, bodyless requests with a retryable method (safe methods
     // unless `retry_match.method` says otherwise) are retried on another
     // backend when the round trip fails after connecting, or when the
-    // response status matches `retry_match.status`.
+    // response status matches `retry_match.status`. A request without an
+    // answer in time may still be running there, so after that only the
+    // idempotent ones are, whatever `retry_match.method` says.
     let default_match = RetryMatch::default();
     let retry_match = settings.retry_match.as_ref().unwrap_or(&default_match);
-    let mut round_trip_retries = settings.retries;
+    let mut round_trip_retries = settings.retries.unwrap_or(0);
     if settings.try_duration.is_some() {
         round_trip_retries = round_trip_retries.max(1);
     }
@@ -322,11 +324,11 @@ pub(crate) async fn forward(
         && hyper::body::Body::is_end_stream(outgoing.body()))
     .then(|| head(&outgoing));
     let first_try = Instant::now();
-    let in_budget = |retries: u32| {
+    let in_budget = |retries: u32, tried: &[Arc<Upstream>]| {
         retries > 0
-            && settings
-                .try_duration
-                .is_none_or(|limit| first_try.elapsed() + settings.try_interval < limit)
+            && settings.try_duration.is_none_or(|limit| {
+                first_try.elapsed() + upstream::wait_before_retry(&group.pool, tried) < limit
+            })
     };
 
     // Counts the request against `retry_budget` from its first retry or hedge.
@@ -409,24 +411,44 @@ pub(crate) async fn forward(
         let address = selection.upstream.address();
         // The attempt already told passive health checks and the log.
         let Some(sent) = sent else {
-            return response::gateway_timeout();
+            tried.push(Arc::clone(&selection.upstream));
+            match &replay {
+                Some(head)
+                    if head.method().is_idempotent()
+                        && in_budget(round_trip_retries, &tried)
+                        && group.pool.allow_retry(&mut retry_permit) =>
+                {
+                    selection.upstream.record_retry();
+                    round_trip_retries -= 1;
+                    outgoing = rebuild(head);
+                    continue;
+                }
+                _ => return response::gateway_timeout(),
+            }
         };
+        let unwanted = match &sent {
+            Ok((response, _)) => {
+                replay.is_some() && retry_match.retries_status(response.status().as_u16())
+            }
+            Err(SendError::Stale(_)) => false,
+            Err(_) => true,
+        };
+        if unwanted {
+            tried.push(Arc::clone(&selection.upstream));
+        }
 
         match sent {
-            Ok((unwanted, _))
-                if replay.is_some()
-                    && in_budget(round_trip_retries)
-                    && retry_match.retries_status(unwanted.status().as_u16())
+            Ok((response, _))
+                if unwanted
+                    && in_budget(round_trip_retries, &tried)
                     && group.pool.allow_retry(&mut retry_permit) =>
             {
                 // The response is dropped unread; another backend gets the request.
                 selection
                     .upstream
-                    .record_response(unwanted.status().as_u16(), started.elapsed());
+                    .record_response(response.status().as_u16(), started.elapsed());
                 selection.upstream.record_retry();
-                tried.push(Arc::clone(&selection.upstream));
                 round_trip_retries -= 1;
-                tokio::time::sleep(settings.try_interval).await;
                 outgoing = rebuild(replay.as_ref().expect("guard checked replay"));
             }
             Ok(sent) => break (selection, guard, started, upload, sent),
@@ -471,13 +493,11 @@ pub(crate) async fn forward(
                 eprintln!("{} => upstream {address} failed: {err}", site.log_name);
                 match &replay {
                     Some(head)
-                        if in_budget(round_trip_retries)
+                        if in_budget(round_trip_retries, &tried)
                             && group.pool.allow_retry(&mut retry_permit) =>
                     {
                         selection.upstream.record_retry();
-                        tried.push(Arc::clone(&selection.upstream));
                         round_trip_retries -= 1;
-                        tokio::time::sleep(settings.try_interval).await;
                         outgoing = rebuild(head);
                     }
                     _ => return response::bad_gateway(),
@@ -740,19 +760,23 @@ impl Exchange<'_> {
     }
 
     /// Backend for a hedge: one the policy picks that is not `first`, without
-    /// waiting in the queue. `None` when the policy keeps picking `first`,
-    /// as hash and sticky policies do.
+    /// waiting in the queue. `None` when there is no other one.
     fn acquire_other(
         self,
         context: &SelectContext<'_>,
         first: &Arc<Upstream>,
     ) -> Option<(Selection, RequestGuard)> {
-        let acquired = self
-            .group
-            .pool
-            .try_acquire_avoiding(context, slice::from_ref(first))?;
-        // The pool falls back to `first` when no other backend is available.
-        (!Arc::ptr_eq(&acquired.0.upstream, first)).then_some(acquired)
+        let pool = &self.group.pool;
+        // `first` works, if slowly: no reason to use a backup.
+        let is_spare = |upstream: &Arc<Upstream>| {
+            upstream.is_backup() == first.is_backup()
+                && upstream.is_available()
+                && !Arc::ptr_eq(upstream, first)
+        };
+        if !pool.upstreams().iter().any(is_spare) {
+            return None;
+        }
+        pool.try_acquire_avoiding(context, slice::from_ref(first))
     }
 }
 

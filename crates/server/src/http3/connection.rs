@@ -17,7 +17,7 @@ use http::{HeaderMap, HeaderValue, Request, Response, Version};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, SizeHint};
 use quinn::{ConnectionError as QuicError, Incoming};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 
@@ -77,7 +77,7 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
         let _ = incoming.retry();
         return;
     }
-    let Ok(_permit) = Arc::clone(&listener.permits).try_acquire_owned() else {
+    let Some(_permit) = place(&listener).await else {
         incoming.refuse();
         return;
     };
@@ -120,7 +120,13 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
         .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
         .and_then(|chain| tls::client_subject(&chain));
     let service = context
-        .http_service(peer, listener.address, client_subject, None)
+        .http_service(
+            peer,
+            listener.address,
+            client_subject,
+            None,
+            Arc::new(Activity::new()),
+        )
         .expect("HTTP/3 listeners belong to HTTP servers");
 
     // h3 buffers a whole HEADERS frame before it decodes it and checks its
@@ -154,6 +160,7 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
         }
     };
 
+    let _listed = context.connections.list(&activity);
     let mut waiting_for_head = true;
     // The ID this side's GOAWAY carries, once sent.
     let mut goaway = None;
@@ -183,6 +190,8 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
         if (goaway.is_some() || received_goaway) && requests.is_empty() {
             break true;
         }
+        // A stream whose head did not arrive yet is a request too.
+        let no_requests = requests.is_empty();
         tokio::select! {
             // Still polled after this side's GOAWAY: h3 rejects the streams
             // above its ID, this loop the one at it.
@@ -214,9 +223,15 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
                 }
                 waiting_for_head = false;
             }
-            // `idle_timeout` with no request in flight: GOAWAY, so the
-            // client knows nothing it sent was dropped unseen, then close.
-            () = &mut idle => {
+            // `idle_timeout` with no request in flight, or another client
+            // needs the place: GOAWAY, so the client knows nothing it sent
+            // was dropped unseen, then close.
+            () = async {
+                tokio::select! {
+                    () = &mut idle => {}
+                    () = activity.closes_for_others(), if no_requests => {}
+                }
+            } => {
                 if goaway.is_none() {
                     tokio::select! {
                         _ = accepted.send_goaway(&mut connection) => {}
@@ -237,6 +252,24 @@ pub(super) async fn serve_connection(incoming: Incoming, listener: Arc<Listener>
         }
     }
     quic.close(listener::no_error(), b"");
+}
+
+/// Longest wait of a new client for the idle connections closed for it.
+/// Clients send their first packet again after a second.
+const PLACE_WAIT: Duration = Duration::from_millis(900);
+
+/// A place under `max_connections`, once idle connections were closed if it
+/// takes that. `None` when no connection is idle or none made room in time.
+async fn place(listener: &Listener) -> Option<OwnedSemaphorePermit> {
+    let permits = &listener.permits;
+    if let Ok(permit) = Arc::clone(permits).try_acquire_owned() {
+        return Some(permit);
+    }
+    if !listener.context.close_idle() {
+        return None;
+    }
+    let permit = Arc::clone(permits).acquire_owned();
+    tokio::time::timeout(PLACE_WAIT, permit).await.ok()?.ok()
 }
 
 /// Whether an incoming connection must prove its address with a Retry

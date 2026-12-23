@@ -220,6 +220,7 @@ mod linux {
                 Ok(())
             });
         }
+        crate::descriptors::restore_limit_in(&mut command);
         let mut child = command.spawn()?;
         // The read below ends when the new process closes its write end, so
         // this one must not keep a copy.

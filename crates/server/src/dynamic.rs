@@ -10,6 +10,7 @@ use hickory_resolver::proto::rr::RData;
 use hickory_resolver::proto::rr::rdata::SRV;
 use hickory_resolver::{Resolver, TokioResolver};
 use rxh_core::config::{Backend, DynamicUpstreams, IpVersion};
+use rxh_core::pool::Pool;
 use tokio::time::MissedTickBehavior;
 
 use crate::registry::Group;
@@ -20,8 +21,20 @@ pub(crate) async fn run(group: Arc<Group>) {
     let Some(settings) = group.pool.settings().dynamic.clone() else {
         return;
     };
-    let resolver = match build_resolver(&settings) {
-        Ok(resolver) => resolver,
+    // One for each family, as one lookup of both says nothing about the
+    // half that failed.
+    let versions = match (settings.srv.is_some(), settings.versions.as_deref()) {
+        // Only the address of the DNS server matters for these.
+        (true, _) => &[IpVersion::Ipv4][..],
+        (false, None) => &[IpVersion::Ipv4, IpVersion::Ipv6],
+        (false, Some(versions)) => versions,
+    };
+    let resolvers: Result<Vec<_>, String> = versions
+        .iter()
+        .map(|version| Ok((*version, build_resolver(&settings, *version)?)))
+        .collect();
+    let resolvers = match resolvers {
+        Ok(resolvers) => resolvers,
         Err(reason) => {
             eprintln!(
                 "{} => dynamic upstreams disabled: {reason}",
@@ -35,14 +48,17 @@ pub(crate) async fn run(group: Arc<Group>) {
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        match lookup(&resolver, &settings).await {
+        match lookup(&resolvers, &settings, &group.pool).await {
             Ok(backends) => group.pool.sync_dynamic(backends),
             Err(reason) => eprintln!("{} => dns refresh failed: {reason}", group.pool.name()),
         }
     }
 }
 
-fn build_resolver(settings: &DynamicUpstreams) -> Result<TokioResolver, String> {
+fn build_resolver(
+    settings: &DynamicUpstreams,
+    version: IpVersion,
+) -> Result<TokioResolver, String> {
     let mut builder = if settings.resolvers.is_empty() {
         Resolver::builder_tokio().map_err(|err| err.to_string())?
     } else {
@@ -65,19 +81,20 @@ fn build_resolver(settings: &DynamicUpstreams) -> Result<TokioResolver, String> 
     };
     // The refresh interval is the only cache.
     builder.options_mut().cache_size = 0;
-    builder.options_mut().ip_strategy = match settings.versions.as_deref().unwrap_or_default() {
-        [IpVersion::Ipv4] => LookupIpStrategy::Ipv4Only,
-        [IpVersion::Ipv6] => LookupIpStrategy::Ipv6Only,
-        _ => LookupIpStrategy::Ipv4AndIpv6,
+    builder.options_mut().ip_strategy = match version {
+        IpVersion::Ipv4 => LookupIpStrategy::Ipv4Only,
+        IpVersion::Ipv6 => LookupIpStrategy::Ipv6Only,
     };
     builder.build().map_err(|err| err.to_string())
 }
 
 async fn lookup(
-    resolver: &TokioResolver,
+    resolvers: &[(IpVersion, TokioResolver)],
     settings: &DynamicUpstreams,
+    pool: &Pool,
 ) -> Result<Vec<Backend>, String> {
     if let Some(name) = &settings.srv {
+        let (_, resolver) = resolvers.first().expect("there is one for srv");
         let lookup = resolver
             .srv_lookup(name.as_str())
             .await
@@ -98,11 +115,42 @@ async fn lookup(
         .rsplit_once(':')
         .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
         .ok_or_else(|| format!("invalid dynamic.a {name:?}"))?;
-    let lookup = resolver
-        .lookup_ip(host)
-        .await
-        .map_err(|err| format!("a {name}: {err}"))?;
-    Ok(ip_backends(lookup.iter(), port))
+    let mut ips: Vec<IpAddr> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut found = false;
+    for (version, resolver) in resolvers {
+        match resolver.lookup_ip(host).await {
+            Ok(lookup) => {
+                found = true;
+                ips.extend(lookup.iter());
+            }
+            Err(err) => {
+                // The name has no address of the family: the usual case.
+                let is_answer = err.is_no_records_found();
+                errors.push(format!("a {name} ({version:?}): {err}"));
+                if !is_answer {
+                    ips.extend(members(pool, *version, port));
+                }
+            }
+        }
+    }
+    if !found {
+        return Err(errors.join(", "));
+    }
+    Ok(ip_backends(ips, port))
+}
+
+/// Addresses of `version` that an earlier lookup gave `pool`.
+fn members(pool: &Pool, version: IpVersion, port: u16) -> Vec<IpAddr> {
+    let upstreams = pool.upstreams();
+    let dynamic = upstreams.iter().filter(|upstream| upstream.is_dynamic());
+    dynamic
+        .filter_map(|upstream| upstream.address().parse().ok())
+        .filter(|address: &SocketAddr| {
+            address.port() == port && address.is_ipv4() == (version == IpVersion::Ipv4)
+        })
+        .map(|address| address.ip())
+        .collect()
 }
 
 /// Backends for resolved IPs, sorted and without duplicates.
@@ -139,6 +187,7 @@ pub(crate) fn srv_backends<'a>(records: impl IntoIterator<Item = &'a SRV>) -> Ve
             address,
             // Weight 0 means "rarely" in SRV but would disable the member here.
             weight: u32::from(srv.weight).max(1),
+            backup: false,
         });
     }
     backends
@@ -166,7 +215,8 @@ mod tests {
                 Backend::new("a.example.com:8080"),
                 Backend {
                     address: "b.example.com:8081".into(),
-                    weight: 5
+                    weight: 5,
+                    backup: false,
                 },
             ]
         );

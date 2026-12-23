@@ -247,7 +247,9 @@ A release people can run without reading the source.
       rules, access lines with what was really sent, a stricter `rxh validate`,
       the CLI over HTTPS, reloads that keep the health of the backends,
       `strip_prefix`, paths by whole segments, by regular expression and in any
-      case, `X-Request-Id`.
+      case, `X-Request-Id`, hidden dotfiles, `try_files`, a cache that shares
+      misses, failover by default, `backup` backends, room for new clients at
+      the connection limit, limits for wrong passwords.
 
 ## Near future plans
 

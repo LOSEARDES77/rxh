@@ -83,10 +83,8 @@ struct Tables {
     failures: HashMap<(String, Option<IpAddr>), Failures>,
     /// Size of `failures` from which its stale entries are removed.
     prune_failures_at: usize,
-    /// When each client tried to sign in, within the last minute.
-    attempts: HashMap<IpAddr, VecDeque<Instant>>,
-    /// Size of `attempts` from which its stale entries are removed.
-    prune_attempts_at: usize,
+    /// When each client tried to sign in.
+    attempts: Attempts,
 }
 
 impl Default for Tables {
@@ -95,8 +93,7 @@ impl Default for Tables {
             sessions: HashMap::new(),
             failures: HashMap::new(),
             prune_failures_at: PRUNE_ABOVE,
-            attempts: HashMap::new(),
-            prune_attempts_at: PRUNE_ABOVE,
+            attempts: Attempts::default(),
         }
     }
 }
@@ -104,14 +101,14 @@ impl Default for Tables {
 /// What the limits count as one client: an IPv4 address, also when it comes
 /// mapped in an IPv6 one, or the /64 of an IPv6 address, since one host
 /// usually has all of its /64 to send from.
-fn client(address: Option<IpAddr>) -> Option<IpAddr> {
-    address.map(|address| match address.to_canonical() {
+pub(crate) fn client(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
         IpAddr::V6(address) => {
             let network = u128::from(address) & !u128::from(u64::MAX);
             IpAddr::V6(Ipv6Addr::from(network))
         }
         v4 @ IpAddr::V4(_) => v4,
-    })
+    }
 }
 
 /// The size a table is next pruned at, once it holds `len` live entries:
@@ -191,7 +188,7 @@ impl Sessions {
 
     /// Forgets the failed sign-ins as `name` from `address`, after a good one.
     pub(crate) fn forget(&self, name: &str, address: Option<IpAddr>) {
-        let key = (name.to_owned(), client(address));
+        let key = (name.to_owned(), address.map(client));
         self.lock().failures.remove(&key);
     }
 
@@ -199,7 +196,7 @@ impl Sessions {
     /// sign-in whose password was never compared. The attempt of the address
     /// stays counted.
     pub(crate) fn uncount(&self, name: &str, address: Option<IpAddr>) {
-        let key = (name.to_owned(), client(address));
+        let key = (name.to_owned(), address.map(client));
         if let Some(failures) = self.lock().failures.get_mut(&key) {
             failures.count = failures.count.saturating_sub(1);
         }
@@ -269,11 +266,11 @@ impl Sessions {
     }
 
     fn guess_at(&self, address: Option<IpAddr>, now: Instant) -> bool {
-        address_may_try(&mut self.lock(), client(address), now)
+        address_may_try(&mut self.lock(), address.map(client), now)
     }
 
     fn attempt_at(&self, name: &str, address: Option<IpAddr>, now: Instant) -> bool {
-        let address = client(address);
+        let address = address.map(client);
         let mut tables = self.lock();
         if !address_may_try(&mut tables, address, now) {
             return false;
@@ -319,23 +316,58 @@ fn address_may_try(tables: &mut Tables, address: Option<IpAddr>, now: Instant) -
     let Some(address) = address else {
         return true;
     };
-    let is_recent = |at: &Instant| now.saturating_duration_since(*at) < LOCKOUT;
-    // Clients that stopped trying leave once the table has grown.
-    if tables.attempts.len() >= tables.prune_attempts_at {
-        tables
-            .attempts
-            .retain(|_, times| times.back().is_some_and(is_recent));
-        tables.prune_attempts_at = next_prune(tables.attempts.len());
-    }
-    let times = tables.attempts.entry(address).or_default();
-    while times.front().is_some_and(|at| !is_recent(at)) {
-        times.pop_front();
-    }
-    if times.len() >= MAX_ATTEMPTS_PER_ADDRESS {
+    if tables.attempts.are_too_many(address, now) {
         return false;
     }
-    times.push_back(now);
+    tables.attempts.count(address, now);
     true
+}
+
+/// When each client (see [`client`]) tried a password, within the last
+/// [`LOCKOUT`].
+#[derive(Debug)]
+pub(crate) struct Attempts {
+    times: HashMap<IpAddr, VecDeque<Instant>>,
+    /// Size of `times` from which its stale entries are removed.
+    prune_at: usize,
+}
+
+impl Default for Attempts {
+    fn default() -> Self {
+        Self {
+            times: HashMap::new(),
+            prune_at: PRUNE_ABOVE,
+        }
+    }
+}
+
+impl Attempts {
+    /// Whether `client` made [`MAX_ATTEMPTS_PER_ADDRESS`] in the last
+    /// minute.
+    pub(crate) fn are_too_many(&mut self, client: IpAddr, now: Instant) -> bool {
+        let Some(times) = self.times.get_mut(&client) else {
+            return false;
+        };
+        while times.front().is_some_and(|at| !is_recent(*at, now)) {
+            times.pop_front();
+        }
+        times.len() >= MAX_ATTEMPTS_PER_ADDRESS
+    }
+
+    /// Counts one attempt of `client`.
+    pub(crate) fn count(&mut self, client: IpAddr, now: Instant) {
+        // Clients that stopped trying leave once the table has grown.
+        if self.times.len() >= self.prune_at {
+            self.times
+                .retain(|_, times| times.back().is_some_and(|at| is_recent(*at, now)));
+            self.prune_at = next_prune(self.times.len());
+        }
+        self.times.entry(client).or_default().push_back(now);
+    }
+}
+
+fn is_recent(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) < LOCKOUT
 }
 
 fn expired(session: &Session, now: Instant) -> bool {
@@ -712,13 +744,13 @@ mod tests {
         let small = filled(100);
         assert!(small.attempt_at("ana", address(5000), later));
         assert_eq!(small.lock().failures.len(), 101);
-        assert_eq!(small.lock().attempts.len(), 101);
+        assert_eq!(small.lock().attempts.times.len(), 101);
 
         // Once the tables are large the stale entries go, all at once.
         let large = filled(1024);
         assert!(large.attempt_at("ana", address(5000), later));
         assert_eq!(large.lock().failures.len(), 1);
-        assert_eq!(large.lock().attempts.len(), 1);
+        assert_eq!(large.lock().attempts.times.len(), 1);
         // And while they are live they stay, however many they are.
         let live = filled(1500);
         assert!(live.attempt_at("ana", address(5000), start));

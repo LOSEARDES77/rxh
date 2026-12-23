@@ -47,7 +47,7 @@ policy = "least_conn"          # random | random_choose | first | round_robin |
 # retry_match = { method = ["GET", "POST"], status = ["502", "5xx"] }  # lb_retry_match
 retries = 2                    # extra attempts after a failure (lb_retries)
 # try_duration = "5s"          # keep retrying this long (lb_try_duration)
-try_interval = "250ms"         # wait between attempts (lb_try_interval)
+try_interval = "250ms"         # wait before repeating a backend (lb_try_interval)
 dial_timeout = "3s"
 # response_header_timeout = "30s"  # 504 when the backend sends no headers in time
 # read_timeout = "1m"              # upstream read without progress fails
@@ -125,7 +125,7 @@ forward = "@api"
 [[server]]
 name = "edge"
 listen = ["0.0.0.0:8100", "[::]:8100"]
-max_connections = 1024
+max_connections = 20000        # default: from the limit of open files
 http2 = true
 read_header_timeout = "10s"    # clients must send request headers in time
 read_body_timeout = "60s"      # 408 when an upload stops moving for this long

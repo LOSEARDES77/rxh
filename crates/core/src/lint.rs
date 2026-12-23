@@ -237,6 +237,14 @@ fn lint_pool(label: &str, group: &UpstreamGroup, findings: &mut Vec<Finding>) {
             )));
         }
     }
+    if !group.backends.is_empty()
+        && group.dynamic.is_none()
+        && group.backends.iter().all(|backend| backend.backup)
+    {
+        findings.push(Finding::warning(format!(
+            "{label}: every backend is a backup, so backup changes nothing"
+        )));
+    }
     if let Some(passive) = &group.passive
         && passive.fail_duration.is_zero()
         && passive.unhealthy_request_count == 0
@@ -470,6 +478,22 @@ mod tests {
         assert!(others.is_empty(), "{text}: {others:?}");
         assert_eq!(found.len(), 1, "{text}: {found:?}");
         assert!(found[0].contains(expected), "{text}: {found:?}");
+    }
+
+    #[test]
+    fn a_pool_of_backups_only() {
+        let pool = |other: &str| {
+            format!(
+                "{LISTEN}forward = {{ backends = [{{ address = \"127.0.0.1:2\", backup = true }}, \
+                 {{ address = \"127.0.0.1:3\", backup = {other} }}] }}\n"
+            )
+        };
+        assert_only(
+            &pool("true"),
+            Severity::Warning,
+            "every backend is a backup",
+        );
+        assert_eq!(findings(&pool("false")), (vec![], vec![]));
     }
 
     #[test]

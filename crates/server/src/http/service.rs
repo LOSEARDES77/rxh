@@ -6,8 +6,8 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http_body_util::BodyExt;
@@ -447,11 +447,29 @@ impl Site {
 /// Lets the connection task know that requests arrived, which matters for
 /// graceful shutdown: idle keep-alive connections are closed, connections
 /// that never sent a request are left alone until they do.
-#[derive(Debug, Default)]
+///
+/// It also tells how long a connection is idle, and carries the request to
+/// close it for a new client (see [`crate::idle`]).
+#[derive(Debug)]
 pub(crate) struct Activity {
     pub(crate) requests: AtomicUsize,
     in_flight: AtomicUsize,
     pub(crate) notify: Notify,
+    /// [`uptime`] at the end of the last request, or when the connection was
+    /// accepted, in milliseconds.
+    idle_since: AtomicU64,
+    asked_to_close: AtomicBool,
+    close: Notify,
+}
+
+/// Time since the first call in this process.
+fn uptime() -> Duration {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+fn uptime_millis() -> u64 {
+    u64::try_from(uptime().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Counts a request as in flight until dropped.
@@ -459,11 +477,59 @@ pub(crate) struct InFlight(Arc<Activity>);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
+        self.0.idle_since.store(uptime_millis(), Ordering::Relaxed);
         self.0.in_flight.fetch_sub(1, Ordering::Release);
     }
 }
 
 impl Activity {
+    /// Activity of a connection just accepted.
+    pub(crate) fn new() -> Self {
+        Self {
+            requests: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            notify: Notify::new(),
+            idle_since: AtomicU64::new(uptime_millis()),
+            asked_to_close: AtomicBool::new(false),
+            close: Notify::new(),
+        }
+    }
+
+    /// Time without a request in flight. `None` while there is one, and for
+    /// a connection that was asked to close already.
+    pub(crate) fn idle(&self) -> Option<Duration> {
+        if self.in_flight() > 0 || self.asked_to_close.load(Ordering::Relaxed) {
+            return None;
+        }
+        let since = self.idle_since.load(Ordering::Relaxed);
+        Some(Duration::from_millis(uptime_millis().saturating_sub(since)))
+    }
+
+    /// Asks the task of the connection to close it, see
+    /// [`Activity::closes_for_others`].
+    pub(crate) fn ask_to_close(&self) {
+        self.asked_to_close.store(true, Ordering::Release);
+        self.close.notify_waiters();
+    }
+
+    /// Completes once the connection was asked to close and has no request in
+    /// flight. A request that came in the meantime wins: the connection goes
+    /// on as if nobody had asked.
+    pub(crate) async fn closes_for_others(&self) {
+        loop {
+            let mut asked = std::pin::pin!(self.close.notified());
+            // Registered before the check, as in `first_request`.
+            asked.as_mut().enable();
+            if self.asked_to_close.load(Ordering::Acquire) {
+                if self.in_flight() == 0 {
+                    return;
+                }
+                self.asked_to_close.store(false, Ordering::Release);
+            }
+            asked.await;
+        }
+    }
+
     /// Requests whose response has not been fully sent yet.
     pub(crate) fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
@@ -612,16 +678,19 @@ impl Service {
         uri: &Uri,
         request_headers: &mut HeaderMap,
     ) -> Option<BoxResponse> {
+        if !route.authenticates() {
+            return None;
+        }
         let site = &route.site;
+        let (client_ip, trusted) =
+            headers::client_ip(self.peer.ip(), request_headers, &site.trusted_proxies);
         if let Some(basic_auth) = route.basic_auth.as_ref().or(site.basic_auth.as_ref())
-            && !basic_auth.permits(request_headers).await
+            && let Some(denied) = basic_auth.check(request_headers, client_ip).await
         {
-            return Some(basic_auth.challenge());
+            return Some(denied);
         }
 
         let forward_auth = route.forward_auth.as_ref().or(site.forward_auth.as_ref())?;
-        let (client_ip, trusted) =
-            headers::client_ip(self.peer.ip(), request_headers, &site.trusted_proxies);
         let forwarding = Forwarding {
             peer: self.peer,
             peer_ip: &self.peer_ip,

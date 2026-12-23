@@ -21,6 +21,7 @@
 //! | `rxh.health.uri`  | Path of the active HTTP health check of the pool          |
 //! | `rxh.health.interval` | Time between health checks (TCP without the URI)      |
 //! | `rxh.weight`      | Weight of the container in its pool                       |
+//! | `rxh.backup`      | `true`: only used while no other container of the pool is |
 //! | `rxh.network`     | Network the container is reached on (Docker, Swarm)       |
 //!
 //! Each pool becomes an upstream group without static backends plus one
@@ -473,6 +474,7 @@ impl Container {
         let mut health_uri: Option<String> = None;
         let mut health_interval: Option<Duration> = None;
         let mut weight: u32 = 1;
+        let mut backup = false;
         let mut network: Option<&str> = None;
         let mut enabled = false;
 
@@ -543,6 +545,11 @@ impl Container {
                     weight = value
                         .parse()
                         .map_err(|_| format!("{key} must be a number, got {value:?}"))?;
+                }
+                "backup" => {
+                    backup = value
+                        .parse()
+                        .map_err(|_| format!("{key} must be true or false, got {value:?}"))?;
                 }
                 "network" => network = Some(value),
                 "tcp.port" => tcp_port = port(key, value)?,
@@ -642,6 +649,7 @@ impl Container {
             backend: Backend {
                 address: backend.to_string(),
                 weight,
+                backup,
             },
         })
     }
@@ -1586,6 +1594,11 @@ mod tests {
                 vec![http, ("rxh.weight", "-1")],
                 vec![80],
                 "rxh.weight must be a number",
+            ),
+            (
+                vec![http, ("rxh.backup", "yes")],
+                vec![80],
+                "rxh.backup must be true or false",
             ),
             (
                 vec![http, ("rxh.network", "elsewhere")],

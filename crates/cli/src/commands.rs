@@ -478,15 +478,25 @@ fn print_pool(pool: &Value) {
             (_, Some(false), _) => "NO",
             _ => "?",
         };
+        let address = upstream["address"].as_str().unwrap_or("?");
         println!(
             "  {:<28} {:>6} {:>8} {:>7} {:>9} {:>5}",
-            upstream["address"].as_str().unwrap_or("?"),
+            mark_backup(address, upstream["backup"] == true),
             upstream["weight"],
             health,
             upstream["num_requests"],
             upstream["total_requests"],
             upstream["fails"],
         );
+    }
+}
+
+/// `address` for a list of backends, telling whether it is a backup.
+fn mark_backup(address: &str, backup: bool) -> String {
+    if backup {
+        format!("{address} (backup)")
+    } else {
+        address.to_owned()
     }
 }
 
@@ -777,6 +787,7 @@ async fn upstream(cli: &Cli, client: &AdminClient, command: UpstreamCommand) -> 
             pool,
             address,
             weight,
+            backup,
             persistence,
         } => {
             if !persistence.no_save {
@@ -784,10 +795,11 @@ async fn upstream(cli: &Cli, client: &AdminClient, command: UpstreamCommand) -> 
                     pool: pool.clone(),
                     address: address.clone(),
                     weight,
+                    backup,
                 };
                 save(cli, client, &change).await?;
             }
-            let body = json!({ "address": address, "weight": weight });
+            let body = json!({ "address": address, "weight": weight, "backup": backup });
             match client
                 .post(&format!("/pools/{}/upstreams", encode(&pool)), Some(body))
                 .await
@@ -870,7 +882,11 @@ fn list_pools_from_file(path: &Path, only: Option<&str>) -> Result<(), String> {
         }
         println!("pool {name} ({})", group.policy);
         for backend in &group.backends {
-            println!("  {:<28} weight {}", backend.address, backend.weight);
+            println!(
+                "  {:<28} weight {}",
+                mark_backup(&backend.address, backend.backup),
+                backend.weight
+            );
         }
     }
     Ok(())

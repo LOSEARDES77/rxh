@@ -104,9 +104,10 @@ add [health event hooks](../configuration.md#upstreamnamehealthhooks-health-even
 
 ## Retries
 
-A request that cannot reach a backend can try another one. `retries` is the
-number of extra attempts; failed connections are always retried, and `GET`,
-`HEAD` and `OPTIONS` requests are also retried after a failed round trip.
+A request that cannot connect to a backend goes to the next one, without any
+setting. `retries` is the number of extra attempts, and with it `GET`, `HEAD`
+and `OPTIONS` requests are also retried when a backend fails or takes too
+long after it got the request. `retries = 0` turns both off.
 `retry_match` adds statuses that move a request to another backend:
 
 ```toml
@@ -125,6 +126,10 @@ forward = "@web"
 
 `retry_budget` keeps retries from multiplying the load when every backend is
 in trouble, see [Retry budgets and hedging](../configuration.md#retry-budgets-and-hedging).
+
+A backend with `backup = true`, as in `{ address = "127.0.0.1:3009", backup =
+true }`, only gets requests while no other one can take them, see
+[Backup backends](../configuration.md#backup-backends).
 
 ## Sticky sessions
 

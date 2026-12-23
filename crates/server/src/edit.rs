@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use rxh_core::address;
-use rxh_core::config::{Config, Policy};
+use rxh_core::config::{Backend, Config, Policy};
 use rxh_core::toml_error;
 use serde::{Deserialize, Serialize};
 use toml_edit::{
@@ -176,7 +176,12 @@ impl ConfigFile {
     }
 
     /// Appends a backend to `[upstream.POOL].backends`.
-    pub fn add_backend(&mut self, pool: &str, address: &str, weight: u32) -> Result<(), String> {
+    pub fn add_backend(&mut self, pool: &str, backend: &Backend) -> Result<(), String> {
+        let Backend {
+            address,
+            weight,
+            backup,
+        } = backend;
         let table = self.pool_mut(pool)?;
         let key = if table.contains_key("to") {
             "to"
@@ -191,17 +196,22 @@ impl ConfigFile {
 
         if backends
             .iter()
-            .any(|backend| backend_address(backend) == Some(address))
+            .any(|backend| backend_address(backend) == Some(address.as_str()))
         {
             return Err(format!("{address} is already in pool {pool}"));
         }
 
-        if weight == 1 {
-            backends.push(address);
+        if *weight == 1 && !backup {
+            backends.push(address.as_str());
         } else {
             let mut entry = InlineTable::new();
-            entry.insert("address", address.into());
-            entry.insert("weight", i64::from(weight).into());
+            entry.insert("address", address.as_str().into());
+            if *weight != 1 {
+                entry.insert("weight", i64::from(*weight).into());
+            }
+            if *backup {
+                entry.insert("backup", true.into());
+            }
             backends.push(entry);
         }
         Ok(())
@@ -639,6 +649,10 @@ pub enum Edit {
         address: String,
         /// Weight of the backend.
         weight: u32,
+        /// Whether the backend is only used while no other one can be. Left
+        /// out when it is not, for daemons that do not know the key.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup: bool,
     },
     /// Removes a backend from the pool, in the file that defines it.
     RemoveBackend {
@@ -693,9 +707,15 @@ impl Edit {
                 pool,
                 address,
                 weight,
+                backup,
             } => {
                 let mut file = file_defining_pool(main, pool).map_err(invalid)?;
-                file.add_backend(pool, address, *weight).map_err(invalid)?;
+                let backend = Backend {
+                    address: address.clone(),
+                    weight: *weight,
+                    backup: *backup,
+                };
+                file.add_backend(pool, &backend).map_err(invalid)?;
                 try_save_all(&[&file], main)?;
                 let message = format!(
                     "Saved {address} to pool {pool} in {}",
@@ -867,10 +887,24 @@ forward = "@api"
     #[test]
     fn backends_are_added_and_removed_keeping_comments() {
         let mut file = ConfigFile::from_text(BASE);
-        file.add_backend("api", "127.0.0.1:8081", 1).unwrap();
-        file.add_backend("api", "127.0.0.1:8082", 3).unwrap();
-        assert!(file.add_backend("api", "127.0.0.1:8081", 1).is_err());
-        assert!(file.add_backend("missing", "127.0.0.1:1", 1).is_err());
+        file.add_backend("api", &Backend::new("127.0.0.1:8081"))
+            .unwrap();
+        file.add_backend(
+            "api",
+            &Backend {
+                weight: 3,
+                ..Backend::new("127.0.0.1:8082")
+            },
+        )
+        .unwrap();
+        assert!(
+            file.add_backend("api", &Backend::new("127.0.0.1:8081"))
+                .is_err()
+        );
+        assert!(
+            file.add_backend("missing", &Backend::new("127.0.0.1:1"))
+                .is_err()
+        );
 
         let text = file.document.to_string();
         assert!(text.contains("This comment must survive edits."));
@@ -918,8 +952,16 @@ forward = "@api"
              upstream.dot.backends = [\"127.0.0.1:2\"]\n",
         );
         assert!(file.defines_pool("inl") && file.defines_pool("dot"));
-        file.add_backend("inl", "127.0.0.1:3", 2).unwrap();
-        file.add_backend("dot", "127.0.0.1:4", 1).unwrap();
+        file.add_backend(
+            "inl",
+            &Backend {
+                weight: 2,
+                ..Backend::new("127.0.0.1:3")
+            },
+        )
+        .unwrap();
+        file.add_backend("dot", &Backend::new("127.0.0.1:4"))
+            .unwrap();
         file.remove_backend("inl", "127.0.0.1:1").unwrap();
         assert_eq!(
             file.document.to_string(),
@@ -1062,7 +1104,8 @@ forward = "@api"
             fs::set_permissions(&main, fs::Permissions::from_mode(wanted)).unwrap();
 
             let mut file = ConfigFile::open(&main).unwrap();
-            file.add_backend("api", "127.0.0.1:8081", 1).unwrap();
+            file.add_backend("api", &Backend::new("127.0.0.1:8081"))
+                .unwrap();
             save_all(&[&file], &main).unwrap();
             assert_eq!(mode(&main), wanted, "after a save");
             assert!(fs::read_to_string(&main).unwrap().contains("8081"));
@@ -1097,7 +1140,8 @@ forward = "@api"
         };
         point_to("v1.toml");
         let mut file = ConfigFile::open(&main).unwrap();
-        file.add_backend("api", "127.0.0.1:8081", 1).unwrap();
+        file.add_backend("api", &Backend::new("127.0.0.1:8081"))
+            .unwrap();
 
         point_to("v2.toml");
         let err = save_all(&[&file], &main).unwrap_err();
@@ -1145,7 +1189,8 @@ forward = "@api"
         };
 
         let mut file = ConfigFile::open(&main).unwrap();
-        file.add_backend("api", "127.0.0.1:8081", 1).unwrap();
+        file.add_backend("api", &Backend::new("127.0.0.1:8081"))
+            .unwrap();
         save_all(&[&file], &main).unwrap();
         check("after a save");
         let saved = fs::read_to_string(&target).unwrap();
@@ -1179,7 +1224,9 @@ forward = "@api"
         }
 
         let mut first = ConfigFile::open(&main).unwrap();
-        first.add_backend("api", "127.0.0.1:8081", 1).unwrap();
+        first
+            .add_backend("api", &Backend::new("127.0.0.1:8081"))
+            .unwrap();
         let mut second = ConfigFile::open(&extra).unwrap();
         second.set_text("[upstream.other]\n").unwrap();
         let err = save_all(&[&first, &second], &main).unwrap_err();
@@ -1340,6 +1387,7 @@ forward = "@api"
             pool: String::from("api"),
             address: String::from("127.0.0.1:2"),
             weight: 3,
+            backup: true,
         };
         backend.apply(&main).map_err(saved_message).expect("saves");
 

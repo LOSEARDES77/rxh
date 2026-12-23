@@ -288,7 +288,7 @@ mod tests {
     fn nginx_upstream_and_tls_server() {
         let text = "events { worker_connections 1024; }\nhttp {\n\
                     upstream app {\n least_conn;\n server 10.0.0.1:8080 weight=3;\n\
-                    server 10.0.0.2 max_fails=2 fail_timeout=30;\n keepalive 16;\n}\n\
+                    server 10.0.0.2 max_fails=2 fail_timeout=30;\n server 10.0.0.3 backup;\n keepalive 16;\n}\n\
                     server {\n listen 443 ssl;\n server_name example.com .example.org;\n\
                     ssl_certificate /etc/ssl/cert.pem;\n ssl_certificate_key /etc/ssl/key.pem;\n\
                     location / {\n  proxy_pass http://app;\n  proxy_set_header Host $host;\n\
@@ -299,7 +299,8 @@ mod tests {
             document["upstream"]["app"],
             value(
                 "{ policy = \"least_conn\", keepalive_idle_conns_per_host = 16, backends = \
-                 [{ address = \"10.0.0.1:8080\", weight = 3 }, \"10.0.0.2:80\"], \
+                 [{ address = \"10.0.0.1:8080\", weight = 3 }, \"10.0.0.2:80\", \
+                 { address = \"10.0.0.3:80\", backup = true }], \
                  passive = { max_fails = 2, fail_duration = \"30s\" } }"
             )
         );

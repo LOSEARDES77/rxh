@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::header::HeaderValue;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -27,15 +27,18 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 use crate::acme;
+use crate::descriptors;
 use crate::error::Error;
 use crate::geoip::CountryLists;
 use crate::http::headers;
 use crate::http::sending::StreamExecutor;
 use crate::http::service::{Activity, Route, Service, Site};
 use crate::http3;
+use crate::idle;
 use crate::l4match::{self, Detected, L4Matcher, Rewind};
 use crate::log::{ListenerLog, Logger};
 use crate::master::Listeners;
+use crate::metrics;
 use crate::ocsp;
 use crate::packet_info;
 use crate::proxy_protocol;
@@ -66,6 +69,17 @@ pub(crate) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 /// policies and tracing fields go over.
 pub(crate) const MAX_HEADERS: usize = 256;
 
+/// UDP sessions of a server that does not set `max_connections`. Any datagram
+/// can open one, from an address nobody checked.
+const DEFAULT_MAX_SESSIONS: usize = 1024;
+
+/// Wait before the next look for idle connections while a client waits for
+/// room under `max_connections`.
+const NEXT_LOOK: Duration = Duration::from_millis(100);
+
+/// Shortest time between two log lines about a full listener.
+const LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Current state of a [`Server`].
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum State {
@@ -75,7 +89,8 @@ pub enum State {
     /// Accepting connections.
     Listening,
 
-    /// `max_connections` reached, new connections wait in the backlog.
+    /// `max_connections` reached: new connections wait in the backlog until
+    /// one ends, or until an idle one is closed for them on an HTTP server.
     MaxConnectionsReached(usize),
 
     /// Graceful shutdown in progress.
@@ -139,13 +154,19 @@ pub(crate) struct ConnectionContext {
     /// `max_connections_per_ip` and the open connections of each client.
     pub(crate) per_ip: Option<(usize, IpCounts)>,
     match_timeout: Duration,
+    /// The open connections of an HTTP server. A `tcp` one lists none: only
+    /// the ends of its connections know whether they are idle.
+    pub(crate) connections: idle::Connections,
+    /// When the log last told that the listener is full.
+    limit_logged: Mutex<Option<Instant>>,
     /// The HTTP/3 listener of the same server, to ask for `Alt-Svc`.
     http3: OnceLock<Weak<http3::Listener>>,
 }
 
 impl ConnectionContext {
     /// Service of one client connection from `peer` to `local`, or `None`
-    /// if the server is not an HTTP one. `client_subject` is the subject of
+    /// if the server is not an HTTP one. Its requests are counted in
+    /// `activity`. `client_subject` is the subject of
     /// the certificate the client presented. `alt_svc` is set for TCP
     /// connections: see [`ConnectionContext::alt_svc`].
     pub(crate) fn http_service(
@@ -154,6 +175,7 @@ impl ConnectionContext {
         local: SocketAddr,
         client_subject: Option<HeaderValue>,
         alt_svc: Option<HeaderValue>,
+        activity: Arc<Activity>,
     ) -> Option<Service> {
         let Handler::Http { routes, tracer, .. } = &self.handler else {
             return None;
@@ -165,7 +187,7 @@ impl ConnectionContext {
             peer_ip: headers::peer_ip_value(peer),
             client_subject,
             local,
-            activity: Arc::new(Activity::default()),
+            activity,
             logger: Arc::clone(&self.log.logger),
             tracer: tracer.clone(),
             alt_svc,
@@ -177,6 +199,59 @@ impl ConnectionContext {
     /// HTTP/3 endpoint serves this server now.
     pub(crate) fn alt_svc(&self) -> Option<HeaderValue> {
         self.http3.get()?.upgrade()?.alt_svc()
+    }
+
+    /// Closes the HTTP connections idle for longest, if there are idle ones.
+    /// Returns whether there were.
+    pub(crate) fn close_idle(&self) -> bool {
+        let closed = self.connections.close_oldest_idle();
+        metrics::global().record_idle_closed(&self.log.server, closed);
+        closed > 0
+    }
+
+    /// Counts that `max_connections` was reached, and logs it once a minute
+    /// at most. Returns whether it did.
+    fn note_limit(&self, max_connections: usize) -> bool {
+        metrics::global().record_limit_reached(&self.log.server);
+        let mut logged = self
+            .limit_logged
+            .lock()
+            .expect("nothing panics while holding the time of the last line");
+        if logged.is_some_and(|at| at.elapsed() < LIMIT_LOG_INTERVAL) {
+            return false;
+        }
+        *logged = Some(Instant::now());
+        drop(logged);
+        let next = match self.handler {
+            Handler::Http { .. } => "idle connections are closed for new clients",
+            Handler::Tcp { .. } => "new clients wait until a connection ends",
+        };
+        println!(
+            "{} => Reached max connections: {max_connections}, {next}",
+            self.log.log_name
+        );
+        true
+    }
+
+    /// A place under `max_connections`. While there is none and a client is
+    /// `waiting` for it, idle connections are closed.
+    async fn free_place(
+        &self,
+        permits: &Arc<Semaphore>,
+        waiting: impl Fn() -> bool,
+    ) -> OwnedSemaphorePermit {
+        if let Ok(permit) = Arc::clone(permits).try_acquire_owned() {
+            return permit;
+        }
+        let mut place = std::pin::pin!(Arc::clone(permits).acquire_owned());
+        loop {
+            if waiting() {
+                self.close_idle();
+            }
+            if let Ok(permit) = tokio::time::timeout(NEXT_LOOK, place.as_mut()).await {
+                return permit.expect("the semaphore is never closed");
+            }
+        }
     }
 }
 
@@ -341,7 +416,10 @@ impl Server {
         let label: Arc<str> = name.clone().unwrap_or_else(|| address.to_string()).into();
         let logger = Arc::new(Logger::new(&config.log)?);
 
-        let max_connections = server.max_connections.max(1);
+        let max_connections = server
+            .max_connections
+            .unwrap_or_else(descriptors::default_max_connections)
+            .clamp(1, Semaphore::MAX_PERMITS);
         let permits = Arc::new(Semaphore::new(max_connections));
         let mut cert_resolver = None;
         let closing = watch::Sender::new(false);
@@ -356,7 +434,7 @@ impl Server {
                         Arc::clone(registry.resolve(forward, server_index, server, 0)?.pick())
                     },
                     idle_timeout: server.udp_idle_timeout,
-                    max_sessions: server.max_connections,
+                    max_sessions: server.max_connections.unwrap_or(DEFAULT_MAX_SESSIONS),
                     ip_allow: server.ip_allow.clone(),
                     ip_deny: server.ip_deny.clone(),
                     countries: CountryLists::new(
@@ -478,6 +556,8 @@ impl Server {
                         .max_connections_per_ip
                         .map(|max| (max, IpCounts::default())),
                     match_timeout: server.match_timeout,
+                    connections: idle::Connections::default(),
+                    limit_logged: Mutex::new(None),
                     http3: OnceLock::new(),
                 };
                 let context = Arc::new(context);
@@ -899,25 +979,16 @@ async fn accept_loop(
     loop {
         while connections.try_join_next().is_some() {}
 
-        let full = permits.available_permits() == 0;
-        if full {
-            println!(
-                "{} => Reached max connections: {max_connections}",
-                context.log.log_name
-            );
+        if permits.available_permits() == 0 {
+            let logged = context.note_limit(max_connections);
             state.send_replace(State::MaxConnectionsReached(max_connections));
-        }
-
-        if full {
             // Wait for a free slot without keeping it: holding one while
             // idle in `accept` would starve the replicas of this listener.
-            drop(
-                permits
-                    .acquire()
-                    .await
-                    .expect("the semaphore is never closed"),
-            );
-            println!("{} => Accepting connections again", context.log.log_name);
+            let waiting = || descriptors::has_waiting_client(listener);
+            drop(context.free_place(permits, waiting).await);
+            if logged {
+                println!("{} => Accepting connections again", context.log.log_name);
+            }
             state.send_replace(State::Listening);
         }
 
@@ -926,16 +997,16 @@ async fn accept_loop(
             Err(err) => {
                 // Usually EMFILE or ECONNABORTED: back off instead of dying.
                 eprintln!("{} => accept failed: {err}", context.log.log_name);
+                if descriptors::ran_out(&err) {
+                    context.close_idle();
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
 
         // Immediate, unless a replica took the last slot in the meantime.
-        let permit = Arc::clone(permits)
-            .acquire_owned()
-            .await
-            .expect("the semaphore is never closed");
+        let permit = context.free_place(permits, || true).await;
 
         let _ = stream.set_nodelay(true);
         stream::keep_alive(&stream);
@@ -952,12 +1023,50 @@ async fn accept_loop(
 }
 
 async fn handle_connection(
-    mut stream: TcpStream,
-    mut peer: SocketAddr,
-    mut local: SocketAddr,
+    stream: TcpStream,
+    peer: SocketAddr,
+    local: SocketAddr,
     context: Arc<ConnectionContext>,
     stop: watch::Receiver<bool>,
     permit: OwnedSemaphorePermit,
+) {
+    let activity = Arc::new(Activity::new());
+    let _listed = matches!(context.handler, Handler::Http { .. })
+        .then(|| context.connections.list(&activity));
+    // Closed for another client before its first request, wherever it is:
+    // the PROXY header, the TLS handshake or the request head. After that
+    // `drive_http` closes it in order.
+    let unused = async {
+        activity.closes_for_others().await;
+        if activity.requests.load(Ordering::Acquire) > 0 {
+            std::future::pending::<()>().await;
+        }
+    };
+    let connection = serve_client(
+        stream,
+        peer,
+        local,
+        &context,
+        stop,
+        permit,
+        Arc::clone(&activity),
+    );
+    tokio::select! {
+        // First, so that a request that has arrived counts.
+        biased;
+        () = connection => {}
+        () = unused => {}
+    }
+}
+
+async fn serve_client(
+    mut stream: TcpStream,
+    mut peer: SocketAddr,
+    mut local: SocketAddr,
+    context: &ConnectionContext,
+    stop: watch::Receiver<bool>,
+    permit: OwnedSemaphorePermit,
+    activity: Arc<Activity>,
 ) {
     let log_name = &context.log.log_name;
     let mut buffer = Vec::new();
@@ -1060,18 +1169,24 @@ async fn handle_connection(
                         stream,
                         peer,
                         local,
-                        &context,
+                        context,
                         stop,
                         Some(handshake),
                         client_subject,
                         places,
+                        activity,
                     )
                     .await;
                 }
                 Ok(Err(err)) => eprintln!("{log_name} => TLS handshake with {peer} failed: {err}"),
             }
         }
-        None => serve(stream, peer, local, &context, stop, None, None, places).await,
+        None => {
+            serve(
+                stream, peer, local, context, stop, None, None, places, activity,
+            )
+            .await;
+        }
     }
     http.store(false, Ordering::Relaxed);
 }
@@ -1109,7 +1224,7 @@ async fn reject_plain_http(mut stream: TcpStream) {
 /// Runs the handler of `context` on an accepted (and maybe decrypted)
 /// connection. `handshake` holds what the TLS handshake revealed, and
 /// `client_subject` the subject of the client certificate. The connection
-/// keeps `places` until it ends.
+/// keeps `places` until it ends, and counts its HTTP requests in `activity`.
 #[allow(clippy::too_many_arguments)]
 async fn serve<S>(
     mut stream: S,
@@ -1120,6 +1235,7 @@ async fn serve<S>(
     handshake: Option<Detected>,
     client_subject: Option<HeaderValue>,
     places: Arc<Places>,
+    activity: Arc<Activity>,
 ) where
     S: tcp::Client + Send + 'static,
 {
@@ -1167,10 +1283,15 @@ async fn serve<S>(
         }
         Handler::Http { http2, .. } => {
             let mut service = context
-                .http_service(peer, local, client_subject, context.alt_svc())
+                .http_service(
+                    peer,
+                    local,
+                    client_subject,
+                    context.alt_svc(),
+                    Arc::clone(&activity),
+                )
                 .expect("an HTTP handler has a service");
             service.places = Some(Arc::clone(&places));
-            let activity = Arc::clone(&service.activity);
             let stamp = Stamp::new();
             let io = TokioIo::new(Watched::new(stream, Arc::clone(&stamp)));
             let idle = context.idle_timeout.map(|idle| (idle, stamp));
@@ -1273,6 +1394,7 @@ where
 /// connection is closed after its current request; connections that never
 /// sent a request are left open until they send one (within `first_request`),
 /// so clients that connected right before the shutdown still get an answer.
+/// An idle connection asked to close for another client ends the same way.
 /// After that, a connection that only waits for the client to take the end of
 /// a response is dropped once nothing moved for `send_timeout`.
 async fn drive_http<C, E>(
@@ -1298,6 +1420,9 @@ where
     };
 
     tokio::select! {
+        // The connection first, so that a request that has arrived is
+        // counted before the others look for one.
+        biased;
         result = connection.as_mut() => return result.map_err(describe),
         () = quiet(None) => return Ok(()),
         () = async {
@@ -1309,6 +1434,11 @@ where
             let _ = stop.wait_for(|stopping| *stopping).await;
             activity.first_request().await;
         } => {}
+        () = activity.closes_for_others() => {
+            if activity.requests.load(Ordering::Acquire) == 0 {
+                return Ok(());
+            }
+        }
     }
 
     connection.as_mut().begin_graceful_shutdown();

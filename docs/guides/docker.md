@@ -181,6 +181,7 @@ server named `docker-POOL`.
 | `rxh.health.uri` | Path of the HTTP health check of the pool. |
 | `rxh.health.interval` | Time between health checks (TCP checks when set without the URI). |
 | `rxh.weight` | Weight of the container in its pool. |
+| `rxh.backup` | `true`: only used while no other container of the pool can be. |
 | `rxh.network` | Network to reach the container on, when it is on several. |
 
 Containers are reached at their address on the Docker network, so their

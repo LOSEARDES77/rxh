@@ -65,13 +65,15 @@ async fn tcp_retries_dead_backend_and_ip_hash_sticks() {
 async fn tcp_first_policy_retries_on_the_next_backend_without_health_checks() {
     let alive = util::tcp_echo("alive:").await;
     let dead = util::dead_address();
-    let proxy = util::spawn(&format!(
-        "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\nforward = {{ policy = \"first\", \
-         retries = 2, try_interval = \"1ms\", backends = [\"{dead}\", \"{alive}\"] }}"
-    ))[0];
-
-    for _ in 0..3 {
-        assert_eq!(tcp_round_trip(proxy, b"x").await, b"alive:x");
+    // The last one without `retries`: the default.
+    for options in ["retries = 2, try_interval = \"1ms\",", ""] {
+        let proxy = util::spawn(&format!(
+            "[[server]]\nlisten = \"127.0.0.1:0\"\nprotocol = \"tcp\"\n\
+             forward = {{ policy = \"first\", {options} backends = [\"{dead}\", \"{alive}\"] }}"
+        ))[0];
+        for _ in 0..3 {
+            assert_eq!(tcp_round_trip(proxy, b"x").await, b"alive:x");
+        }
     }
 }
 

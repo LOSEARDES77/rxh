@@ -68,6 +68,21 @@ async fn udp_listeners_are_not_replicated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn idle_connections_of_any_replica_make_room() {
+    let backend = util::backend("hello").await;
+    let (sockets, _) = spawn_replicated(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nmax_connections = 1\nforward = \"{backend}\"\n"
+    ));
+    // One idle connection on one of the listeners, clients on both.
+    let _idle = TcpStream::connect(sockets[0]).await.expect("connects");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for _ in 0..16 {
+        let answer = tokio::time::timeout(Duration::from_secs(10), request(sockets[0])).await;
+        assert!(answer.expect("served within 10 s").ends_with("hello"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn max_connections_is_shared_by_the_replicas() {
     let backend = util::backend("hello").await;
     let (sockets, _) = spawn_replicated(&format!(

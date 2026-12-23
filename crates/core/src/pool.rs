@@ -132,6 +132,10 @@ pub struct UpstreamStatus {
 
     /// State set by an operator: ready, draining or in maintenance.
     pub state: BackendState,
+
+    /// Only takes requests while no other backend can.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub backup: bool,
 }
 
 /// State of a backend set by an operator, like HAProxy's `set server state`.
@@ -363,6 +367,7 @@ pub struct PoolStatus {
 pub struct Upstream {
     address: String,
     weight: u32,
+    backup: bool,
     address_hash: u64,
     dynamic: bool,
     cookie: Option<String>,
@@ -410,6 +415,7 @@ impl Upstream {
             address_hash: hash_bytes(backend.address.as_bytes()),
             address: backend.address,
             weight: backend.weight,
+            backup: backend.backup,
             dynamic: false,
             cookie,
             active: AtomicUsize::new(0),
@@ -445,6 +451,18 @@ impl Upstream {
     #[must_use]
     pub fn weight(&self) -> u32 {
         self.weight
+    }
+
+    /// Whether the backend was found through `dynamic`.
+    #[must_use]
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
+    /// Whether the backend only takes requests while no other one can.
+    #[must_use]
+    pub fn is_backup(&self) -> bool {
+        self.backup
     }
 
     /// Requests or connections in flight.
@@ -521,6 +539,11 @@ impl Upstream {
 
     fn at_max_connections(&self) -> bool {
         self.max_connections > 0 && self.active_requests() >= self.max_connections
+    }
+
+    /// Whether it would take requests if it were not at `max_connections`.
+    fn is_saturated(&self) -> bool {
+        self.state() == BackendState::Ready && self.is_healthy() && self.at_max_connections()
     }
 
     fn is_full(&self) -> bool {
@@ -786,6 +809,7 @@ impl Upstream {
             fails: self.fails(),
             circuit: self.circuit(),
             state: self.state(),
+            backup: self.backup,
         }
     }
 }
@@ -979,6 +1003,7 @@ impl Pool {
             .map(|upstream| Backend {
                 address: upstream.address.clone(),
                 weight: upstream.weight,
+                backup: upstream.backup,
             })
             .collect();
         group
@@ -1142,6 +1167,7 @@ impl Pool {
                 let mut rebuilt = self.make_upstream(Backend {
                     address,
                     weight: upstream.weight,
+                    backup: upstream.backup,
                 });
                 rebuilt.dynamic = true;
                 upstreams.push(Arc::new(rebuilt));
@@ -1175,7 +1201,7 @@ impl Pool {
     /// being replaced, so a reload does not put failing or drained backends
     /// back to work nor start their counters again.
     ///
-    /// A member with the same address and weight, in a pool that judges it
+    /// A member with the same address, weight and `backup`, in a pool that judges it
     /// by the same settings, stays the same [`Upstream`]: both generations
     /// share its active and passive health, circuit breaker, slow start,
     /// counters, requests in flight and operator state while the old one
@@ -1194,7 +1220,9 @@ impl Pool {
             let Some(old) = old else {
                 continue;
             };
-            if same && old.weight == new.weight && old.dynamic == new.dynamic {
+            let alike =
+                old.weight == new.weight && old.backup == new.backup && old.dynamic == new.dynamic;
+            if same && alike {
                 *new = self.share(old);
             } else {
                 new.state.store(old.state() as u8, Ordering::Relaxed);
@@ -1265,9 +1293,9 @@ impl Pool {
         self.select_avoiding(context, &[])
     }
 
-    /// Like [`Pool::select`], but passes over the members with the address
-    /// of one in `avoid`, the backends a request already failed on, as long
-    /// as another member is available.
+    /// Like [`Pool::select`], but never picks a member with the address of
+    /// one in `avoid`, the backends a request already failed on. The backends
+    /// marked `backup` only come into play when no other one can be picked.
     fn select_avoiding(
         &self,
         context: &SelectContext<'_>,
@@ -1281,11 +1309,23 @@ impl Pool {
             key: settings.key.as_deref(),
             fallback: settings.fallback.as_ref(),
         };
-        let avoided = |upstream: &Upstream| avoid.iter().any(|a| a.address == upstream.address);
-        self.choose(node, &members, context, &avoided).or_else(|| {
-            (!avoid.is_empty())
-                .then(|| self.choose(node, &members, context, &|_| false))
-                .flatten()
+        let pick = |backup: bool| {
+            let passed_over =
+                |upstream: &Upstream| upstream.backup != backup || is_in(avoid, upstream);
+            self.choose(node, &members, context, &passed_over)
+        };
+        pick(false).or_else(|| pick(true))
+    }
+
+    /// Whether a request that failed on the backends in `tried` can go to
+    /// another one: at once, or through the queue if the pool has one.
+    #[must_use]
+    pub fn has_other(&self, tried: &[Arc<Upstream>]) -> bool {
+        let weighted = self.settings.policy == Policy::WeightedRoundRobin;
+        self.members().upstreams.iter().any(|upstream| {
+            let can_be_picked = upstream.is_available() && !(weighted && upstream.weight == 0);
+            let is_queued_for = self.settings.queue_size > 0 && upstream.is_saturated();
+            (can_be_picked || is_queued_for) && !is_in(tried, upstream)
         })
     }
 
@@ -1296,7 +1336,7 @@ impl Pool {
         self.try_acquire_avoiding(context, &[])
     }
 
-    /// [`Pool::try_acquire`] that passes over the backends in `avoid`, see
+    /// [`Pool::try_acquire`] that never picks the backends in `avoid`, see
     /// [`Pool::acquire_avoiding`].
     #[must_use]
     pub fn try_acquire_avoiding(
@@ -1322,10 +1362,9 @@ impl Pool {
         self.acquire_avoiding(context, &[]).await
     }
 
-    /// [`Pool::acquire`] that passes over the members with the address of
-    /// one in `avoid`, the backends a request already failed on, so a retry
-    /// goes to another backend whatever the policy. When every available
-    /// member is in `avoid`, they are picked again.
+    /// [`Pool::acquire`] that never picks a member with the address of one
+    /// in `avoid`, the backends a request already failed on, so a retry goes
+    /// to another backend whatever the policy. `None` when there is no other.
     pub async fn acquire_avoiding(
         &self,
         context: &SelectContext<'_>,
@@ -1347,7 +1386,7 @@ impl Pool {
             if let Some(acquired) = self.try_acquire_avoiding(context, avoid) {
                 return Some(acquired);
             }
-            if !self.is_saturated() {
+            if !self.is_saturated(avoid) {
                 // Nothing to wait for; the other waiters must see that too.
                 self.released.notify_one();
                 return None;
@@ -1382,14 +1421,12 @@ impl Pool {
         true
     }
 
-    /// True when a member would take requests if it were not at
-    /// `max_connections`.
-    fn is_saturated(&self) -> bool {
-        self.members().upstreams.iter().any(|upstream| {
-            upstream.state() == BackendState::Ready
-                && upstream.is_healthy()
-                && upstream.at_max_connections()
-        })
+    /// True when a member that is not in `avoid` would take requests if it
+    /// were not at `max_connections`.
+    fn is_saturated(&self, avoid: &[Arc<Upstream>]) -> bool {
+        let members = self.members();
+        let mut others = members.upstreams.iter().filter(|u| !is_in(avoid, u));
+        others.any(|upstream| upstream.is_saturated())
     }
 
     /// Selects with `node`; when its policy cannot decide, with its fallback.
@@ -1494,17 +1531,23 @@ impl Pool {
 
         let upstream = missing()?.upstream;
         let value = upstream.cookie.as_deref().unwrap_or_default();
+        // Scripts of the site have no use for the backend it names.
         let secure = if context.secure {
             "; Secure; SameSite=None"
         } else {
             ""
         };
-        let set_cookie = Some(format!("{name}={value}; Path=/{secure}"));
+        let set_cookie = Some(format!("{name}={value}; Path=/; HttpOnly{secure}"));
         Some(Selection {
             upstream,
             set_cookie,
         })
     }
+}
+
+/// Whether `upstreams` has one with the address of `upstream`.
+fn is_in(upstreams: &[Arc<Upstream>], upstream: &Upstream) -> bool {
+    upstreams.iter().any(|u| u.address == upstream.address)
 }
 
 /// A request counted in the queue of a pool.
@@ -1811,6 +1854,7 @@ mod tests {
                 .map(|(address, weight)| Backend {
                     address: (*address).into(),
                     weight: *weight,
+                    backup: false,
                 })
                 .collect(),
         );
@@ -1866,6 +1910,7 @@ mod tests {
         pool.sync_dynamic(vec![Backend {
             address: "10.0.1.1:80".into(),
             weight: 4,
+            backup: false,
         }]);
         assert_eq!(pool.upstreams()[1].weight(), 4);
         assert!(!Arc::ptr_eq(&kept, &pool.upstreams()[1]));
@@ -1992,6 +2037,7 @@ mod tests {
         pool.add(Backend {
             address: "c:1".into(),
             weight: u32::MAX,
+            backup: false,
         })
         .unwrap();
         let shares = shares(&pool, 3000);
@@ -2024,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn avoided_members_are_passed_over_until_none_is_left() {
+    fn avoided_members_are_never_picked() {
         let context = context();
         let address = |acquired: Option<(Selection, RequestGuard)>| {
             acquired.unwrap().0.upstream.address.clone()
@@ -2050,12 +2096,106 @@ mod tests {
                     "{policy:?}"
                 );
             }
-            // Every member tried: any of them again.
+            assert!(pool.has_other(std::slice::from_ref(&a)), "{policy:?}");
+            // Every member tried: the caller decides whether to start over.
+            assert!(!pool.has_other(&[Arc::clone(&a), Arc::clone(&b)]));
             assert!(
-                pool.try_acquire_avoiding(&context, &[a, b]).is_some(),
+                pool.try_acquire_avoiding(&context, &[a, b]).is_none(),
                 "{policy:?}"
             );
         }
+    }
+
+    /// Pool of the primary `a:1` and the backup `z:1`, listed first.
+    fn with_backup(policy: Policy, limit: usize) -> Pool {
+        let mut config = group(policy, &[("z:1", 5), ("a:1", 1)]);
+        config.backends[0].backup = true;
+        config.max_connections = limit;
+        config.queue_size = 1;
+        Pool::new("t", &config).unwrap()
+    }
+
+    #[test]
+    fn a_backup_is_only_picked_when_no_other_member_can_be() {
+        for policy in [
+            Policy::First,
+            Policy::Random,
+            Policy::RandomChoose,
+            Policy::RoundRobin,
+            Policy::WeightedRoundRobin,
+            Policy::LeastConn,
+            Policy::IpHash,
+            Policy::Cookie,
+        ] {
+            let pool = with_backup(policy, 0);
+            let context = context();
+            let picks = |expected: &str| {
+                for _ in 0..8 {
+                    assert_eq!(pick(&pool, &context), expected, "{policy:?}");
+                }
+            };
+            picks("a:1");
+            for state in [BackendState::Drain, BackendState::Maintenance] {
+                pool.set_state("a:1", state);
+                picks("z:1");
+            }
+            pool.set_state("a:1", BackendState::Ready);
+            picks("a:1");
+
+            // A retry goes to the backup too, and never back.
+            let [z, a] = [0, 1].map(|index| Arc::clone(&pool.upstreams()[index]));
+            assert!(pool.has_other(std::slice::from_ref(&a)));
+            let next = pool.try_acquire_avoiding(&context, std::slice::from_ref(&a));
+            assert_eq!(next.unwrap().0.upstream.address(), "z:1", "{policy:?}");
+            assert!(pool.try_acquire_avoiding(&context, &[a, z]).is_none());
+        }
+        let status = with_backup(Policy::First, 0).status();
+        assert!(status.upstreams[0].backup && !status.upstreams[1].backup);
+        assert!(with_backup(Policy::First, 0).to_group().backends[0].backup);
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_uses_its_backup_before_its_queue() {
+        let pool = with_backup(Policy::First, 1);
+        let context = context();
+        let first = pool.acquire(&context).await.unwrap();
+        let second = pool.acquire(&context).await.unwrap();
+        assert_eq!(first.0.upstream.address(), "a:1");
+        assert_eq!(second.0.upstream.address(), "z:1");
+        let short = Duration::from_millis(20);
+        let queued = tokio::time::timeout(short, pool.acquire(&context)).await;
+        assert!(queued.is_err(), "both are full: it waits");
+    }
+
+    #[test]
+    fn a_cookie_of_a_backup_ends_when_the_others_are_back() {
+        let pool = with_backup(Policy::Cookie, 0);
+        let sent = |selection: &Selection| {
+            let cookie = selection.set_cookie.as_deref().unwrap();
+            let mut headers = HeaderMap::new();
+            let pair = cookie.split(';').next().unwrap();
+            headers.insert(header::COOKIE, pair.parse().unwrap());
+            headers
+        };
+        let select = |headers: &HeaderMap| {
+            let mut context = context();
+            context.headers = Some(headers);
+            pool.select(&context).unwrap()
+        };
+        let main = sent(&select(&HeaderMap::new()));
+        pool.set_state("a:1", BackendState::Drain);
+        let backup = sent(&select(&HeaderMap::new()));
+        // Sessions of a draining member stay there; the new ones stay on the
+        // backup as long as it is in use.
+        assert_eq!(select(&main).upstream.address(), "a:1");
+        let kept = select(&backup);
+        assert_eq!(kept.upstream.address(), "z:1");
+        assert!(kept.set_cookie.is_none());
+
+        pool.set_state("a:1", BackendState::Ready);
+        let moved = select(&backup);
+        assert_eq!(moved.upstream.address(), "a:1");
+        assert!(moved.set_cookie.is_some());
     }
 
     #[test]
@@ -2543,6 +2683,7 @@ mod tests {
         let first = pool.select(&context()).unwrap();
         let set_cookie = first.set_cookie.expect("first request must get a cookie");
         assert!(set_cookie.starts_with("lb="));
+        assert!(set_cookie.contains("; HttpOnly"), "{set_cookie}");
         assert!(
             !set_cookie.contains(first.upstream.address()),
             "address must not leak"

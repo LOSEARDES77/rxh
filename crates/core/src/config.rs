@@ -1918,8 +1918,11 @@ pub struct Server {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub host: Vec<String>,
 
-    /// Maximum number of concurrent client connections.
-    pub max_connections: usize,
+    /// Maximum number of concurrent client connections, or of sessions of a
+    /// `udp` server. The daemon picks the default, from the descriptors it
+    /// may open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
 
     /// Name shown in logs and in the `Forwarded` and `Via` headers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2249,8 +2252,11 @@ struct RawServer {
     #[schemars(with = "OneOrMany<Mirror>")]
     mirror: Vec<Mirror>,
     cache: Option<Cache>,
-    #[serde(default = "default::max_connections", alias = "connections")]
-    max_connections: usize,
+    /// Maximum number of concurrent client connections, or of sessions of a
+    /// `udp` server. By default 7/16 of the files the process may open, up
+    /// to 65536, and 1024 sessions for `udp`.
+    #[serde(alias = "connections")]
+    max_connections: Option<usize>,
     name: Option<String>,
     tls: Option<Tls>,
     #[serde(default)]
@@ -3560,9 +3566,12 @@ pub struct UpstreamGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_match: Option<RetryMatch>,
 
-    /// Extra attempts after a failed connection (Caddy `lb_retries`).
-    #[serde(default, alias = "lb_retries")]
-    pub retries: u32,
+    /// Extra attempts after a failed connection (Caddy `lb_retries`), and
+    /// for the requests of `retry_match` after a failure later on. Unset,
+    /// a failed connection sends the request to each other backend once,
+    /// and nothing else is tried again. `0` never tries again.
+    #[serde(default, alias = "lb_retries", skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
 
     /// Keep retrying for this long (Caddy `lb_try_duration`).
     #[serde(
@@ -3876,7 +3885,7 @@ impl UpstreamGroup {
             secret: None,
             fallback: None,
             retry_match: None,
-            retries: 0,
+            retries: None,
             try_duration: None,
             try_interval: default::try_interval(),
             retry_budget: None,
@@ -3927,7 +3936,7 @@ impl UpstreamGroup {
             for address in expand_port_range(&backend.address)? {
                 expanded.push(Backend {
                     address,
-                    weight: backend.weight,
+                    ..backend.clone()
                 });
             }
         }
@@ -4138,6 +4147,9 @@ fn expand_port_range(address: &str) -> Result<Vec<String>, String> {
     if start > end {
         return Err(invalid());
     }
+    if start == 0 {
+        return Err(format!("{}, nothing listens on port 0", invalid()));
+    }
     Ok((start..=end)
         .map(|port| format!("{prefix}{host}:{port}"))
         .collect())
@@ -4154,6 +4166,11 @@ pub struct Backend {
 
     /// Relative weight for `weighted_round_robin`. Zero disables new picks.
     pub weight: u32,
+
+    /// Only takes requests while no backend without this flag can (Nginx
+    /// `backup`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub backup: bool,
 }
 
 impl Backend {
@@ -4163,6 +4180,7 @@ impl Backend {
         Self {
             address: address.into(),
             weight: 1,
+            backup: false,
         }
     }
 }
@@ -4175,6 +4193,8 @@ enum BackendOption {
         address: String,
         #[serde(default = "default::weight")]
         weight: u32,
+        #[serde(default)]
+        backup: bool,
     },
 }
 
@@ -4182,7 +4202,15 @@ impl From<BackendOption> for Backend {
     fn from(value: BackendOption) -> Self {
         match value {
             BackendOption::Simple(address) => Backend::new(address),
-            BackendOption::Weighted { address, weight } => Backend { address, weight },
+            BackendOption::Weighted {
+                address,
+                weight,
+                backup,
+            } => Backend {
+                address,
+                weight,
+                backup,
+            },
         }
     }
 }
@@ -6088,10 +6116,6 @@ mod default {
         super::AdminListen::Tcp(SocketAddr::from(([127, 0, 0, 1], 2019)))
     }
 
-    pub fn max_connections() -> usize {
-        1024
-    }
-
     pub fn log_output() -> String {
         String::from("stdout")
     }
@@ -6896,6 +6920,38 @@ mod tests {
         );
         assert!(!invalid("hash_balance_factor = 1.5").is_empty());
         assert!(!invalid("hash_type = \"ketama\"").is_empty());
+    }
+
+    #[test]
+    fn port_0_of_a_backend_is_refused() {
+        for keys in [
+            "backends = [\"127.0.0.1:0\"]",
+            "backends = [\"127.0.0.1:0-3\"]",
+            "backends = [{ address = \"http://a.test:0\", weight = 2 }]",
+        ] {
+            let result = Config::from_toml(&format!("[upstream.api]\n{keys}\n"));
+            let err = result.expect_err(keys).to_string();
+            assert!(err.contains("nothing listens on port 0"), "{keys}: {err}");
+        }
+        let err = Config::from_toml("[upstream.api]\ndynamic = { a = \"a.test:0\" }\n");
+        assert!(err.unwrap_err().to_string().contains("dynamic.a must be"));
+    }
+
+    #[test]
+    fn backup_and_retries_keys() {
+        let parse = |keys: &str| Config::from_toml(&format!("[upstream.api]\n{keys}\n"));
+        let group = |keys: &str| parse(keys).unwrap().upstreams["api"].clone();
+        let backend = "backends = [\"127.0.0.1:81\"]\n";
+        assert_eq!(group(backend).retries, None, "not the same as 0");
+        assert_eq!(group(&format!("{backend}retries = 0")).retries, Some(0));
+        assert!(parse(&format!("{backend}retries = -1")).is_err());
+        assert!(!group(backend).backends[0].backup);
+
+        let ports = "backends = [{ address = \"127.0.0.1:81-82\", backup = true }]";
+        let expanded = group(ports).expanded_backends().unwrap();
+        assert_eq!(expanded.len(), 2);
+        assert!(expanded.iter().all(|backend| backend.backup));
+        assert!(parse("backends = [{ address = \"127.0.0.1:81\", backup = 1 }]").is_err());
     }
 
     #[test]
@@ -9612,7 +9668,7 @@ serve = { root = ".", browse = false, hide = [".git"], precompressed = ["br"] }
         assert_eq!(redirect.patterns.len(), 1);
         assert!(matches!(redirect.patterns[0].action, Action::Redirect(_)));
         // Connection settings and admin visibility carry over.
-        assert_eq!(redirect.max_connections, 7);
+        assert_eq!(redirect.max_connections, Some(7));
         assert_eq!(redirect.groups, ["team"]);
         assert_eq!(redirect.trusted_proxies.len(), 1);
         assert_eq!(redirect.idle_timeout, Some(Duration::from_secs(9)));

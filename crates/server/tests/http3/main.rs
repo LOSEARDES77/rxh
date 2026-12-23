@@ -695,6 +695,34 @@ async fn max_connections_is_shared_with_tcp() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn idle_quic_connections_make_room_for_new_clients() {
+    let backend = util::backend("room").await;
+    let proxy = Proxy::start(|site| forwarding(site, backend, "max_connections = 1")).await;
+    let mut idle = proxy.connect("localhost").await;
+    assert_eq!(idle.send(get_request()).await.unwrap().body, "room");
+    let silent = |what: &str| panic!("{what} got no place");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    // The place of a QUIC connection goes to another one, then to one over
+    // TCP, and back.
+    let next = tokio::time::timeout(Duration::from_secs(5), proxy.try_connect()).await;
+    let Ok(Ok(mut next)) = next else {
+        return silent("QUIC after QUIC");
+    };
+    assert_eq!(next.send(get_request()).await.unwrap().body, "room");
+    assert!(idle.send(get_request()).await.is_err(), "still open");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(5),
+        https_exchange(proxy.address, &proxy.root, /* h2= */ true),
+    )
+    .await;
+    let Ok((StatusCode::OK, _)) = tcp else {
+        return silent("TCP after QUIC");
+    };
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn max_connections_per_ip_counts_quic() {
     let backend = util::backend("per ip").await;
     let proxy = Proxy::start(|site| forwarding(site, backend, "max_connections_per_ip = 1")).await;

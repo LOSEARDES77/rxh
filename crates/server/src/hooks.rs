@@ -93,8 +93,11 @@ impl Hooks {
             .command
             .split_first()
             .expect("run_command is only called with a command");
+        let mut command = Command::new(program);
+        #[cfg(unix)]
+        crate::descriptors::restore_limit_in(command.as_std_mut());
         // kill_on_drop stops the child when the timeout drops this future.
-        let status = Command::new(program)
+        let status = command
             .args(args)
             .env("RXH_EVENT", event.event)
             .env("RXH_POOL", &event.pool)

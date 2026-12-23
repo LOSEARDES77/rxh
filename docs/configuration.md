@@ -2315,6 +2315,12 @@ bytes of the tunnel. A text line ends with `(cut after N bytes)` when the
 response was cut. The `rxh_http_request_duration_seconds` metric and the spans
 of `[tracing]` still measure the time until the response headers.
 
+A client that closes its sending side after an HTTP/1.1 request (`nc -N`,
+`shutdown(SHUT_WR)`) counts as gone, as in nginx: it gets no response, the
+request to the backend is cancelled and the status is `499`. The two cases
+look the same on the wire, and waiting for a client that left would keep
+backends busy for nobody. `tcp` servers do pass a half-closed connection on.
+
 ```json
 {"ts":"2025-01-01T12:00:00.123Z","server":"web","remote":"203.0.113.5:51000","client_ip":"203.0.113.5","method":"GET","uri":"/api/users","proto":"HTTP/1.1","status":200,"duration_ms":3.4,"upstream":"10.0.0.1:8080","upstream_latency_ms":3.1,"bytes_sent":512,"cut":false,"trace_id":null,"request_id":"f10cc687ec03d102"}
 ```
@@ -2374,6 +2380,8 @@ Counters survive reloads; upstream series are read from the live pools.
 | `rxh_http_requests_total` | `server`, `code` | counter |
 | `rxh_http_request_duration_seconds` | `server` | histogram, buckets 0.005 to 10 seconds |
 | `rxh_l4_connections_total` | `server`, `protocol` | counter (`tcp` connections, `udp` sessions) |
+| `rxh_max_connections_reached_total` | `server` | counter, times a server was at its `max_connections` with a client waiting |
+| `rxh_idle_connections_closed_total` | `server` | counter, idle connections closed to make room for new clients |
 | `rxh_upstream_requests_total` | `pool`, `upstream` | counter |
 | `rxh_upstream_failures_total` | `pool`, `upstream` | counter, requests and connections without a response |
 | `rxh_upstream_retries_total` | `pool`, `upstream` | counter, requests and connections tried again after failing on this upstream (dial, round trip or `retry_match.status`) |
@@ -2726,6 +2734,7 @@ Labels of a container:
 | `rxh.health.uri` | Path of the [active health check](#upstreamnamehealth-active-health-checks) of the pool, an HTTP `GET` that must answer `2xx`. |
 | `rxh.health.interval` | Time between two health checks, `30s` by default. Set alone, the check is a TCP connect. |
 | `rxh.weight` | Weight of the container in its pool for `weighted_round_robin`, `1` by default; `0` takes no new requests. |
+| `rxh.backup` | `true`: the container is only used while no other one of the pool can be, see [Backup backends](#backup-backends). |
 | `rxh.network` | Network the container is reached on, by name, when it is on several (Docker and Swarm). Without it, the first network by name. |
 | `rxh.groups` | `groups` of the server, comma separated: the admin API users whose roles grant View on one of them see it in `rxh status` and the dashboard (see [Permissions](#permissions)). Each name matches `[a-z0-9][a-z0-9_-]*`, 64 bytes at most, a repeat counted once. The groups of a pool are those of all its replicas: any container that joins the pool adds its groups to the server. The server stays read only for them: it is not in a file. |
 
@@ -3098,15 +3107,15 @@ appear in `rxh status`; inline pools are named `server[INDEX]#PATTERN` or
 | Key | Default | Caddy equivalent | Description |
 |---|---|---|---|
 | `policy` | `"weighted_round_robin"` | `lb_policy` | Selection policy, see below. Alias: `lb_policy`. The old `algorithm` is deprecated, see [migration](migration.md). |
-| `backends` | `[]` | upstreams | List of addresses or `{ address = "...", weight = N }`. Address forms: `host:port`, `http://host[:port]` (default port 80), `https://host[:port]` (TLS, default port 443) and `unix//absolute/path.sock` (unix socket, not for UDP). Port ranges `"host:8001-8004"` expand to several backends. Host names are resolved on each dial. A pool cannot mix `https://` and plain backends. Alias: `to`. |
+| `backends` | `[]` | upstreams | List of addresses or `{ address = "...", weight = N, backup = true }`, see [Backup backends](#backup-backends) for the last key. Address forms: `host:port`, `http://host[:port]` (default port 80), `https://host[:port]` (TLS, default port 443) and `unix//absolute/path.sock` (unix socket, not for UDP). Port ranges `"host:8001-8004"` expand to several backends. Port `0` is an error. Host names are resolved on each dial. A pool cannot mix `https://` and plain backends. Alias: `to`. |
 | `choose` | `2` | `random_choose <n>` | Sample size of `random_choose`. |
 | `key` | | `query [key]`, `header [field]`, `cookie [name]` | Query parameter, header or cookie name. Required for `query` and `header`; `cookie` defaults to `lb`. |
 | `secret` | `""` | `cookie name <secret>` | HMAC secret of the `cookie` policy. |
 | `fallback` | `"random"` | `fallback` | Policy used when the key of `query`, `header`, `uri_hash` or `cookie` is missing. A policy name, or a table `{ policy, key, choose, secret, fallback }` whose own `fallback` nests another one, for example `fallback = { policy = "header", key = "x-user", fallback = "round_robin" }`. A `query`, `header` or `cookie` fallback uses its own `key`. Cookie values use the secret of the first `cookie` policy in the chain. |
-| `retry_match` | unset | `lb_retry_match` | `{ method = [...], status = [...] }`. `method`: methods whose bodyless requests are retried on another backend (default `GET`, `HEAD`, `OPTIONS`). `status`: response statuses (`"503"`, `"5xx"`) that make the proxy drop the response and retry another backend (the same one only when no other is available), only for requests retryable under `method`. Retries obey `retries` and `try_duration`; when they run out, the last response is returned. |
-| `retries` | `0` | `lb_retries` | Extra attempts after a failure. A retry goes to a backend the request has not failed on yet (a failed connection, a failed round trip or a `retry_match.status` response), whatever the policy (`first`, hash and `cookie` included), and back to the failed ones only when no other backend is available. |
-| `try_duration` | unset | `lb_try_duration` | Keep retrying for this long. Wins over `retries`. Round-trip and `retry_match.status` retries wait `try_interval` first and are skipped when that wait would pass this limit, counted from the first attempt. |
-| `try_interval` | `"250ms"` | `lb_try_interval` | Wait between attempts. |
+| `retry_match` | unset | `lb_retry_match` | `{ method = [...], status = [...] }`. `method`: methods whose bodyless requests are retried on another backend (default `GET`, `HEAD`, `OPTIONS`). `status`: response statuses (`"503"`, `"5xx"`) that make the proxy drop the response and retry another backend (the same one only when no other is available), only for requests retryable under `method`. Retries obey `retries` and `try_duration`; when they run out, the last response is returned. After a `response_header_timeout` the backend may still be running the request, so then only idempotent methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) are retried, whatever `method` lists. |
+| `retries` | unset | `lb_retries` | Extra attempts after a failure. Unset (and without `try_duration`), a request or a `tcp` connection whose backend refuses the connection, or cannot be reached within `dial_timeout`, goes to each other available backend once, like in nginx: the backend got nothing, so this holds for every method and the body is sent whole. Nothing else is retried then. `0` never tries another backend. With a number, `retry_match` requests are also retried after a failed round trip or a `response_header_timeout`. A retry goes to a backend the request has not failed on yet (a failed connection, a failed round trip or a `retry_match.status` response), whatever the policy (`first`, hash and `cookie` included), and back to the failed ones only when no other backend is available. |
+| `try_duration` | unset | `lb_try_duration` | Keep retrying for this long. Wins over `retries`. A retry that has to wait `try_interval` is skipped when that wait would pass this limit, counted from the first attempt. |
+| `try_interval` | `"250ms"` | `lb_try_interval` | Wait before a request goes back to a backend it already failed on, because no other is available. Another backend is tried at once. |
 | `retry_budget` | unset | Envoy `retry_budget` | `{ percent = 20, min_retries = 3 }`: bound on the requests of the pool that are retrying or hedged at the same time, see [Retry budgets and hedging](#retry-budgets-and-hedging). |
 | `hedge_delay` | unset | Envoy `hedge_policy` | A retryable HTTP request without response headers after this long is also sent to a second backend; the first response wins, see [Retry budgets and hedging](#retry-budgets-and-hedging). `0` is rejected. |
 | `dial_timeout` | `"3s"` | `dial_timeout` | Connect timeout. |
@@ -3206,7 +3215,7 @@ binary `"KiB"`, `"MiB"`, `"GiB"` (powers of 1024). No fractions.
 | `uri_hash` | Rendezvous hash of path and query. | http |
 | `query` | Rendezvous hash of query parameter `key`. | http |
 | `header` | Rendezvous hash of header `key`. | http |
-| `cookie` | The backend whose signed value is in cookie `key` (`lb` by default). New clients get one through `fallback` and a `Set-Cookie`. | http |
+| `cookie` | The backend whose signed value is in cookie `key` (`lb` by default). New clients get one through `fallback` and a `Set-Cookie`, which scripts cannot read (`HttpOnly`). | http |
 
 Only available backends are picked: healthy for active and passive checks,
 with a circuit breaker that is not open, and below `unhealthy_request_count`. When none is available the client gets
@@ -3233,7 +3242,7 @@ pool whose `backends` are `https://`.
 |---|---|---|
 | `server_name` | backend host | SNI name sent and checked against the certificate. |
 | `insecure_skip_verify` | `false` | Accept any certificate. Insecure. |
-| `ca` | | PEM file with extra trusted root certificates. |
+| `ca` | | PEM file with extra trusted root certificates. A self-signed certificate of the backend itself works too, also one marked as a CA (`openssl req -x509` makes those); its name and dates are still checked. |
 | `client_cert` | | PEM client certificate chain for mutual TLS. Needs `client_key`. |
 | `client_key` | | PEM private key of `client_cert`. |
 
@@ -3265,6 +3274,10 @@ verification cannot use the host name: when `tls` is set (or `a` is used with
 `https://` backends in the same pool) `tls.server_name` is required, and
 validation fails without it. `srv` backends keep the target name, so
 `server_name` is optional there.
+
+A lookup that fails keeps the members it gave before. `A` and `AAAA` are
+looked up apart: when only one of them fails, the members of the other are
+still updated. An answer without addresses of a family is not a failure.
 
 ### `[upstream.NAME.health]`: active health checks
 
@@ -3447,6 +3460,31 @@ With both hash types, the keys of a backend that is unavailable or at the
 bound go to the next backend in rendezvous order.
 
 
+### Backup backends
+
+A backend with `backup = true` gets requests only while no other backend of
+the pool can take one, like in nginx:
+
+```toml
+[upstream.api]
+backends = ["10.0.0.1:8080", "10.0.0.2:8080", { address = "10.0.0.9:8080", backup = true }]
+```
+
+- The others count as unavailable when they are down for the health checks,
+  `passive` or the circuit breaker, draining, in maintenance, or at
+  `max_connections`: a backup is used before the queue. A request that could
+  not connect to any of them goes to a backup too, unless `retries` stops it
+  before.
+- Several backups share the requests with the `policy` of the pool, hash
+  policies included.
+- A `cookie` session placed on a backup moves to another backend as soon as
+  one is available. The sessions of a draining backend stay on it.
+- A request is not hedged from another backend to a backup.
+- Backups have health checks like the others. `rxh status` and
+  `rxh upstream list` mark them with `(backup)`.
+- `rxh upstream add POOL ADDRESS --backup` and the label `rxh.backup=true`
+  add one.
+
 ### Connection limits
 
 `max_connections` caps the requests in flight on each backend of a pool
@@ -3582,7 +3620,7 @@ socket, except that `http` servers listing the same address share one socket
 | `host` | | Host name(s) this server answers to. In the single pattern form it is the `host` matcher; with `match` it is the default of every entry without its own `host`. Not allowed on `udp` servers. |
 | `path`, `method`, `header`, `query`, `remote_ip` | | Request matchers for the single pattern form, same as in `match` entries. |
 | `match` | | List of patterns instead of `forward`/`serve`/`redirect`/`uri`: HTTP routes on `http` servers, layer 4 routes on `tcp` servers, see below. |
-| `max_connections` | `1024` | Concurrent connections (or UDP sessions). Extra clients wait in the backlog; a QUIC connection over the limit is refused, see [HTTP/3](#http3). The old `connections` is deprecated, see [migration](migration.md). |
+| `max_connections` | from the open files limit; `1024` for `udp` | Concurrent connections (or UDP sessions), see [Limit of a server](#limit-of-a-server). Extra clients wait in the backlog; a QUIC connection over the limit is refused, see [HTTP/3](#http3). The old `connections` is deprecated, see [migration](migration.md). |
 | `tls` | | `{ cert = "cert.pem", key = "key.pem" }`: TLS termination for `http` (with h2 via ALPN) and `tcp`. `"auto"` (http only): certificates from an ACME CA for every name in `host`, see [Automatic HTTPS](#acme-automatic-https). Servers sharing an address pick their certificate by SNI. |
 | `groups` | | Groups of this host, like `["web", "customers"]`; admin API roles grant permissions on groups. Each name matches `[a-z0-9][a-z0-9_-]*`, at most 64 bytes, listed once. |
 | `client_auth` | | `{ mode, ca, header }`: ask clients for a certificate in the TLS handshake, see [Client certificates (mTLS)](#client-certificates-mtls) (servers with `tls` only). |
@@ -4016,8 +4054,9 @@ http3 = false                   # unset: on; true: a taken UDP port fails the st
 - `tls`, `client_auth`, `tls_options`, routes, matchers, limits and the
   access log work as for HTTP/1.1 and HTTP/2.
 - `max_connections` and `max_connections_per_ip` count QUIC and TCP
-  connections together. A QUIC connection over the limit is refused: it
-  does not wait.
+  connections together. A QUIC connection over `max_connections` waits up to
+  a second for an [idle connection](#limit-of-a-server) to make room, and
+  is refused when none does.
 - When fewer than half of the `max_connections` slots are free, a new QUIC
   client must first prove its address (a QUIC Retry, one more round trip),
   so spoofed packets cannot take the slots. With `max_connections_per_ip`
@@ -4496,6 +4535,34 @@ rxh instances only through [`[cluster]`](#cluster-state-shared-between-instances
 that changes it gets a new bucket: use it for values the backend checks
 (API keys), together with a server limit by client IP.
 
+### Limit of a server
+
+`max_connections` of an `http` or `tcp` server is the number of connections
+it holds at once. Without it, the limit is 7/16 of the files the process may
+open, 65536 at most: a proxied connection takes a descriptor for the client
+and one for the backend, and an eighth is left for the rest. rxh raises its
+soft limit of open files to the hard one at start (up to 1048576), and the
+commands of health hooks run with the original one. With 1024 files the
+default is 448 connections; without a limit, 65536. The default is per
+server: with several busy servers and a low limit, set `max_connections` on
+each.
+
+When an `http` server is at its limit and a client waits, the connections
+that have been idle for longest are closed to make room. Idle means that no
+request is in flight for a second or more: between two requests, HTTP/2 and
+HTTP/3 connections without open streams (they get a `GOAWAY`), and clients
+that never finished a TLS handshake or a first request head. A connection
+with a request in flight, a WebSocket or another tunnel is never closed for
+this. When all are busy, new clients wait in the backlog. The same happens
+when the process runs out of descriptors.
+
+A `tcp` server cannot tell an idle connection from a quiet one, so it closes
+none: new clients wait. Use `idle_timeout` there.
+
+Reaching the limit is logged once a minute at most, and counted in
+`rxh_max_connections_reached_total`; the connections closed for others are
+counted in `rxh_idle_connections_closed_total`.
+
 ### Connections per client
 
 `max_connections_per_ip` on an `http` or `tcp` server is the number of
@@ -4539,6 +4606,16 @@ reach the backend.
 |---|---|---|
 | `users` | required | `{ name = "hash" }`: user names and the bcrypt hash of their passwords (`$2a$`, `$2b$` or `$2y$`), never the passwords themselves. |
 | `realm` | `"Restricted"` | Name shown in the password prompt of browsers. |
+
+Comparing a bcrypt hash is slow on purpose, so wrong passwords are limited: a
+client that sends 10 in a minute, under any names, gets `429 Too Many
+Requests` with `Retry-After` until the oldest is a minute old. Credentials
+that were right before keep working from that same address, and other
+clients are not affected. The client is the real one behind
+`trusted_proxies`, and the /64 network of an IPv6 address. All the servers
+together compare as many passwords at a time as half of the processors; a
+request that waits 5 seconds for its turn gets `429`. The counts are kept
+per `basic_auth` table and start over on a reload.
 
 `rxh hash-password` hashes the password it reads from standard input;
 `htpasswd -nB` and `caddy hash-password` produce the same format:

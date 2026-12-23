@@ -59,6 +59,7 @@ fn group(policy: Policy, weights: &[u32]) -> UpstreamGroup {
         .map(|(index, weight)| Backend {
             address: address(index),
             weight: *weight,
+            backup: false,
         })
         .collect();
     let mut group = UpstreamGroup::with_backends(backends);

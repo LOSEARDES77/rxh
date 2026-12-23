@@ -395,6 +395,8 @@ struct UpstreamBody {
     address: String,
     #[serde(default = "one")]
     weight: u32,
+    #[serde(default)]
+    backup: bool,
 }
 
 #[derive(Deserialize)]
@@ -1522,6 +1524,7 @@ fn add_upstream(state: &AdminState, name: &str, body: UpstreamBody) -> Response<
     match group.pool.add(Backend {
         address: body.address.clone(),
         weight: body.weight,
+        backup: body.backup,
     }) {
         Ok(()) => {
             println!("Admin => added {} to {name}", body.address);

@@ -132,7 +132,7 @@ async fn a_backend_failing_on_one_instance_is_avoided_by_the_other() {
     let (_daemons, [a, b]) = pair([SECRET; 2], |proxy| {
         format!(
             "[upstream.web]\nbackends = [\"{dead}\", \"{backend}\"]\npolicy = \"first\"\n\
-             passive = {{ max_fails = 2, fail_duration = \"1m\" }}\n\n\
+             retries = 0\npassive = {{ max_fails = 2, fail_duration = \"1m\" }}\n\n\
              [[server]]\nlisten = \"{proxy}\"\nforward = \"@web\"\n"
         )
     })

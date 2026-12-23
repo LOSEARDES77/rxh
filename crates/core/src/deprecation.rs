@@ -231,7 +231,7 @@ match = [{ uri = "/a", forward = { policy = "wrr", backends = ["127.0.0.1:8004"]
     #[test]
     fn deprecated_spellings_still_parse_like_their_replacement() {
         let config = Config::from_toml(OLD).expect("deprecated keys keep working");
-        assert_eq!(config.servers[0].max_connections, 10);
+        assert_eq!(config.servers[0].max_connections, Some(10));
         assert_eq!(config.upstreams["web"].policy, Policy::WeightedRoundRobin);
         assert_eq!(config.upstreams["api"].policy, Policy::WeightedRoundRobin);
         IncludedConfig::from_toml(OLD).expect("included files accept them too");

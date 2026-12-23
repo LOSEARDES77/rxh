@@ -99,6 +99,11 @@ impl<'a> BackendAddress<'a> {
             (None, Scheme::Https) => 443,
             (None, Scheme::Bare) => return Err(invalid()),
         };
+        if port == 0 {
+            return Err(format!(
+                "invalid backend address {address:?}, nothing listens on port 0"
+            ));
+        }
         Ok(Self::Tcp { host, port, scheme })
     }
 
@@ -169,6 +174,15 @@ mod tests {
             BackendAddress::parse("unix//run/app.sock"),
             Ok(BackendAddress::Unix("/run/app.sock"))
         );
+    }
+
+    #[test]
+    fn port_0_is_refused() {
+        for address in ["a:0", "http://a:0", "https://[::1]:0", "127.0.0.1:00"] {
+            let err = BackendAddress::parse(address).expect_err(address);
+            assert!(err.contains("nothing listens on port 0"), "{err}");
+            assert!(err.contains(&format!("{address:?}")), "{err}");
+        }
     }
 
     #[test]

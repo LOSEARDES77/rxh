@@ -34,8 +34,8 @@ rxh status                     # active connections per backend
 database sessions; `ip_hash` keeps a client on one backend. On Linux, plain
 TCP on both sides is copied inside the kernel with `splice(2)`.
 
-A failed connection to one backend is retried on the next one when the pool
-has `retries`. Connections are not moved once established: when a backend
+A failed connection to one backend goes on to the next one, unless the pool
+has `retries = 0`. Connections are not moved once established: when a backend
 dies, its clients reconnect and land on a healthy one.
 
 ## Timeouts and limits

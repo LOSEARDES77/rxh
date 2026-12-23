@@ -323,6 +323,7 @@ impl Adapter<'_> {
                         None => output::with_port(address, 80),
                     };
                     let mut weight: Option<i64> = None;
+                    let mut backup = false;
                     let mut skip = false;
                     for parameter in parameters {
                         match parameter.split_once('=') {
@@ -335,7 +336,8 @@ impl Adapter<'_> {
                             Some(("fail_timeout", value)) => {
                                 passive.insert("fail_duration", toml_edit::value(duration(value)));
                             }
-                            None if parameter == "backup" || parameter == "down" => {
+                            None if parameter == "backup" => backup = true,
+                            None if parameter == "down" => {
                                 self.out.warn(line, format!("{parameter} server {address}"));
                                 skip = true;
                             }
@@ -345,15 +347,19 @@ impl Adapter<'_> {
                     if skip {
                         continue;
                     }
-                    match weight {
-                        Some(weight) => {
-                            let mut backend = InlineTable::new();
-                            backend.insert("address", Value::from(address));
-                            backend.insert("weight", Value::from(weight));
-                            backends.push(backend);
-                        }
-                        None => backends.push(address),
+                    if weight.is_none() && !backup {
+                        backends.push(address);
+                        continue;
                     }
+                    let mut backend = InlineTable::new();
+                    backend.insert("address", Value::from(address));
+                    if let Some(weight) = weight {
+                        backend.insert("weight", Value::from(weight));
+                    }
+                    if backup {
+                        backend.insert("backup", Value::from(true));
+                    }
+                    backends.push(backend);
                 }
                 ("least_conn", []) => {
                     pool.insert("policy", toml_edit::value("least_conn"));

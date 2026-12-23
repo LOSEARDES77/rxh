@@ -4,6 +4,12 @@
 
 ### Added
 
+- `backup = true` on a backend: it only gets requests while no other backend of the
+  pool can take them. Also `rxh upstream add --backup` and the label `rxh.backup`;
+  `rxh adapt` translates it from nginx.
+- Metrics `rxh_max_connections_reached_total` and
+  `rxh_idle_connections_closed_total`.
+- `rxh validate` warns about a pool with only backups.
 - `serve.try_files`: paths to look for in order, for single page applications
   (`["{path}", "/index.html"]`). `rxh adapt` converts the common forms of Caddy
   and nginx.
@@ -136,6 +142,15 @@
 
 ### Changed
 
+- A connection a backend refuses goes to each other backend once by default, for
+  every method. `retries = 0` turns it off.
+- `try_interval` is only waited before a backend is repeated.
+- The default `max_connections` of `http` and `tcp` servers follows the limit of
+  open files (7/16 of it, 65536 at most) instead of 1024. RXH raises its soft limit
+  at start.
+- An `http` server at `max_connections` closes the connections idle for longest to
+  serve new clients.
+- Port 0 in a backend address is an error.
 - Files and directories whose name starts with a dot answer `404` in `serve` and
   `rxh file-server`, except `.well-known`. Set `dotfiles = true` to serve them.
 - `serve` no longer lists directories by default. Set `browse = true` to list them.
@@ -258,6 +273,11 @@
 
 ### Fixed
 
+- Idempotent requests without an answer within `response_header_timeout` use their
+  `retries`.
+- A self-signed certificate marked as a CA works in `tls.ca`.
+- A client key that cannot be read is named in the error, not the certificate.
+- A failed `A` or `AAAA` lookup no longer removes the members of that family.
 - `If-Range` with an `ETag` was ignored and sent the whole file.
 - `.webmanifest`, `.yaml`, `.yml` and `.otf` files were sent as
   `application/octet-stream`.
@@ -381,6 +401,9 @@
 
 ### Security
 
+- `basic_auth` limits the passwords compared at a time and the wrong ones of each
+  client (`429`).
+- The sticky cookie is `HttpOnly`.
 - Errors about TOML files no longer quote the line or the value, which could be
   a token or a password, in the log, the CLI and the admin API.
 - A user without the `admin` role can no longer send the masked secrets of a host

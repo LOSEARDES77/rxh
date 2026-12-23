@@ -36,11 +36,18 @@ async fn answer_with_host(request: Request<Incoming>) -> Result<Response<Full<By
 /// HTTPS backend with a fresh certificate for `localhost`, written to `dir/ca.pem`.
 /// It answers with the `Host` header it received.
 async fn https_backend(dir: &Path) -> SocketAddr {
-    let certificate = rcgen::generate_simple_self_signed(vec![String::from("localhost")]).unwrap();
-    std::fs::write(dir.join("ca.pem"), certificate.cert.pem()).unwrap();
+    let params = rcgen::CertificateParams::new(vec![String::from("localhost")]).unwrap();
+    https_backend_with(dir, params).await
+}
 
-    let chain = vec![CertificateDer::from(certificate.cert.der().to_vec())];
-    let key = PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).unwrap();
+/// [`https_backend`] with a self-signed certificate made from `params`.
+async fn https_backend_with(dir: &Path, params: rcgen::CertificateParams) -> SocketAddr {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let certificate = params.self_signed(&key).unwrap();
+    std::fs::write(dir.join("ca.pem"), certificate.pem()).unwrap();
+
+    let chain = vec![CertificateDer::from(certificate.der().to_vec())];
+    let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
     let config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(chain, key)
@@ -92,6 +99,38 @@ async fn https_backend_trusted_through_ca() {
     assert_eq!(status, StatusCode::OK);
     // Like Caddy, the backend sees its own address as `Host`.
     assert_eq!(body, backend.to_string());
+}
+
+/// `openssl req -x509` makes such certificates: self-signed, and marked as
+/// a CA.
+#[tokio::test]
+async fn a_self_signed_ca_certificate_is_trusted_for_itself_only() {
+    let params = || {
+        let mut params = rcgen::CertificateParams::new(vec![String::from("localhost")]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+    };
+    let mut expired = params();
+    expired.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    expired.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    let [own, other, old] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let backend = https_backend_with(own.path(), params()).await;
+    https_backend_with(other.path(), params()).await;
+    let expired = https_backend_with(old.path(), expired).await;
+
+    for (backend, ca, name, expected) in [
+        (backend, &own, "localhost", StatusCode::OK),
+        (backend, &own, "example.com", StatusCode::BAD_GATEWAY),
+        (backend, &other, "localhost", StatusCode::BAD_GATEWAY),
+        (expired, &old, "localhost", StatusCode::BAD_GATEWAY),
+    ] {
+        let ca = ca.path().join("ca.pem");
+        let proxy = util::spawn(&proxy_config(
+            &format!("https://{backend}"),
+            &format!("ca = {ca:?}, server_name = {name:?}"),
+        ))[0];
+        assert_eq!(util::get(proxy, "/").await.0, expected, "{name}, {ca:?}");
+    }
 }
 
 #[tokio::test]

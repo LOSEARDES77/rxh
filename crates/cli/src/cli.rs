@@ -362,6 +362,10 @@ pub(crate) enum UpstreamCommand {
         #[arg(short, long, default_value_t = 1)]
         weight: u32,
 
+        /// Only use the backend while no other one of the pool can be.
+        #[arg(long)]
+        backup: bool,
+
         #[command(flatten)]
         persistence: Persistence,
     },

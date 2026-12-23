@@ -802,6 +802,20 @@ async fn status_and_listings_render_tables() {
     assert_eq!(health_of(&status, live), "yes", "{status}");
     assert_eq!(health_of(&status, dead), "NO", "{status}");
 
+    // A backup says so, on the daemon and in the file.
+    let backup = free_address().to_string();
+    let add = ["upstream", "add", "spare", &backup, "--backup"];
+    assert_success(&rxh(dir, admin, &add));
+    let marked = format!("{backup} (backup)");
+    for args in [&["status"][..], &["upstream", "ls", "spare"]] {
+        let listed = assert_success(&rxh(dir, admin, args));
+        assert!(listed.contains(&marked), "{listed}");
+    }
+    let saved = std::fs::read_to_string(dir.join("rxh.toml")).expect("read");
+    let entry = format!("{{ address = \"{backup}\", backup = true }}");
+    assert!(saved.contains(&entry), "{saved}");
+    assert_success(&rxh(dir, admin, &["upstream", "rm", "spare", &backup]));
+
     // Emptying a pool on the daemon only: `(no backends)`.
     let removed = assert_success(&rxh(
         dir,
@@ -2690,6 +2704,63 @@ async fn wait_for_exit(pid: u32) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("process {pid} never exited");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_raised_descriptor_limit_stays_in_the_daemon() {
+    use std::fs;
+
+    let (admin, web) = (free_address(), free_address());
+    let alive = backend("alive").await;
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    // The hook runs in every daemon, once its backend is found down.
+    let config = format!(
+        "[admin]\nlisten = \"{admin}\"\n[[server]]\nlisten = \"{web}\"\nforward = \"{alive}\"\n\
+         [upstream.down]\nbackends = [\"{}\"]\n\
+         health = {{ interval = \"50ms\", hooks = {{ command = [\"sh\", \"-c\", \
+         \"ulimit -Sn > limit.$PPID.new; mv limit.$PPID.new limit.$PPID\"] }} }}\n",
+        free_address()
+    );
+    fs::write(dir.join("rxh.toml"), config).expect("write");
+    let _first = Daemon(
+        Command::new("sh")
+            .current_dir(dir)
+            .args(["-c", "ulimit -Sn 300; exec \"$0\" run --config rxh.toml"])
+            .arg(RXH)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("daemon starts"),
+    );
+    wait_for_body(web, "alive").await;
+
+    // In the new process of an upgrade too: it is started with the limit of
+    // the first one, not with what that one made of it.
+    for _ in 0..2 {
+        let pid = daemon_pid(dir, &admin.to_string());
+        let limits = fs::read_to_string(format!("/proc/{pid}/limits")).expect("runs");
+        let line = limits
+            .lines()
+            .find(|line| line.starts_with("Max open files"));
+        let raised = line.and_then(|line| line.split_whitespace().nth(3));
+        assert_ne!(raised, Some("300"), "{limits}");
+
+        let mut limit = String::new();
+        for _ in 0..250 {
+            limit = fs::read_to_string(dir.join(format!("limit.{pid}"))).unwrap_or_default();
+            if !limit.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(limit.trim(), "300", "the limit of the hook");
+        assert_success(&rxh(dir, admin, &["upgrade"]));
+    }
+    let last = daemon_pid(dir, &admin.to_string());
+    assert_success(&rxh(dir, admin, &["stop"]));
+    wait_for_exit(last).await;
 }
 
 #[cfg(target_os = "linux")]

@@ -31,6 +31,7 @@ use crate::admin::{self, AdminState, Control, Current};
 use crate::admin_guard::AdminGuard;
 use crate::catalog;
 use crate::cluster::{self, Cluster};
+use crate::descriptors;
 use crate::docker::{self, Container, Provider, Route};
 use crate::error::Error;
 use crate::http3::{self, Endpoints};
@@ -501,6 +502,7 @@ impl Daemon {
     /// `POST /reload` reload the configuration file; `SIGUSR2` and
     /// `POST /upgrade` hand the listening sockets to a new process.
     pub async fn run(self) -> Result<(), Error> {
+        descriptors::raise_limit();
         // Taken before loading, so an edit made while starting is noticed.
         let mut watcher = self.config_path().map(Watcher::new);
         let config = match &self.source {

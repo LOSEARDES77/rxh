@@ -22,6 +22,7 @@ fn pool(policy: Policy, size: usize) -> Pool {
         .map(|index| Backend {
             address: format!("10.0.{}.{}:80", index / 256, index % 256),
             weight: u32::try_from(index % 3 + 1).expect("weights are 1 to 3"),
+            backup: false,
         })
         .collect();
     let mut group = UpstreamGroup::with_backends(backends);

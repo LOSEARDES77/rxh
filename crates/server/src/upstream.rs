@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rxh_core::pool::{Pool, RequestGuard, RetryPermit, SelectContext, Selection, Upstream};
 
@@ -19,8 +19,10 @@ pub(crate) enum DialError {
 }
 
 /// Selects an upstream and connects to it, retrying according to the pool's
-/// `retries`, `try_duration` and `try_interval` settings. Connection failures
-/// are reported to passive health checks. The request counts as in flight
+/// `retries`, `try_duration` and `try_interval` settings. Without the first
+/// two, a failed connection goes on to each other backend once: nothing was
+/// sent, so any request can. Connection failures are reported to passive
+/// health checks. The request counts as in flight
 /// on the backend, within `max_connections`, until the guard is dropped.
 /// A retry also needs room in the `retry_budget` of the pool; `retry_permit`
 /// then counts the request as retrying until the caller drops it.
@@ -39,7 +41,8 @@ where
 
 /// [`connect_with_retries`] that passes over the backends in `tried`, as
 /// long as another one is available, and adds the backends it fails to
-/// connect to. A retry thus goes to another backend whatever the policy.
+/// connect to. A retry thus goes to another backend whatever the policy, at
+/// once. When none is left, `tried` starts over after `try_interval`.
 pub(crate) async fn connect_avoiding<T, F, Fut>(
     pool: &Pool,
     context: &SelectContext<'_>,
@@ -54,17 +57,22 @@ where
     let settings = pool.settings();
     let started = Instant::now();
     let mut attempts = 0;
+    let mut last_error: Option<DialError> = None;
 
     loop {
-        let acquire = pool.acquire_avoiding(context, tried);
-        let Ok(acquired) = tokio::time::timeout(settings.queue_timeout, acquire).await else {
-            eprintln!(
-                "{} => no backend below max_connections within {:?}",
-                pool.name(),
-                settings.queue_timeout
-            );
-            return Err(DialError::NoUpstream);
-        };
+        let mut acquired = acquire(pool, context, tried).await?;
+        if acquired.is_none() && (!tried.is_empty() || last_error.is_some()) {
+            // Each backend once, unless the settings say otherwise.
+            if settings.retries.is_none()
+                && settings.try_duration.is_none()
+                && let Some(error) = last_error
+            {
+                return Err(error);
+            }
+            tokio::time::sleep(settings.try_interval).await;
+            tried.clear();
+            acquired = acquire(pool, context, tried).await?;
+        }
         let mut failed: Option<Arc<Upstream>> = None;
         let error = match acquired {
             Some((selection, guard)) => match connect(Arc::clone(&selection.upstream)).await {
@@ -85,12 +93,13 @@ where
         };
 
         attempts += 1;
-        let retry = match settings.try_duration {
-            Some(limit) => started
+        let retry = match (settings.try_duration, settings.retries) {
+            (Some(limit), _) => started
                 .elapsed()
-                .checked_add(settings.try_interval)
+                .checked_add(wait_before_retry(pool, tried))
                 .is_some_and(|next| next < limit),
-            None => attempts <= settings.retries,
+            (None, Some(retries)) => attempts <= retries,
+            (None, None) => failed.is_some() && pool.has_other(tried),
         };
         if !retry || !pool.allow_retry(retry_permit) {
             return Err(error);
@@ -98,7 +107,33 @@ where
         if let Some(upstream) = failed {
             upstream.record_retry();
         }
-
-        tokio::time::sleep(settings.try_interval).await;
+        last_error = Some(error);
     }
+}
+
+/// Wait before a request that failed on the backends in `tried` is sent
+/// again: `try_interval` when it can only repeat one of them.
+pub(crate) fn wait_before_retry(pool: &Pool, tried: &[Arc<Upstream>]) -> Duration {
+    if pool.has_other(tried) {
+        Duration::ZERO
+    } else {
+        pool.settings().try_interval
+    }
+}
+
+/// [`Pool::acquire_avoiding`] for `queue_timeout` at most.
+async fn acquire(
+    pool: &Pool,
+    context: &SelectContext<'_>,
+    tried: &[Arc<Upstream>],
+) -> Result<Option<(Selection, RequestGuard)>, DialError> {
+    let limit = pool.settings().queue_timeout;
+    let acquire = pool.acquire_avoiding(context, tried);
+    tokio::time::timeout(limit, acquire).await.map_err(|_| {
+        eprintln!(
+            "{} => no backend below max_connections within {limit:?}",
+            pool.name()
+        );
+        DialError::NoUpstream
+    })
 }

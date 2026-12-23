@@ -37,6 +37,16 @@ struct HttpStats {
 struct Counters {
     http: BTreeMap<String, HttpStats>,
     l4: BTreeMap<String, BTreeMap<&'static str, u64>>,
+    limits: BTreeMap<String, LimitStats>,
+}
+
+/// What `max_connections` did to the clients of a server.
+#[derive(Default)]
+struct LimitStats {
+    /// Times the limit was reached.
+    reached: u64,
+    /// Idle connections closed for new clients.
+    idle_closed: u64,
 }
 
 /// Counters of one server at one point in time.
@@ -99,6 +109,18 @@ impl Metrics {
         *entry(&mut self.lock().l4, server)
             .entry(protocol)
             .or_default() += 1;
+    }
+
+    /// Counts one time that a listener reached `max_connections`.
+    pub(crate) fn record_limit_reached(&self, server: &str) {
+        entry(&mut self.lock().limits, server).reached += 1;
+    }
+
+    /// Counts `count` idle connections closed to make room for new clients.
+    pub(crate) fn record_idle_closed(&self, server: &str, count: usize) {
+        if count > 0 {
+            entry(&mut self.lock().limits, server).idle_closed += count as u64;
+        }
     }
 
     /// Copy of the request and connection counters of every server.
@@ -197,6 +219,27 @@ impl Metrics {
                     "rxh_l4_connections_total{{server=\"{}\",protocol=\"{protocol}\"}} {count}",
                     escape(server)
                 );
+            }
+        }
+
+        type Limit = fn(&LimitStats) -> u64;
+        let limits: [(&str, &str, Limit); 2] = [
+            (
+                "rxh_max_connections_reached_total",
+                "Times the server reached max_connections.",
+                |stats| stats.reached,
+            ),
+            (
+                "rxh_idle_connections_closed_total",
+                "Idle client connections closed at max_connections for new clients.",
+                |stats| stats.idle_closed,
+            ),
+        ];
+        for (name, help, value) in limits {
+            header(&mut out, name, help, "counter");
+            for (server, stats) in &counters.limits {
+                let server = escape(server);
+                let _ = writeln!(out, "{name}{{server=\"{server}\"}} {}", value(stats));
             }
         }
         drop(counters);

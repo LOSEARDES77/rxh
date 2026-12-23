@@ -231,6 +231,10 @@ async fn tunnels_count_against_the_connection_limits() {
         let second = open_tunnel(proxy).await;
         assert!(!answers(proxy).await, "{limit}: third connection served");
         assert!(echoes(&mut first).await, "{limit}: tunnel still works");
+        // Quiet for long enough to be idle, if a tunnel were ever that.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!answers(proxy).await, "{limit}: a tunnel made room");
+        assert!(echoes(&mut first).await, "{limit}: a quiet tunnel was cut");
 
         // A closed tunnel gives its place back.
         drop(second);

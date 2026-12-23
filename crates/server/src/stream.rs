@@ -22,11 +22,14 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
+use tokio_rustls::rustls::client::{WebPkiServerVerifier, verify_server_name};
 use tokio_rustls::rustls::crypto::{self, CryptoProvider};
 use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use tokio_rustls::rustls::server::ParsedCertificate;
 use tokio_rustls::rustls::{
-    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme,
 };
 
 use crate::admin_guard::{self, AdminGuard};
@@ -378,6 +381,12 @@ fn client_config(settings: &UpstreamTls, h2: bool) -> io::Result<ClientConfig> {
     let builder = ClientConfig::builder();
     let provider = Arc::clone(builder.crypto_provider());
 
+    // The key, not the certificate, is the file to look at.
+    let key_error = |key: &str, err: pem::Error| match err {
+        pem::Error::NoItemsFound => io::Error::other(format!("{key}: no private key found")),
+        err => io::Error::other(format!("{key}: {err}")),
+    };
+
     let builder = if settings.insecure_skip_verify {
         builder
             .dangerous()
@@ -385,24 +394,30 @@ fn client_config(settings: &UpstreamTls, h2: bool) -> io::Result<ClientConfig> {
     } else {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(path) = &settings.ca {
-            for cert in read_certs(path)? {
-                roots.add(cert).map_err(io::Error::other)?;
-            }
+        let own = match &settings.ca {
+            Some(path) => read_certs(path)?,
+            None => Vec::new(),
+        };
+        for cert in &own {
+            roots.add(cert.clone()).map_err(io::Error::other)?;
         }
-        builder.with_root_certificates(roots)
+        if own.is_empty() {
+            builder.with_root_certificates(roots)
+        } else {
+            let chains = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(io::Error::other)?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(OwnRoots { chains, own }))
+        }
     };
 
     let mut config = match (&settings.client_cert, &settings.client_key) {
         (Some(cert), Some(key)) => {
-            let key =
+            let pem =
                 fs::read(key).map_err(|err| io::Error::new(err.kind(), format!("{key}: {err}")))?;
-            let key = PrivateKeyDer::from_pem_slice(&key).map_err(|err| match err {
-                pem::Error::NoItemsFound => {
-                    io::Error::other(format!("{cert}: no private key found"))
-                }
-                err => io::Error::other(err),
-            })?;
+            let key = PrivateKeyDer::from_pem_slice(&pem).map_err(|err| key_error(key, err))?;
             builder
                 .with_client_auth_cert(read_certs(cert)?, key)
                 .map_err(io::Error::other)?
@@ -422,6 +437,72 @@ pub(crate) fn read_certs(path: &str) -> io::Result<Vec<CertificateDer<'static>>>
         return Err(io::Error::other(format!("{path}: no certificate found")));
     }
     Ok(certs)
+}
+
+/// Verifies chains up to a root, and also takes a certificate of `tls.ca`
+/// from the backend itself.
+///
+/// `openssl req -x509` marks the self-signed certificates it makes as a CA,
+/// and webpki refuses those for a server (`CaUsedAsEndEntity`), even when
+/// they are the trusted one.
+#[derive(Debug)]
+struct OwnRoots {
+    chains: Arc<WebPkiServerVerifier>,
+
+    /// The certificates of `tls.ca`.
+    own: Vec<CertificateDer<'static>>,
+}
+
+impl ServerCertVerifier for OwnRoots {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let verified = self.chains.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        match verified {
+            // `Other` is what has no variant, this error among them. An
+            // expired certificate has one: the dates are checked first.
+            Err(TlsError::InvalidCertificate(CertificateError::Other(_)))
+                if self.own.iter().any(|own| own == end_entity) =>
+            {
+                verify_server_name(&ParsedCertificate::try_from(end_entity)?, server_name)?;
+                Ok(ServerCertVerified::assertion())
+            }
+            verified => verified,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.chains.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.chains.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.chains.supported_verify_schemes()
+    }
 }
 
 /// Accepts every certificate (`insecure_skip_verify`).
@@ -481,6 +562,28 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn a_wrong_client_key_is_the_file_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let certificate = rcgen::generate_simple_self_signed(vec!["a.test".to_owned()]).unwrap();
+        let path = directory.path().join("cert.pem");
+        fs::write(&path, certificate.cert.pem()).unwrap();
+        let bad = directory.path().join("key.pem");
+        let settings = UpstreamTls {
+            client_cert: Some(path.to_str().unwrap().to_owned()),
+            client_key: Some(bad.to_str().unwrap().to_owned()),
+            ..UpstreamTls::default()
+        };
+        for content in [
+            "",
+            "-----BEGIN PRIVATE KEY-----\n!\n-----END PRIVATE KEY-----\n",
+        ] {
+            fs::write(&bad, content).unwrap();
+            let err = client_config(&settings, false).unwrap_err().to_string();
+            assert!(err.starts_with(bad.to_str().unwrap()), "{err}");
+        }
+    }
 
     /// An address of this machine other than loopback, if it has one: the
     /// source it would use for a public address. Sends nothing.

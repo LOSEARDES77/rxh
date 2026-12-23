@@ -293,7 +293,7 @@ Files with many tasks, where parallel agents will conflict: `http/proxy.rs`
 - **Do:** group by a structured key, and use a separator that cannot appear in the
   parts. Keep merging when `rxh.pool` is explicit.
 
-### [ ] T19. 1024 idle clients block a server `[run]` **Decision**
+### [x] T19. 1024 idle clients block a server `[run]`
 
 - **Problem:** `max_connections` defaults to 1024 and counts idle keep-alive
   connections, which live 5 minutes. With 1024 open, new clients hang with no
@@ -494,17 +494,17 @@ in this order:
       from the backend. Raise or expose the limit.
 - [x] **T62.** `[run]` `CONNECT` and `OPTIONS *` give `404`. Use `405` or `501` for
       the first.
-- [ ] **T63.** `[run]` The `lb` cookie has no `HttpOnly`, and no `SameSite` over
+- [x] **T63.** `[run]` The `lb` cookie has no `HttpOnly`, and no `SameSite` over
       HTTP. Add `HttpOnly`.
-- [ ] **T64.** `[run]` Port 0 is accepted as a backend.
+- [x] **T64.** `[run]` Port 0 is accepted as a backend.
 - [x] **T65.** `[run]` `.webmanifest` and `.yaml` are served as
       `application/octet-stream`.
 - [x] **T66.** `[run]` Requests without a route use the metric label
       `127.0.0.1:80 (web)` and the others `web`.
-- [ ] **T67.** `[run]` A self-signed certificate in `tls.ca` fails with
+- [x] **T67.** `[run]` A self-signed certificate in `tls.ca` fails with
       `Other(OtherError(CaUsedAsEndEntity))`. Explain it, or accept an exact match.
       `[code]` `stream.rs:317` names the certificate when the key is wrong.
-- [ ] **T68.** `[audit]` If only the A lookup fails, IPv4 members are removed
+- [x] **T68.** `[audit]` If only the A lookup fails, IPv4 members are removed
       (`dynamic.rs:102`).
 - [x] **T69.** `[audit]` HTTP/3 accepts `connection` and `transfer-encoding`, which
       RFC 9114 section 4.2 calls malformed.
@@ -528,8 +528,9 @@ in this order:
       list; say that it must go before the first table.
 - [x] **T77.** `[run]` File server: `If-Range` with an `ETag` is ignored, and
       directory listings are not sorted.
-- [ ] **T78.** `[run]` A client that closes its sending side after the request gets
+- [x] **T78.** `[run]` A client that closes its sending side after the request gets
       no response. Decide whether to support it, and document it.
+      Not supported, and documented: such a client looks like one that left.
 - [x] **T79.** `[run]` Docs and output: the docs say `TE` is removed, but
       `te: trailers` is forwarded; the listener count of `rxh validate` leaves out
       the redirect listener.
@@ -542,14 +543,14 @@ in this order:
       `rewrite` nor `uri` can turn `/api/users` into `/users`, which Caddy
       (`handle_path`), nginx and Traefik all do. Add `strip_prefix = "/api"`, send
       `X-Forwarded-Prefix`, and use it in `rxh adapt`, which today only warns.
-- [ ] **T81. Fail over without configuration.** **Decision.** With default settings,
+- [x] **T81. Fail over without configuration.** With default settings,
       one dead backend of two gives `502` to half of the requests. A refused
       connection never reached the backend, so any method can go to another one.
       Do that by default, as nginx does, and consider a default for `passive`.
-- [ ] **T82. No wait before trying a different backend.** Every request to a pool
+- [x] **T82. No wait before trying a different backend.** Every request to a pool
       whose first backend is down takes 250ms more (`try_interval`). Wait only
       before repeating the same one.
-- [ ] **T83. Retry after a header timeout.** `[code]` A GET that times out gets
+- [x] **T83. Retry after a header timeout.** `[code]` A GET that times out gets
       `504` even with `retries` and healthy backends left.
 - [x] **T84. Whole path segments in `uri`.** `uri = "/old"` also matches
       `/oldfoo`. Match `/old` and `/old/...` only, with a migration note.
@@ -559,7 +560,7 @@ in this order:
 - [x] **T86. Cache.** Do after T02. Store responses without `Content-Length`, add
       `Age` and a hit or miss header, answer `304` to conditional requests, limit
       total memory (today up to 1 GiB per route), and join simultaneous misses.
-- [ ] **T87. `backup` backends**, as in nginx: used only when the others are down.
+- [x] **T87. `backup` backends**, as in nginx: used only when the others are down.
 - [x] **T88. `response.headers` on files and redirects.** Today only proxied
       responses get them, so `Cache-Control` cannot be set on static files.
 - [x] **T89. `try_files` for single-page apps:** serve the file if it exists, else
@@ -578,7 +579,7 @@ in this order:
       process ends, within `grace_period`.
 - [ ] **T91. JSON for every log line.** With `format = "json"`, dial errors, health
       changes and most daemon messages are still plain text on stderr. Add levels.
-- [ ] **T92. Limit password guessing in `basic_auth`.** 200 wrong passwords cost 3s
+- [x] **T92. Limit password guessing in `basic_auth`.** 200 wrong passwords cost 3s
       of every CPU. Limit bcrypt runs at once and attempts per client.
 
 ## Improvements: how it is used

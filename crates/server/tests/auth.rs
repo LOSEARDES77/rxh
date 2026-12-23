@@ -297,3 +297,53 @@ async fn forward_auth_keeps_forwarded_headers_of_trusted_proxies() {
     assert_eq!(check.headers["x-forwarded-proto"], "https");
     assert_eq!(check.headers["x-forwarded-uri"], "/real");
 }
+
+#[tokio::test]
+async fn wrong_passwords_are_limited_per_client_and_nobody_else_is_affected() {
+    let backend = util::status_backend(200).await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"{backend}\"\n\
+         trusted_proxies = [\"127.0.0.1\"]\nbasic_auth = {{ {} }}",
+        users("alice", "secret")
+    ))[0];
+    let from = async |client: &str, credentials: &str| {
+        let headers = [("x-forwarded-for", client), ("authorization", credentials)];
+        get(proxy, "/", &headers).await
+    };
+
+    // Signed in before the attack that comes from the same address.
+    assert_eq!(from("192.0.2.1", ALICE).await.0, StatusCode::OK);
+    for _ in 0..10 {
+        let (status, ..) = from("192.0.2.1", ALICE_WRONG).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, headers, _) = from("192.0.2.1", BOB).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "whatever the name");
+    assert_eq!(headers["retry-after"], "60");
+    assert_eq!(from("192.0.2.1", ALICE).await.0, StatusCode::OK);
+    // No credentials: the browser still has to be asked for them.
+    let headers = [("x-forwarded-for", "192.0.2.1")];
+    let (status, ..) = get(proxy, "/", &headers).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, ..) = from("192.0.2.2", ALICE_WRONG).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "another client");
+    assert_eq!(from("192.0.2.2", ALICE).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_page_with_many_requests_at_once_is_not_an_attack() {
+    let backend = util::status_backend(200).await;
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"{backend}\"\nbasic_auth = {{ {} }}",
+        users("alice", "secret")
+    ))[0];
+    let requests: Vec<_> = (0..40)
+        .map(|_| {
+            tokio::task::spawn(async move { status(proxy, "/", &[("authorization", ALICE)]).await })
+        })
+        .collect();
+    for request in requests {
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
+    }
+}
