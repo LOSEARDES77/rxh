@@ -7,7 +7,8 @@ receive fixes; upgrade to the latest one.
 
 | Version         | Supported |
 | --------------- | --------- |
-| 0.3.x (`main`)  | Yes       |
+| 0.4.x (`main`)  | Yes       |
+| 0.3.x           | Until 0.4.0 is released |
 | 0.2.x and older | No        |
 
 ## Reporting a vulnerability
