@@ -58,9 +58,24 @@ test("health_and_state_are_text", async () => {
   const row = (await screen.findByText("127.0.0.1:2")).closest("tr");
   expect(row?.textContent).toMatch(/down.*drain/s);
   const text = (address: string) => screen.getByText(address).closest("tr")?.textContent ?? "";
-  expect(text("127.0.0.1:3")).toMatch(/3healthymaintenance/);
+  expect(text("127.0.0.1:3")).toMatch(/3healthy\s*maintenance/);
   expect(text("127.0.0.1:4")).toContain("healthy, at its limit");
   expect(card("api").getByRole("button", { name: /^Drain 127\.0\.0\.1:2/ }).getAttribute("aria-pressed")).toBe("true");
+});
+
+test("a_pool_without_checks_is_unchecked_and_shows_the_last_error", async () => {
+  const upstreams = [
+    backend("127.0.0.1:1", { last_error: "Connection refused" }),
+    backend("127.0.0.1:2", { healthy: false }),
+  ];
+  serve({ pools: [{ name: "api", policy: "first", queued: 0, checked: false, upstreams }], "config/files": FILES });
+  render(Pools);
+  const row = (address: string) => screen.getByText(address).closest("tr")?.textContent ?? "";
+  await screen.findByText("127.0.0.1:1");
+  expect(row("127.0.0.1:1")).toContain("unchecked");
+  expect(row("127.0.0.1:1")).not.toContain("healthy");
+  expect(row("127.0.0.1:1")).toContain("Last connection failed: Connection refused");
+  expect(row("127.0.0.1:2")).toContain("down");
 });
 
 test("drain_calls_the_state_route_and_reads_the_pools_again", async () => {

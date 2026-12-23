@@ -345,6 +345,7 @@ async fn reply_loop(
             Err(_) => continue,
             Ok(Ok(len)) => {
                 session.touch();
+                session.upstream.clear_dial_error();
                 session
                     .bytes_received
                     .fetch_add(len as u64, Ordering::Relaxed);
@@ -355,6 +356,7 @@ async fn reply_loop(
             Ok(Err(err)) => {
                 // Usually ICMP port unreachable surfacing as ECONNREFUSED.
                 session.upstream.record_failure();
+                session.upstream.record_dial_error(&err);
                 eprintln!(
                     "UDP backend {} for {client} failed: {err}",
                     session.upstream.address()

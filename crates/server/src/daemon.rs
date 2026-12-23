@@ -129,10 +129,26 @@ pub fn config_files(path: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(read_merged(path, /* expand= */ false, None)?.1)
 }
 
+/// [`config_files`] of a configuration that does not load: the main file and
+/// the files its `include` names, as far as that can be read.
+pub(crate) fn files_to_repair(path: &Path) -> Result<Vec<PathBuf>, Error> {
+    let mut files = vec![path.to_owned()];
+    let document: toml_edit::DocumentMut = read_file(path)?.parse().unwrap_or_default();
+    let include: Vec<String> = document
+        .get("include")
+        .and_then(toml_edit::Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
+    files.extend(include::expand(path, &include).unwrap_or_default());
+    Ok(files)
+}
+
 /// Whether the `[admin]` table `next` of a reload differs in any key from
 /// `in_force`, the one the admin API started with. None of its keys changes
 /// in a running daemon.
-fn admin_differs(next: &Admin, in_force: &Admin) -> bool {
+pub(crate) fn admin_differs(next: &Admin, in_force: &Admin) -> bool {
     // As JSON, which holds every key of the table, the ones added later too.
     serde_json::to_value(next).ok() != serde_json::to_value(in_force).ok()
 }
@@ -164,6 +180,8 @@ struct Generation {
     task: JoinHandle<Result<(), Error>>,
     /// Health checks, DNS refreshes and the ACME manager.
     health_checks: JoinSet<()>,
+    /// For the renewals the admin API asks for.
+    acme: Option<acme::Manager>,
     /// Docker containers and catalog instances the pools were last
     /// synchronized with, sorted by source.
     containers: Vec<Container>,
@@ -326,7 +344,7 @@ impl Generation {
         endpoints.release(&effective).await;
         // Health checks, the admin API and ACME stay on the calling runtime.
         let mut health_checks = registry.start_background_tasks();
-        if let Some(acme) = acme {
+        if let Some(acme) = acme.clone() {
             health_checks.spawn(acme.run());
         }
         let logger =
@@ -343,6 +361,7 @@ impl Generation {
             stop: Some(stop),
             task,
             health_checks,
+            acme,
             containers,
             routes: plan.routes,
             ignored: plan.ignored,
@@ -359,6 +378,7 @@ impl Generation {
             registry: Arc::clone(&self.registry),
             servers: self.servers.clone(),
             provided: Arc::clone(&self.provided),
+            acme: self.acme.clone(),
         }
     }
 
@@ -584,6 +604,7 @@ impl Daemon {
             token: admin_settings.token.clone(),
             tls: admin_tls,
             current: RwLock::new(generation.current()),
+            started_with: Arc::clone(&generation.config),
             control,
             saving: tokio::sync::Mutex::new(()),
             hashing: admin::hashing_permits(),
@@ -1510,6 +1531,7 @@ forward = "@api"
                 token: None,
                 tls: None,
                 current: RwLock::new(generation.current()),
+                started_with: Arc::clone(&generation.config),
                 control,
                 saving: tokio::sync::Mutex::new(()),
                 hashing: admin::hashing_permits(),

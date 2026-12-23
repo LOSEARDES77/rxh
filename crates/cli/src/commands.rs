@@ -6,7 +6,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rxh_core::config::{Action, Admin, AdminListen, Config, Forward, Policy, Protocol};
+use hyper::StatusCode;
+use rxh_core::config::{
+    Action, Admin, AdminListen, Backend, Config, Forward, Policy, Protocol, UpstreamGroup,
+};
 use rxh_core::deprecation;
 use rxh_core::lint::{self, FileKind, Finding, RequiredFile, Severity};
 use rxh_core::pool::BackendState;
@@ -139,11 +142,23 @@ fn client_of(cli: &Cli, admin: Admin) -> AdminClient {
     let listen = AdminAddress::Local(admin.listen);
     let own = socket.clone().unwrap_or_else(|| listen.clone());
     let address = cli.admin.clone().unwrap_or(own);
+    let path = config_path(cli);
+    let origin = if cli.admin.is_some() {
+        None
+    } else if matches!(path.try_exists(), Ok(false)) {
+        Some(format!("the default: {} does not exist", path.display()))
+    } else {
+        Some(format!("from {}", path.display()))
+    };
     let token = cli.admin_token.clone().or_else(|| {
         let same_daemon = address == listen || Some(&address) == socket.as_ref();
         admin.token.filter(|_| same_daemon)
     });
-    AdminClient::new(address, token, cli.admin_ca.clone())
+    let client = AdminClient::new(address, token, cli.admin_ca.clone());
+    match origin {
+        Some(origin) => client.with_origin(origin),
+        None => client,
+    }
 }
 
 /// Runs a client command.
@@ -186,6 +201,7 @@ pub(crate) async fn execute(cli: &Cli, command: Command) -> Result<(), String> {
         Command::Validate { .. } | Command::Policies => unreachable!("handled above"),
         Command::Cert(CertCommand::List { json }) => cert_list(&client, json).await,
         Command::Cert(CertCommand::Reload) => cert_reload(&client).await,
+        Command::Cert(CertCommand::Renew { name }) => cert_renew(&client, &name).await,
         Command::Upstream(command) => upstream(cli, &client, command).await,
         Command::Pool(command) => pool(cli, &client, command).await,
         Command::Service(command) => service(cli, &client, command).await,
@@ -206,13 +222,49 @@ fn stop_by_pid_file(cli: &Cli, broken: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Connections the listeners of a stopping daemon wait for, from `/status`.
+fn pending_connections(status: &Value) -> u64 {
+    let servers = status["servers"].as_array().into_iter().flatten();
+    servers
+        .filter_map(|server| {
+            let pending = server["state"].as_str()?.strip_prefix("shutting_down (")?;
+            pending.split(' ').next()?.parse::<u64>().ok()
+        })
+        .sum()
+}
+
+/// What a stopping daemon with `pending` open connections waits for.
+async fn draining(client: &AdminClient, pending: u64) -> String {
+    let limit = match client.get("/config").await {
+        Ok(config) => match config["grace_period"].as_str() {
+            Some(grace) => format!("for up to {grace} (grace_period)"),
+            None => String::from(
+                "without a time limit: set grace_period in the configuration to have one",
+            ),
+        },
+        Err(_) => String::from("to finish"),
+    };
+    format!("waiting for {pending} open connection(s), {limit}")
+}
+
 async fn stop(cli: &Cli, client: &AdminClient) -> Result<(), String> {
     match client.post("/stop", None).await {
         Ok(_) => {
+            let mut is_told = false;
             for _ in 0..300 {
-                if let Err(ClientError::Unreachable(_)) = client.get("/status").await {
-                    println!("rxh stopped");
-                    return Ok(());
+                match client.get("/status").await {
+                    Err(ClientError::Unreachable(_)) => {
+                        println!("rxh stopped");
+                        return Ok(());
+                    }
+                    Ok(status) if !is_told => {
+                        let pending = pending_connections(&status);
+                        if pending > 0 {
+                            is_told = true;
+                            eprintln!("rxh: {}", draining(client, pending).await);
+                        }
+                    }
+                    Ok(_) | Err(_) => {}
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -220,7 +272,7 @@ async fn stop(cli: &Cli, client: &AdminClient) -> Result<(), String> {
             Ok(())
         }
         Err(err @ ClientError::Unreachable(_)) => {
-            let pid = signal_instead(cli, client, DaemonSignal::Terminate, &err)?;
+            let pid = signal_instead(cli, DaemonSignal::Terminate, &err)?;
             println!("Sent SIGTERM to {pid}");
             Ok(())
         }
@@ -228,14 +280,22 @@ async fn stop(cli: &Cli, client: &AdminClient) -> Result<(), String> {
     }
 }
 
+/// Passes on what the daemon says waits for a restart, if anything does.
+fn print_restart(answer: &Value) {
+    if let Some(restart) = answer["restart"].as_str() {
+        eprintln!("rxh: warning: {restart}");
+    }
+}
+
 async fn reload(cli: &Cli, client: &AdminClient) -> Result<(), String> {
     match client.post("/reload", None).await {
-        Ok(_) => {
+        Ok(answer) => {
             println!("Configuration reloaded");
+            print_restart(&answer);
             Ok(())
         }
         Err(err @ ClientError::Unreachable(_)) => {
-            let pid = signal_instead(cli, client, DaemonSignal::Reload, &err)?;
+            let pid = signal_instead(cli, DaemonSignal::Reload, &err)?;
             println!("Sent SIGHUP to {pid}");
             Ok(())
         }
@@ -244,11 +304,10 @@ async fn reload(cli: &Cli, client: &AdminClient) -> Result<(), String> {
 }
 
 /// Signals the daemon of the PID file, for a daemon that does not answer on
-/// the admin address of `client`. When `--admin` names another machine, only
+/// its admin address. When `--admin` names another machine, only
 /// with `--pid-file`: the default one is of a daemon of this machine.
 fn signal_instead(
     cli: &Cli,
-    client: &AdminClient,
     signal: DaemonSignal,
     unreachable: &ClientError,
 ) -> Result<i32, String> {
@@ -260,14 +319,10 @@ fn signal_instead(
         Some(AdminAddress::Local(AdminListen::Unix(_))) | None => false,
     };
     if is_elsewhere && cli.pid_file.is_none() {
-        return Err(format!("{}: {unreachable}", client.address()));
+        return Err(unreachable.to_string());
     }
-    process::signal_daemon(cli.pid_file.as_deref(), signal).map_err(|err| {
-        format!(
-            "no daemon on {} and no usable PID file: {err}",
-            client.address()
-        )
-    })
+    process::signal_daemon(cli.pid_file.as_deref(), signal)
+        .map_err(|err| format!("{unreachable}; and no usable PID file: {err}"))
 }
 
 /// Asks the daemon to hand its sockets to a new process and waits until
@@ -276,7 +331,7 @@ async fn upgrade(cli: &Cli, client: &AdminClient) -> Result<(), String> {
     let old = match client.get("/status").await {
         Ok(status) => status["pid"].clone(),
         Err(err @ ClientError::Unreachable(_)) => {
-            let pid = signal_instead(cli, client, DaemonSignal::Upgrade, &err)?;
+            let pid = signal_instead(cli, DaemonSignal::Upgrade, &err)?;
             println!("Sent SIGUSR2 to {pid}");
             return Ok(());
         }
@@ -314,7 +369,7 @@ async fn health(client: &AdminClient) -> Result<(), String> {
             println!("ok");
             Ok(())
         }
-        Err(ClientError::Unreachable(_)) => Err("daemon is not running".to_string()),
+        Err(err @ ClientError::Unreachable(_)) => Err(format!("daemon is not running: {err}")),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -450,6 +505,39 @@ async fn cert_reload(client: &AdminClient) -> Result<(), String> {
     Ok(())
 }
 
+/// How often `rxh cert renew` asks whether its order ended.
+const RENEW_POLL: Duration = Duration::from_millis(500);
+
+/// Orders the certificate of `name` once and waits for the outcome. The
+/// daemon gives up by itself on an authority that does not answer.
+async fn cert_renew(client: &AdminClient, name: &str) -> Result<(), String> {
+    let failed = |err: &dyn std::fmt::Display| format!("cannot renew {name}: {err}");
+    client
+        .post(&format!("/acme/{}/renew", encode(name)), None)
+        .await
+        .map_err(|err| failed(&err))?;
+    println!("Ordering a certificate for {name}...");
+    loop {
+        tokio::time::sleep(RENEW_POLL).await;
+        let names = client.get("/acme").await.map_err(|err| failed(&err))?;
+        let status = names.as_array().into_iter().flatten().find(|status| {
+            let found = status["name"].as_str().unwrap_or_default();
+            found.eq_ignore_ascii_case(name)
+        });
+        let Some(status) = status else {
+            return Err(failed(&"the running configuration no longer has it"));
+        };
+        if status["state"] == "ordering" {
+            continue;
+        }
+        if let Some(err) = status["error"].as_str() {
+            return Err(failed(&err));
+        }
+        println!("Renewed the certificate of {name}");
+        return Ok(());
+    }
+}
+
 fn print_pool(pool: &Value) {
     println!(
         "pool {} ({})",
@@ -462,7 +550,7 @@ fn print_pool(pool: &Value) {
         return;
     }
     println!(
-        "  {:<28} {:>6} {:>8} {:>7} {:>9} {:>5}",
+        "  {:<28} {:>6} {:>9} {:>7} {:>9} {:>5}",
         "ADDRESS", "WEIGHT", "STATE", "ACTIVE", "REQUESTS", "FAILS"
     );
     for upstream in upstreams {
@@ -473,6 +561,9 @@ fn print_pool(pool: &Value) {
         ) {
             (Some("drain"), ..) => "drain",
             (Some("maintenance"), ..) => "maint",
+            // Nothing marked it down, and nothing looks. An older daemon
+            // does not say whether it looks.
+            (_, Some(true), Some(true)) if pool["checked"] == false => "unchecked",
             (_, Some(true), Some(true)) => "yes",
             (_, Some(true), _) => "full",
             (_, Some(false), _) => "NO",
@@ -480,14 +571,19 @@ fn print_pool(pool: &Value) {
         };
         let address = upstream["address"].as_str().unwrap_or("?");
         println!(
-            "  {:<28} {:>6} {:>8} {:>7} {:>9} {:>5}",
+            "  {:<28} {:>6} {:>9} {:>7} {:>9} {:>5}",
             mark_backup(address, upstream["backup"] == true),
-            upstream["weight"],
+            // A JSON value ignores the width.
+            upstream["weight"].to_string(),
             health,
-            upstream["num_requests"],
-            upstream["total_requests"],
-            upstream["fails"],
+            upstream["num_requests"].to_string(),
+            upstream["total_requests"].to_string(),
+            upstream["fails"].to_string(),
         );
+        if let Some(error) = upstream["last_error"].as_str() {
+            // Escaped: part of it can come from the backend.
+            println!("    last connection failed: {}", error.escape_debug());
+        }
     }
 }
 
@@ -695,6 +791,7 @@ async fn save_to(
                 .await
                 .map_err(|err| err.of_change("not saved"))?;
             reloaded = answer["reloaded"] == true;
+            print_restart(&answer);
             answer["message"].as_str().unwrap_or("Saved").to_owned()
         }
         Some(_) | None => {
@@ -805,6 +902,13 @@ async fn upstream(cli: &Cli, client: &AdminClient, command: UpstreamCommand) -> 
                 .await
             {
                 Ok(_) => println!("Added {address} to pool {pool} on the running daemon"),
+                // `--no-save` added it, or a part of its port range, before.
+                Err(ClientError::Api {
+                    status: StatusCode::CONFLICT,
+                    ..
+                }) if !persistence.no_save => {
+                    add_missing(client, &pool, &address, weight, backup).await?;
+                }
                 Err(ClientError::Unreachable(_)) if !persistence.no_save => {
                     println!("Daemon not running, the change applies on the next start");
                 }
@@ -829,6 +933,14 @@ async fn upstream(cli: &Cli, client: &AdminClient, command: UpstreamCommand) -> 
                 .delete(&format!("/pools/{}/upstreams", encode(&pool)), body)
                 .await
             {
+                // `--no-save` removed it before, or it is a port range: the
+                // daemon has a backend for each port.
+                Err(ClientError::Api {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) if !persistence.no_save => {
+                    remove_rest(client, &pool, &address).await?;
+                }
                 Ok(_) => println!("Removed {address} from pool {pool} on the running daemon"),
                 Err(ClientError::Unreachable(_)) if !persistence.no_save => {
                     println!("Daemon not running, the change applies on the next start");
@@ -843,6 +955,83 @@ async fn upstream(cli: &Cli, client: &AdminClient, command: UpstreamCommand) -> 
         }
         UpstreamCommand::Ready(member) => set_state(client, &member, BackendState::Ready).await,
     }
+}
+
+/// The members `address`, which may be a range of ports, stands for.
+fn members_of(address: &str, weight: u32) -> Result<Vec<Backend>, String> {
+    UpstreamGroup::with_backends(vec![Backend {
+        address: address.to_owned(),
+        weight,
+        backup: false,
+    }])
+    .expanded_backends()
+}
+
+/// Members of `pool` in the running daemon: address and weight.
+async fn running_members(
+    client: &AdminClient,
+    pool: &str,
+) -> Result<Vec<(String, u64)>, ClientError> {
+    let status = client.get(&format!("/pools/{}", encode(pool))).await?;
+    let upstreams = status["upstreams"].as_array().into_iter().flatten();
+    Ok(upstreams
+        .filter_map(|upstream| {
+            let address = upstream["address"].as_str()?.to_owned();
+            Some((address, upstream["weight"].as_u64()?))
+        })
+        .collect())
+}
+
+/// Adds to the running daemon the backends of `address`, which was saved,
+/// that it does not have yet.
+async fn add_missing(
+    client: &AdminClient,
+    pool: &str,
+    address: &str,
+    weight: u32,
+    backup: bool,
+) -> Result<(), String> {
+    let saved = |err: ClientError| err.of_change("saved, but not added to the running daemon");
+    let running = running_members(client, pool).await.map_err(saved)?;
+    for backend in members_of(address, weight)? {
+        let address = &backend.address;
+        match running.iter().find(|(member, _)| member == address) {
+            Some((_, old)) if *old != u64::from(weight) => eprintln!(
+                "rxh: warning: pool {pool} on the running daemon already has {address}, with \
+                 weight {old}: `rxh reload` applies the saved weight {weight}"
+            ),
+            Some(_) => println!("Pool {pool} on the running daemon already has {address}"),
+            None => {
+                let body = json!({ "address": address, "weight": weight, "backup": backup });
+                let path = format!("/pools/{}/upstreams", encode(pool));
+                client.post(&path, Some(body)).await.map_err(saved)?;
+                println!("Added {address} to pool {pool} on the running daemon");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes from the running daemon the backends of `address`, which was
+/// removed from the file, that it still has.
+async fn remove_rest(client: &AdminClient, pool: &str, address: &str) -> Result<(), String> {
+    let saved = |err: ClientError| err.of_change("saved, but not removed from the running daemon");
+    let running = running_members(client, pool).await.map_err(saved)?;
+    let mut removed = false;
+    for backend in members_of(address, 1)? {
+        let address = &backend.address;
+        if running.iter().any(|(member, _)| member == address) {
+            let body = json!({ "address": address });
+            let path = format!("/pools/{}/upstreams", encode(pool));
+            client.delete(&path, body).await.map_err(saved)?;
+            println!("Removed {address} from pool {pool} on the running daemon");
+            removed = true;
+        }
+    }
+    if !removed {
+        println!("Pool {pool} on the running daemon no longer has {address}");
+    }
+    Ok(())
 }
 
 async fn set_state(
@@ -993,8 +1182,19 @@ async fn service(cli: &Cli, client: &AdminClient, command: ServiceCommand) -> Re
             };
             save_and_reload(cli, client, &Edit::AddService { spec, file }).await
         }
-        ServiceCommand::Remove { service } => {
-            save_and_reload(cli, client, &Edit::RemoveService { service }).await
+        ServiceCommand::Remove {
+            service,
+            name,
+            host,
+            all,
+        } => {
+            let change = Edit::RemoveService {
+                service,
+                name,
+                host,
+                all,
+            };
+            save_and_reload(cli, client, &change).await
         }
     }
 }

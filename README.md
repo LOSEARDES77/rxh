@@ -231,7 +231,7 @@ No configuration file needed, like `caddy file-server` and `caddy reverse-proxy`
 ```bash
 rxh file-server                                   # serve . on http://127.0.0.1:8080
 rxh file-server --root ./public --listen 0.0.0.0:8000 --no-browse --encode --hide '*.key'
-rxh reverse-proxy --from 127.0.0.1:8080 --to 127.0.0.1:3001 127.0.0.1:3002 --policy round_robin
+rxh reverse-proxy --to 127.0.0.1:3001 127.0.0.1:3002 --policy round_robin
 ```
 
 Split big setups with `include = ["conf.d/*.toml"]`, see
@@ -266,11 +266,12 @@ and [layer 4 (TCP and UDP)](docs/guides/layer4.md).
 | `rxh upstream list\|add\|rm` | Manage the backends (peers) of a pool, live and in the file. `--no-save` changes only the running daemon. |
 | `rxh upstream drain\|maintenance\|ready` | Take a backend out of rotation, letting requests in flight (and, with `drain`, sticky sessions) finish, then put it back. |
 | `rxh pool list\|add\|rm` | Manage `[upstream.NAME]` pools (`--file` writes to an included file). |
-| `rxh service list\|add\|rm` | Manage `[[server]]` listeners (HTTP, TCP, UDP, files). |
+| `rxh service list\|add\|rm` | Manage `[[server]]` listeners (HTTP, TCP, UDP, files). `rm` of an address with several virtual hosts needs `--name`, `--host` or `--all`. |
 | `rxh config show [--json]` | Effective configuration, includes merged. |
 | `rxh file-server`, `rxh reverse-proxy` | Serve a directory or proxy to backends without a configuration file. |
 | `rxh cert list [--json]` | Certificates of every TLS listener, with expiry dates. |
 | `rxh cert reload` | Read the certificate files again now (the daemon also does it within seconds of a change). |
+| `rxh cert renew NAME` | Order the certificate of a `tls = "auto"` host now, once, whatever the wait after a failed order. |
 | `rxh policies` | List load balancing policies. |
 | `rxh hash-password` | Hash the password read from standard input, for `basic_auth` users. |
 | `rxh completions SHELL`, `rxh man` | Shell completion scripts and man pages. |
@@ -313,6 +314,7 @@ on first use. People can also sign in through one OpenID Connect provider
 | `POST` | `/config/entities/{kind}` | Add a `server`, `upstream` or `section` to a file |
 | `PUT`, `DELETE` | `/config/entities/{kind}/{key}` | Save or delete one of them; the file is put back when the change is not valid or does not reload |
 | `POST` | `/certificates/reload` | Read the certificate files again |
+| `POST` | `/acme/{name}/renew` | Order the certificate of a `tls = "auto"` name now |
 | `POST` | `/reload` | Reload the configuration file |
 | `POST` | `/load` | Run the configuration in the body (TOML or JSON), without writing the file |
 | `PATCH` | `/config/upstream/{name}` | Merge the body into one pool |

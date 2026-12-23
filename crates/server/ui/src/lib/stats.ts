@@ -12,7 +12,7 @@ export interface ServerCounters {
   connections: number;
 }
 
-/** Counters of one pool (`PoolCounters` in `history.rs`); the last three are gauges. */
+/** Counters of one pool (`PoolCounters` in `history.rs`); from `active` on they are gauges. */
 export interface PoolCounters {
   requests: number;
   failures: number;
@@ -22,6 +22,8 @@ export interface PoolCounters {
   active: number;
   healthy: number;
   backends: number;
+  /** Whether active health checks run: without them `healthy` is only "not marked down". */
+  checked?: boolean;
 }
 
 /** Every counter at one point in time. */

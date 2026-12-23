@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, failureOf, loadWithToken } from "../lib/api";
+  import { api, failureOf, loadWithToken, readFiles } from "../lib/api";
   import EntityEditor from "../lib/EntityEditor.svelte";
   import { poll } from "../lib/poll";
   import type { Entity, Files, Schema } from "../lib/schema";
@@ -65,7 +65,7 @@
 
   function load() {
     return attempt(async () => {
-      [files, schema] = await Promise.all([api<Files>("config/files"), schema ?? api<Schema>("schema")]);
+      [files, schema] = await Promise.all([readFiles(), schema ?? api<Schema>("schema")]);
     });
   }
 

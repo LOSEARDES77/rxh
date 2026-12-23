@@ -1,3 +1,4 @@
+import type { Files } from "./schema";
 import { readonly, writable, type Readable } from "svelte/store";
 
 const TOKEN_KEY = "rxh-token";
@@ -115,6 +116,22 @@ export async function api<T>(
   } catch {
     throw new ApiError(response.status, "unexpected answer: not JSON");
   }
+}
+
+/**
+ * `GET config/files` for the tabs that edit what the files define: files that
+ * do not load are a failure there, since what they list is not all there is.
+ */
+export async function readFiles(): Promise<Files> {
+  const files = await api<Files>("config/files");
+  if (files.error) throw new ApiError(500, files.error);
+  return files;
+}
+
+/** `done`, and what the answer to a change says waits for a restart, if anything does. */
+export function withRestart(done: string, answer: unknown): string {
+  const restart = (answer as { restart?: string } | undefined)?.restart;
+  return restart ? `${done} ${restart}.` : done;
 }
 
 /** What a failed read says on the page: nothing for a 401, which the sign-in form explains. */

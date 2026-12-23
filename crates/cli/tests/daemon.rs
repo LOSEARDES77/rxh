@@ -943,7 +943,8 @@ fn commands_fall_back_to_the_file_without_a_daemon() {
     for command in ["stop", "reload"] {
         let stderr = assert_failure(&rxh(dir, admin, &[command, "--pid-file", "missing.pid"]));
         assert!(
-            stderr.contains(&format!("no daemon on {admin} and no usable PID file")),
+            stderr.contains(&format!("daemon is not reachable on {admin}: "))
+                && stderr.contains("no usable PID file"),
             "{command}: {stderr}"
         );
     }
@@ -3612,4 +3613,281 @@ async fn tunnels_survive_reloads_and_delay_nothing_without_a_limit() {
         wait_for_exit(pid).await;
         assert!(started.elapsed() < Duration::from_secs(3), "{runtime}");
     }
+}
+
+/// Writes a configuration with `rest` after `[admin]` and starts a daemon.
+async fn daemon_with(dir: &Path, admin: SocketAddr, rest: &str) -> Daemon {
+    let config = format!("[admin]\nlisten = \"{admin}\"\n{rest}");
+    std::fs::write(dir.join("rxh.toml"), config).expect("write config");
+    let daemon = start_daemon(dir);
+    for _ in 0..250 {
+        if TcpStream::connect(admin).await.is_ok() {
+            return daemon;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the daemon does not listen on {admin}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_daemon_has_already_is_saved_and_succeeds() {
+    let admin = free_address();
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let _daemon = daemon_with(dir, admin, "[upstream.api]\nbackends = [\"127.0.0.1:1\"]\n").await;
+    let saved = || std::fs::read_to_string(dir.join("rxh.toml")).expect("read");
+    let run = |args: &[&str]| rxh(dir, admin, args);
+
+    assert_success(&run(&[
+        "upstream",
+        "add",
+        "api",
+        "127.0.0.1:2",
+        "--no-save",
+    ]));
+    let added = assert_success(&run(&["upstream", "add", "api", "127.0.0.1:2"]));
+    assert!(added.contains("already has 127.0.0.1:2"), "{added}");
+    assert!(saved().contains("127.0.0.1:2"));
+
+    assert_success(&run(&["upstream", "rm", "api", "127.0.0.1:2", "--no-save"]));
+    let removed = assert_success(&run(&["upstream", "rm", "api", "127.0.0.1:2"]));
+    assert!(removed.contains("no longer has 127.0.0.1:2"), "{removed}");
+    assert!(!saved().contains("127.0.0.1:2"));
+
+    // Another weight is saved but not running: said, not hidden.
+    assert_success(&run(&[
+        "upstream",
+        "add",
+        "api",
+        "127.0.0.1:3",
+        "--no-save",
+    ]));
+    let output = run(&["upstream", "add", "api", "127.0.0.1:3", "-w", "5"]);
+    assert_success(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("with weight 1"), "{stderr}");
+
+    // The ports of a range that are missing are added, and all are removed.
+    let range = "127.0.0.1:3-5";
+    assert_success(&run(&["upstream", "rm", "api", "127.0.0.1:3"]));
+    assert_success(&run(&[
+        "upstream",
+        "add",
+        "api",
+        "127.0.0.1:4",
+        "--no-save",
+    ]));
+    assert_success(&run(&["upstream", "add", "api", range]));
+    let listed = assert_success(&run(&["upstream", "list", "api"]));
+    assert!(
+        ["1:3 ", "1:4 ", "1:5 "]
+            .iter()
+            .all(|port| listed.contains(port)),
+        "{listed}"
+    );
+    assert_success(&run(&["upstream", "rm", "api", range]));
+    let listed = assert_success(&run(&["upstream", "list", "api"]));
+    assert!(!listed.contains("127.0.0.1:4"), "{listed}");
+
+    // What is added of a range is a backup if the range is.
+    assert_success(&run(&[
+        "upstream",
+        "add",
+        "api",
+        "127.0.0.1:6",
+        "--no-save",
+    ]));
+    assert_success(&run(&[
+        "upstream",
+        "add",
+        "api",
+        "127.0.0.1:6-7",
+        "--backup",
+    ]));
+    let listed = assert_success(&run(&["upstream", "list", "api"]));
+    assert!(listed.contains("127.0.0.1:7 (backup)"), "{listed}");
+
+    // `--no-save` has nothing else to do: still an error.
+    assert_failure(&run(&[
+        "upstream",
+        "add",
+        "api",
+        "127.0.0.1:1",
+        "--no-save",
+    ]));
+    let stderr = assert_failure(&run(&["upstream", "add", "nope", "127.0.0.1:1"]));
+    assert!(stderr.contains("pool nope is not defined"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_says_unchecked_and_why_the_last_connection_failed() {
+    let (admin, web, dead) = (free_address(), free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let rest = format!(
+        "[upstream.api]\nbackends = [\"{dead}\"]\n\
+         [[server]]\nlisten = \"{web}\"\nforward = \"@api\"\n"
+    );
+    let _daemon = daemon_with(dir, admin, &rest).await;
+    let status = assert_success(&rxh(dir, admin, &["status"]));
+    let row = format!(
+        "  {:<28} {:>6} {:>9} {:>7} {:>9} {:>5}\n",
+        dead.to_string(),
+        1,
+        "unchecked",
+        0,
+        0,
+        0
+    );
+    assert!(status.contains(&row), "aligned with the header: {status}");
+    assert!(!status.contains("last connection failed"), "{status}");
+    try_get(web).await;
+    let status = assert_success(&rxh(dir, admin, &["status"]));
+    assert!(status.contains(" unchecked "), "{status}");
+    assert!(status.contains("    last connection failed: "), "{status}");
+}
+
+#[test]
+fn an_unreachable_daemon_is_told_with_its_address_and_the_file() {
+    let admin = free_address();
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    std::fs::write(
+        dir.join("some.toml"),
+        format!("[admin]\nlisten = \"{admin}\"\n"),
+    )
+    .expect("write");
+    let run = |args: &[&str]| {
+        let output = Command::new(RXH)
+            .current_dir(dir)
+            .env_remove("RXH_ADMIN")
+            .args(args)
+            .output()
+            .expect("rxh runs");
+        assert_failure(&output)
+    };
+    let stderr = run(&["-c", "some.toml", "status"]);
+    let expected = format!("daemon is not reachable on {admin} (from some.toml): ");
+    assert!(stderr.contains(&expected), "{stderr}");
+
+    // An address where nothing listens stands in for the default one, which
+    // a daemon of this machine may have.
+    let admin = admin.to_string();
+    let stderr = run(&["-c", "some.toml", "--admin", &admin, "health"]);
+    assert!(
+        stderr.contains(&format!("not reachable on {admin}: ")),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_says_what_it_waits_for() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let echo = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let target = echo.local_addr().expect("address");
+    tokio::task::spawn(async move {
+        while let Ok((mut stream, _)) = echo.accept().await {
+            tokio::task::spawn(async move {
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    let (admin, tcp) = (free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path().to_owned();
+    let rest =
+        format!("[[server]]\nlisten = \"{tcp}\"\nprotocol = \"tcp\"\nforward = \"{target}\"\n");
+    let _daemon = daemon_with(&dir, admin, &rest).await;
+    let mut client = TcpStream::connect(tcp).await.expect("connect");
+    client.write_all(b"x").await.expect("write");
+    client.read_exact(&mut [0]).await.expect("read");
+
+    let mut stop = tokio::process::Command::new(RXH)
+        .current_dir(&dir)
+        .args(["--admin", &admin.to_string(), "stop"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rxh runs");
+    let mut stderr = tokio::io::BufReader::new(stop.stderr.take().expect("stderr"));
+    let mut line = String::new();
+    let told = tokio::io::AsyncBufReadExt::read_line(&mut stderr, &mut line);
+    tokio::time::timeout(Duration::from_secs(20), told)
+        .await
+        .expect("told before the connection ends")
+        .expect("read");
+    assert!(
+        line.contains("waiting for 1 open connection(s), without a time limit"),
+        "{line}"
+    );
+    assert!(line.contains("grace_period"), "{line}");
+    drop(client);
+    let output = stop.wait_with_output().await.expect("output");
+    assert_eq!(assert_success(&output).trim(), "rxh stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_rm_lists_the_virtual_hosts_of_an_address() {
+    let (admin, web) = (free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let host = |name: &str| {
+        format!(
+            "[[server]]\nname = \"{name}\"\nhost = \"{name}.test\"\nlisten = \"{web}\"\n\
+             forward = \"127.0.0.1:1\"\n"
+        )
+    };
+    let rest = format!("{}{}{}", host("one"), host("two"), host("three"));
+    let _daemon = daemon_with(dir, admin, &rest).await;
+    let saved = || std::fs::read_to_string(dir.join("rxh.toml")).expect("read");
+    let before = saved();
+    let web = web.to_string();
+
+    let stderr = assert_failure(&rxh(dir, admin, &["service", "rm", &web]));
+    assert!(stderr.contains("3 services match"), "{stderr}");
+    assert!(
+        stderr.contains("two (host two.test)") && stderr.contains("--all"),
+        "{stderr}"
+    );
+    assert_eq!(saved(), before);
+
+    assert_success(&rxh(dir, admin, &["service", "rm", &web, "--name", "one"]));
+    assert!(!saved().contains("one.test") && saved().contains("two.test"));
+    let removed = assert_success(&rxh(dir, admin, &["service", "rm", &web, "--all"]));
+    assert!(
+        removed.contains("two (host two.test); three (host three.test)"),
+        "{removed}"
+    );
+    assert!(!saved().contains("[[server]]"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cert_renew_orders_once_and_tells_the_outcome() {
+    let (admin, web, ca) = (free_address(), free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let rest = format!(
+        "[acme]\nstorage = \"certs\"\nca = \"https://{ca}/directory\"\nchallenge = \"tls-alpn-01\"\n\
+         [[server]]\nlisten = \"{web}\"\ntls = \"auto\"\nhttps_redirect = false\n\
+         host = \"renew.test\"\nforward = \"127.0.0.1:1\"\n"
+    );
+    let _daemon = daemon_with(dir, admin, &rest).await;
+    // The daemon orders at the start too, which may still run.
+    let mut stderr = String::from("running already");
+    while stderr.contains("running already") {
+        stderr = assert_failure(&rxh(dir, admin, &["cert", "renew", "renew.test"]));
+    }
+    assert!(
+        stderr.contains("cannot renew renew.test: Account at"),
+        "{stderr}"
+    );
+    assert!(stderr.to_lowercase().contains("refused"), "{stderr}");
+
+    let stderr = assert_failure(&rxh(dir, admin, &["cert", "renew", "other.test"]));
+    assert!(
+        stderr.contains("no server with tls = \"auto\" has the host other.test"),
+        "{stderr}"
+    );
 }

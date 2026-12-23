@@ -8,9 +8,15 @@ use std::ops::Range;
 
 use toml_edit::{Document, DocumentMut, Item, Key, TableLike, Value};
 
+use crate::config::Config;
+
 /// Lines looked at for the key of an error, so that a hostile document
 /// cannot make its error message expensive.
 const MAX_KEY_CANDIDATES: usize = 50;
+
+/// Valid keys an error about an unknown one lists; of more, only the
+/// closest is named.
+const MAX_LISTED_KEYS: usize = 6;
 
 /// Describes the error `message` at `span` of the TOML document `text`:
 ///
@@ -22,7 +28,7 @@ const MAX_KEY_CANDIDATES: usize = 50;
 /// The dashboard reads this format, see `explain` in `ui/src/lib/api.ts`.
 #[must_use]
 pub fn describe(text: &str, span: Option<Range<usize>>, message: &str) -> String {
-    let message = without_values(message);
+    let mut message = without_values(message);
     let Some(span) = span else {
         return format!("TOML parse error: {message}");
     };
@@ -37,6 +43,17 @@ pub fn describe(text: &str, span: Option<Range<usize>>, message: &str) -> String
         }
         Err(_) => key_of(text, line_start),
     };
+    // A key on a line of its own, not one of a header or an inline table.
+    if before[line_start..].trim().is_empty()
+        && let Some(path) = &key
+        && let Some((unknown, _)) = unknown_key(&message)
+        && path != unknown
+        && is_top_level(unknown)
+    {
+        message = format!(
+            "`{unknown}` is a top-level key of the main file: it must go before the first table"
+        );
+    }
     let key = match key {
         Some(key) => format!("{key}: "),
         None => String::new(),
@@ -102,10 +119,63 @@ fn key_of(text: &str, line_start: usize) -> Option<String> {
     None
 }
 
+/// The key an `unknown field` error is about, and the text after it.
+fn unknown_key(message: &str) -> Option<(&str, &str)> {
+    message.strip_prefix("unknown field `")?.split_once('`')
+}
+
+/// Whether the main file may have `key` outside every table.
+fn is_top_level(key: &str) -> bool {
+    Config::json_schema()
+        .get("properties")
+        .is_some_and(|properties| properties.get(key).is_some())
+}
+
+/// An `unknown field` error with the closest valid key instead of all of
+/// them, when they are many. `None` for any other message.
+fn with_closest_key(message: &str) -> Option<String> {
+    let (unknown, rest) = unknown_key(message)?;
+    let (_, list) = rest.split_once("expected one of `")?;
+    let (list, end) = list.rsplit_once('`')?;
+    let valid: Vec<&str> = list.split("`, `").collect();
+    if valid.len() <= MAX_LISTED_KEYS {
+        return None;
+    }
+    let closest = valid
+        .into_iter()
+        .map(|key| (distance(unknown, key), key))
+        .min()
+        .filter(|(distance, _)| *distance <= (unknown.chars().count() / 3).max(1));
+    let hint = match closest {
+        Some((_, key)) => format!("did you mean `{key}`?"),
+        None => String::from("`rxh schema` prints the valid keys"),
+    };
+    Some(format!("unknown field `{unknown}`, {hint}{end}"))
+}
+
+/// Characters to insert, delete or replace to turn `from` into `to`.
+fn distance(from: &str, to: &str) -> usize {
+    let mut row: Vec<usize> = (0..=to.chars().count()).collect();
+    for (i, a) in from.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in to.chars().enumerate() {
+            let replaced = diagonal + usize::from(a != b);
+            diagonal = row[j + 1];
+            row[j + 1] = replaced.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[to.chars().count()]
+}
+
 /// `message` of a deserializer without the value it complains about:
-/// `invalid type: string "hunter2", expected u32` loses `"hunter2"`.
+/// `invalid type: string "hunter2", expected u32` loses `"hunter2"`. An
+/// error about an unknown key names the closest valid one, not every one.
 #[must_use]
 pub fn without_values(message: &str) -> String {
+    if let Some(message) = with_closest_key(message) {
+        return message;
+    }
     let start = ["invalid type: ", "invalid value: "]
         .iter()
         .filter_map(|prefix| Some(message.find(prefix)? + prefix.len()))
@@ -128,8 +198,6 @@ pub fn without_values(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::Config;
-
     use super::*;
 
     const SECRET: &str = "s3cret";
@@ -219,5 +287,66 @@ mod tests {
             without_values("missing field `listen`"),
             "missing field `listen`"
         );
+    }
+
+    #[test]
+    fn an_unknown_key_gets_the_closest_one_not_all() {
+        for (text, reason) in [
+            (
+                "[[server]]\nforwrd = \"s3cret\"\n",
+                "server.forwrd: unknown field `forwrd`, did you mean `forward`?",
+            ),
+            (
+                "grace-period = \"s3cret\"\n",
+                "grace-period: unknown field `grace-period`, did you mean `grace_period`?",
+            ),
+            (
+                "[[server]]\nzzzzzzzz = \"s3cret\"\n",
+                "server.zzzzzzzz: unknown field `zzzzzzzz`, `rxh schema` prints the valid keys",
+            ),
+        ] {
+            let error = error_of(text);
+            assert_eq!(error.lines().nth(1), Some(reason), "{text}");
+        }
+        // JSON errors go on after the list.
+        assert_eq!(
+            without_values(
+                "unknown field `lisen`, expected one of `a`, `b`, `c`, `d`, `e`, `f`, `listen` \
+                 at line 1 column 9"
+            ),
+            "unknown field `lisen`, did you mean `listen`? at line 1 column 9"
+        );
+        // A short list says more than one key.
+        let short = "unknown field `x`, expected one of `cert`, `key`, `ca`";
+        assert_eq!(without_values(short), short);
+    }
+
+    #[test]
+    fn a_top_level_key_after_a_table_is_told_where_it_goes() {
+        let wanted = |path: &str, key: &str| {
+            format!(
+                "{path}: `{key}` is a top-level key of the main file: it must go before the \
+                 first table"
+            )
+        };
+        for (text, path, key) in [
+            (
+                "[admin]\ntoken = \"s3cret\"\ngrace_period = \"5s\"\n",
+                "admin.grace_period",
+                "grace_period",
+            ),
+            (
+                "[[server]]\nlisten = \":1\"\n  include = [\"s3cret\"]\n",
+                "server.include",
+                "include",
+            ),
+            ("[log]\nadmin.token = \"s3cret\"\n", "log.admin", "admin"),
+        ] {
+            let error = error_of(text);
+            assert_eq!(error.lines().nth(1), Some(wanted(path, key).as_str()));
+        }
+        // A header is not moved by moving a line.
+        let error = error_of("[admin]\n[admin.watch]\n");
+        assert!(!error.contains("top-level"), "{error}");
     }
 }

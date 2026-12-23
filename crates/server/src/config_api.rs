@@ -53,6 +53,8 @@ struct File {
     path: Option<PathBuf>,
     /// SHA-256 of the text on disk, before masking.
     revision: String,
+    /// Absent too when the file is not valid TOML: its secrets cannot be
+    /// told from the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
 }
@@ -60,6 +62,10 @@ struct File {
 #[derive(Serialize)]
 struct Files {
     editable: bool,
+    /// Why the files do not load, for an administrator to repair them. What
+    /// `entities` lists is then not all there is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     files: Vec<File>,
     entities: Vec<Listed>,
 }
@@ -372,6 +378,7 @@ pub(crate) async fn files(state: &AdminState, caller: &Caller) -> Response<Full<
     let Some(path) = state.config_path.clone() else {
         let none = Files {
             editable: false,
+            error: None,
             files: Vec::new(),
             entities: Vec::new(),
         };
@@ -399,15 +406,42 @@ fn paths(main: &Path) -> Result<Vec<PathBuf>, String> {
     crate::config_files(main).map_err(|err| format!("{}: {err}", main.display()))
 }
 
+/// [`paths`], also of files that do not load, with the reason.
+fn paths_to_repair(main: &Path) -> Result<(Vec<PathBuf>, Option<String>), String> {
+    match paths(main) {
+        Ok(paths) => Ok((paths, None)),
+        Err(reason) => match crate::daemon::files_to_repair(main) {
+            Ok(paths) => Ok((paths, Some(reason))),
+            Err(_) => Err(reason),
+        },
+    }
+}
+
 fn read(path: &Path, scope: &Scope) -> Result<Files, String> {
-    let paths: Vec<PathBuf> = paths(path)?;
     let is_admin: bool = scope.is_admin();
+    let (paths, error) = if is_admin {
+        paths_to_repair(path)?
+    } else {
+        (paths(path)?, None)
+    };
     let mut files: Vec<File> = Vec::new();
     let mut entities: Vec<Listed> = Vec::new();
     for (index, path) in paths.into_iter().enumerate() {
         let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
         let revision = revision(&text);
-        let mut document: DocumentMut = edit::parse(&path, &text)?;
+        let mut document: DocumentMut = match edit::parse(&path, &text) {
+            Ok(document) => document,
+            Err(_) if error.is_some() => {
+                files.push(File {
+                    index,
+                    path: Some(path),
+                    revision,
+                    text: None,
+                });
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         secret::mask(&mut document);
         for entity in entity::list(index, &document) {
             entities.extend(Listed::of(entity, scope));
@@ -421,6 +455,7 @@ fn read(path: &Path, scope: &Scope) -> Result<Files, String> {
     }
     Ok(Files {
         editable: true,
+        error,
         files,
         entities,
     })
@@ -516,15 +551,18 @@ pub(crate) async fn edit(
     match edited.await {
         Ok((message, reloaded)) => {
             println!("Admin => {message}");
-            let answer = json!({ "message": message, "reloaded": reloaded });
+            let mut answer = json!({ "message": message, "reloaded": reloaded });
+            if reloaded {
+                answer = with_restart(answer, state, caller);
+            }
             admin::json_response(StatusCode::OK, &answer)
         }
         Err((status, message)) => admin::error(status, &message),
     }
 }
 
-/// `PUT /config/files/{index}`: replaces the text of one file. For
-/// administrators.
+/// `PUT /config/files/{index}`: replaces the text of one file, which may be
+/// one that does not load. For administrators.
 pub(crate) async fn put_file(
     state: &Arc<AdminState>,
     caller: &Caller,
@@ -537,14 +575,25 @@ pub(crate) async fn put_file(
         }
         let index: usize = file_index(index)?;
         let body: FileBody = json_body(request).await?;
-        save(state, index, Some(&body.revision), move |file| {
+        let replace = move |file: &mut ConfigFile| {
             let stored: DocumentMut = file.document().clone();
             file.set_text(&body.text).map_err(bad_request)?;
-            secret::restore_file(file.document_mut(), &stored).map_err(bad_request)
-        })
-        .await
+            let is_broken: bool = file.is_broken();
+            secret::restore_file(file.document_mut(), &stored).map_err(|err| {
+                bad_request(if is_broken {
+                    format!(
+                        "{err}: the stored file is not valid TOML, so its secrets cannot be \
+                         kept; type them again"
+                    )
+                } else {
+                    err
+                })
+            })
+        };
+        let revision: Option<&str> = Some(&body.revision);
+        save_file(state, index, revision, Target::Repair, replace).await
     };
-    answer(saved.await, StatusCode::OK, &json!({ "saved": true }))
+    answer(saved.await.map(|()| saved_answer(state, caller)))
 }
 
 /// `POST /config/entities/{kind}`: adds a pool, a server or a section. A
@@ -593,7 +642,10 @@ pub(crate) async fn create(
             .map_err(|_| internal("the saved entity has no key"))
     };
     match created.await.map_err(|failure| told(&scope, failure)) {
-        Ok(key) => admin::json_response(StatusCode::CREATED, &json!({ "key": key })),
+        Ok(key) => {
+            let created = with_restart(json!({ "key": key }), state, caller);
+            admin::json_response(StatusCode::CREATED, &created)
+        }
         Err((status, message)) => admin::error(status, &message),
     }
 }
@@ -653,7 +705,7 @@ pub(crate) async fn replace(
         .await
     };
     let saved = saved.await.map_err(|failure| told(&scope, failure));
-    answer(saved, StatusCode::OK, &json!({ "saved": true }))
+    answer(saved.map(|()| saved_answer(state, caller)))
 }
 
 /// `DELETE /config/entities/{kind}/{key}?revision=...`: deletes one entity.
@@ -690,14 +742,31 @@ pub(crate) async fn remove(
         .await
     };
     let saved = saved.await.map_err(|failure| told(&scope, failure));
-    answer(saved, StatusCode::OK, &json!({ "saved": true }))
+    answer(saved.map(|()| saved_answer(state, caller)))
 }
 
-fn answer(outcome: Result<(), Failure>, status: StatusCode, body: &Json) -> Response<Full<Bytes>> {
+fn answer(outcome: Result<Json, Failure>) -> Response<Full<Bytes>> {
     match outcome {
-        Ok(()) => admin::json_response(status, body),
+        Ok(body) => admin::json_response(StatusCode::OK, &body),
         Err((status, message)) => admin::error(status, &message),
     }
+}
+
+/// `{"saved": true}`, see [`with_restart`].
+fn saved_answer(state: &AdminState, caller: &Caller) -> Json {
+    with_restart(json!({ "saved": true }), state, caller)
+}
+
+/// `answer` to a change that was reloaded, with `restart` when a part of the
+/// configuration only takes effect after one. Not for a caller without the
+/// `admin` role, who cannot see those parts.
+fn with_restart(mut answer: Json, state: &AdminState, caller: &Caller) -> Json {
+    if caller.is_admin()
+        && let Some(message) = admin::pending_restart(state)
+    {
+        answer["restart"] = Json::from(message);
+    }
+    answer
 }
 
 fn internal(message: impl Into<String>) -> Failure {
@@ -747,6 +816,10 @@ async fn json_body<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T,
             status @ StatusCode::REQUEST_TIMEOUT => {
                 (status, String::from("the body did not arrive in time"))
             }
+            status @ StatusCode::PAYLOAD_TOO_LARGE => (
+                status,
+                format!("the body is larger than {} bytes", admin::MAX_CONFIG_BODY),
+            ),
             _ => bad_request(String::from("could not read the body")),
         })?;
     serde_json::from_slice(&body)
@@ -822,6 +895,26 @@ async fn save(
     revision: Option<&str>,
     change: impl FnOnce(&mut ConfigFile) -> Result<(), Failure> + Send + 'static,
 ) -> Result<(), Failure> {
+    save_file(state, index, revision, Target::Edit, change).await
+}
+
+/// What a save does with the file it writes.
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    /// Changes a part of it: the files must load.
+    Edit,
+    /// Replaces all of it: it may be what keeps the files from loading.
+    Repair,
+}
+
+/// [`save`] for `target`.
+async fn save_file(
+    state: &Arc<AdminState>,
+    index: usize,
+    revision: Option<&str>,
+    target: Target,
+    change: impl FnOnce(&mut ConfigFile) -> Result<(), Failure> + Send + 'static,
+) -> Result<(), Failure> {
     let state: Arc<AdminState> = Arc::clone(state);
     let revision: Option<String> = revision.map(str::to_owned);
     // A task of its own: a client that hangs up drops its request, which must
@@ -830,7 +923,7 @@ async fn save(
         let main: PathBuf = main_path(&state)?;
         let _saving = state.saving.lock().await;
         let file: ConfigFile =
-            blocking(move || write(&main, index, revision.as_deref(), change)).await?;
+            blocking(move || write(&main, index, revision.as_deref(), target, change)).await?;
         let path: PathBuf = file.path().to_owned();
         reload_or_restore(&state, vec![file]).await?;
         println!("Admin => Saved {}", path.display());
@@ -861,11 +954,18 @@ fn write(
     main: &Path,
     index: usize,
     revision: Option<&str>,
+    target: Target,
     change: impl FnOnce(&mut ConfigFile) -> Result<(), Failure>,
 ) -> Result<ConfigFile, Failure> {
-    let paths: Vec<PathBuf> = paths(main).map_err(internal)?;
+    let paths: Vec<PathBuf> = match target {
+        Target::Edit => paths(main).map_err(internal)?,
+        Target::Repair => paths_to_repair(main).map_err(internal)?.0,
+    };
     let path: &Path = paths.get(index).ok_or_else(|| no_file(index))?;
-    let mut file: ConfigFile = open(path)?;
+    let mut file: ConfigFile = match target {
+        Target::Edit => open(path)?,
+        Target::Repair => ConfigFile::open_to_replace(path).map_err(internal)?,
+    };
     let stored: String = self::revision(file.original().unwrap_or_default());
     if revision.is_some_and(|revision| revision != stored) {
         return Err((StatusCode::CONFLICT, String::from(FILE_CHANGED)));

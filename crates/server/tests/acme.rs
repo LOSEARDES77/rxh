@@ -778,6 +778,88 @@ async fn failed_orders_of_an_earlier_process_are_waited_for() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_asked_for_is_one_order_that_does_not_wait() {
+    let log = Arc::new(CaLog {
+        issues: true,
+        ..CaLog::default()
+    });
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let names = ["asked.test", "fresh.test"];
+    let site = Site::new(ca, &root, &names, "");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let failure = json!({
+        "ca": format!("https://{ca}/directory"),
+        "count": 2,
+        "retry_at": now.unwrap().as_secs() + 3000,
+        "error": "refused before",
+    });
+    let stored = site.ca_dir(ca).join("asked.test");
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join("failed.json"), failure.to_string()).unwrap();
+    let daemon = site.start().await;
+    let renew = async |name: &str| {
+        let path = format!("/acme/{name}/renew");
+        util::admin::send(site.admin, hyper::Method::POST, &path, "").await
+    };
+    util::eventually(async || site.state("fresh.test").await["state"] == "valid").await;
+    assert!(!log.ordered("asked.test"), "it waits by itself");
+
+    let (status, json) = renew("asked.test").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    util::eventually(async || site.state("asked.test").await["state"] == "valid").await;
+    assert!(site.served("asked.test").await.is_some());
+    assert!(!stored.join("failed.json").exists());
+    assert_eq!(log.order_count(), 2);
+
+    // Not due at all: ordered all the same, once at a time.
+    let old = site.served("fresh.test").await.unwrap();
+    log.stuck.lock().unwrap().push(String::from("fresh.test"));
+    assert_eq!(renew("FRESH.test").await.0, StatusCode::ACCEPTED);
+    let (status, json) = renew("fresh.test").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json}");
+    assert_eq!(site.served("fresh.test").await.unwrap(), old);
+    log.stuck.lock().unwrap().clear();
+    util::eventually(async || site.state("fresh.test").await["state"] == "valid").await;
+    assert_ne!(site.served("fresh.test").await.unwrap(), old);
+    assert_eq!(log.order_count(), 3);
+
+    let (status, json) = renew("unknown.test").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_that_fails_waits_longer_than_the_failure_before() {
+    let log = Arc::new(CaLog::default());
+    let (ca, root) = fake_ca(Arc::clone(&log)).await;
+    let site = Site::new(ca, &root, &["again.test"], "");
+    let daemon = site.start().await;
+    let failed = site.ca_dir(ca).join("again.test/failed.json");
+    let count = || {
+        let json = std::fs::read(&failed).unwrap_or_default();
+        serde_json::from_slice::<Value>(&json).unwrap_or_default()["count"].clone()
+    };
+    util::eventually(async || count() == 1).await;
+    let renewed = util::admin::send(
+        site.admin,
+        hyper::Method::POST,
+        "/acme/again.test/renew",
+        "",
+    );
+    assert_eq!(renewed.await.0, StatusCode::ACCEPTED);
+    util::eventually(async || count() == 2).await;
+    let state = site.state("again.test").await;
+    assert_eq!(state["state"], "failed");
+    // Two hours, not the first hour again: one attempt, then the wait.
+    assert!(
+        state["retry_in_seconds"].as_u64().unwrap() > 7000,
+        "{state}"
+    );
+    assert_eq!(log.order_count(), 2);
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_ca_is_tried_again_within_seconds() {
     let ca = util::dead_address();
     let root = self_signed("127.0.0.1").cert.pem();

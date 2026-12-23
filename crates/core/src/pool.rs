@@ -102,6 +102,9 @@ impl Selection {
     }
 }
 
+/// Characters kept of the error of a connection.
+const MAX_ERROR_LENGTH: usize = 300;
+
 /// Snapshot of a backend, as reported by the admin API.
 #[derive(Debug, Clone, Serialize)]
 pub struct UpstreamStatus {
@@ -136,6 +139,10 @@ pub struct UpstreamStatus {
     /// Only takes requests while no other backend can.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub backup: bool,
+
+    /// Why the last connection to it failed, until one is made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// State of a backend set by an operator, like HAProxy's `set server state`.
@@ -358,6 +365,10 @@ pub struct PoolStatus {
     /// Requests waiting for a backend below `max_connections`.
     pub queued: usize,
 
+    /// Whether active health checks run. Without them `healthy` only says
+    /// that nothing marked a member down, not that it answers.
+    pub checked: bool,
+
     /// Members.
     pub upstreams: Vec<UpstreamStatus>,
 }
@@ -398,6 +409,11 @@ pub struct Upstream {
     released: RwLock<Vec<Weak<Notify>>>,
     /// [`BackendState`] as its discriminant.
     state: AtomicU8,
+    /// Why the last connection failed, `None` once one is made.
+    last_error: Mutex<Option<String>>,
+    /// Whether `last_error` has one, so that connections do not take the
+    /// lock to clear nothing.
+    has_error: AtomicBool,
 }
 
 impl Upstream {
@@ -437,6 +453,8 @@ impl Upstream {
             max_connections,
             released: RwLock::new(vec![Arc::downgrade(&released)]),
             state: AtomicU8::new(BackendState::Ready as u8),
+            last_error: Mutex::new(None),
+            has_error: AtomicBool::new(false),
         }
     }
 
@@ -653,6 +671,42 @@ impl Upstream {
         self.breaker_record(/* error= */ true, /* slow= */ false);
     }
 
+    /// Remembers `error`, why a connection could not be made, for
+    /// [`UpstreamStatus::last_error`].
+    pub fn record_dial_error(&self, error: &dyn fmt::Display) {
+        let mut text = error.to_string();
+        if let Some((end, _)) = text.char_indices().nth(MAX_ERROR_LENGTH) {
+            text.truncate(end);
+        }
+        let mut last = self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *last = Some(text);
+        self.has_error.store(true, Ordering::Relaxed);
+    }
+
+    /// Forgets the error of [`Upstream::record_dial_error`]: a connection
+    /// was made.
+    pub fn clear_dial_error(&self) {
+        if self.has_error.load(Ordering::Relaxed) {
+            let mut last = self
+                .last_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *last = None;
+            self.has_error.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        let last = self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        last.clone()
+    }
+
     /// Records a connection that was established, for the circuit breaker of
     /// pools without HTTP responses to judge.
     pub fn record_success(&self) {
@@ -810,6 +864,7 @@ impl Upstream {
             circuit: self.circuit(),
             state: self.state(),
             backup: self.backup,
+            last_error: self.last_error(),
         }
     }
 }
@@ -1016,6 +1071,7 @@ impl Pool {
             name: self.name.clone(),
             policy: self.settings.policy,
             queued: self.queued.load(Ordering::Relaxed),
+            checked: self.settings.health.is_some(),
             upstreams: self
                 .members()
                 .upstreams

@@ -91,7 +91,7 @@ impl fmt::Display for AdminAddress {
 /// Why an admin request failed.
 #[derive(Debug)]
 pub(crate) enum ClientError {
-    /// No daemon answered on the admin address.
+    /// No daemon answered on the admin address, which the error names.
     Unreachable(io::Error),
 
     /// The admin socket exists but this user may not open it.
@@ -115,7 +115,7 @@ pub(crate) enum ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ClientError::Unreachable(err) => write!(f, "daemon is not reachable: {err}"),
+            ClientError::Unreachable(err) => write!(f, "daemon is not reachable on {err}"),
             ClientError::Denied(err) => write!(
                 f,
                 "cannot open the admin socket: {err}; add your user to its group (`sudo \
@@ -133,6 +133,8 @@ impl fmt::Display for ClientError {
 #[derive(Debug, Clone)]
 pub(crate) struct AdminClient {
     address: AdminAddress,
+    /// Where `address` comes from, for messages.
+    origin: Option<String>,
     token: Option<String>,
     /// PEM file with the only certificate authorities to trust, instead of
     /// the public ones.
@@ -144,7 +146,28 @@ impl AdminClient {
     /// `ca` is the PEM file of the authorities to trust over HTTPS, the
     /// public ones without it.
     pub(crate) fn new(address: AdminAddress, token: Option<String>, ca: Option<PathBuf>) -> Self {
-        Self { address, token, ca }
+        Self {
+            address,
+            origin: None,
+            token,
+            ca,
+        }
+    }
+
+    /// Says where the address comes from when no daemon answers there.
+    pub(crate) fn with_origin(mut self, origin: String) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// `err` of a connection, with the address and where it comes from.
+    fn unreachable(&self, err: &io::Error) -> ClientError {
+        let origin = match &self.origin {
+            Some(origin) => format!(" ({origin})"),
+            None => String::new(),
+        };
+        let message = format!("{}{origin}: {err}", self.address);
+        ClientError::Unreachable(io::Error::new(err.kind(), message))
     }
 
     pub(crate) fn address(&self) -> &AdminAddress {
@@ -220,7 +243,7 @@ impl AdminClient {
                     .map_err(|err| ClientError::Insecure(format!("{}: {err}", self.address)))?;
                 let stream = TcpStream::connect((host.as_str(), *port))
                     .await
-                    .map_err(ClientError::Unreachable)?;
+                    .map_err(|err| self.unreachable(&err))?;
                 let stream = tls.connect(name, stream).await.map_err(|err| {
                     ClientError::Insecure(format!(
                         "no trusted connection to {}: {err}; --admin-ca FILE trusts the \
@@ -235,7 +258,7 @@ impl AdminClient {
             AdminAddress::Local(AdminListen::Tcp(address)) => {
                 let stream = TcpStream::connect(address)
                     .await
-                    .map_err(ClientError::Unreachable)?;
+                    .map_err(|err| self.unreachable(&err))?;
                 if self.token.is_some() && !is_this_machine(&stream) {
                     return Err(ClientError::Insecure(format!(
                         "{address} is another machine and the connection is not encrypted, so \
@@ -254,7 +277,7 @@ impl AdminClient {
                         .await
                         .map_err(|err| match err.kind() {
                             io::ErrorKind::PermissionDenied => ClientError::Denied(err),
-                            _ => ClientError::Unreachable(err),
+                            _ => self.unreachable(&err),
                         })?;
                 self.exchange(stream, "localhost", method, path, body).await
             }

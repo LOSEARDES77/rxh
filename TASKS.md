@@ -508,11 +508,11 @@ in this order:
       (`dynamic.rs:102`).
 - [x] **T69.** `[audit]` HTTP/3 accepts `connection` and `transfer-encoding`, which
       RFC 9114 section 4.2 calls malformed.
-- [ ] **T70.** Admin API: `[run]` a body too large gives `400`, not `413`
+- [x] **T70.** Admin API: `[run]` a body too large gives `400`, not `413`
       (`config_api.rs:680`); `[audit]` `?address=` is not percent-decoded
       (`admin.rs:914`); `[audit]` saving `[admin]` does not say that a restart is
       needed, so a new token looks active when it is not.
-- [ ] **T71.** `[audit]` `rxh upstream add` after `--no-save` saves, then fails with
+- [x] **T71.** `[audit]` `rxh upstream add` after `--no-save` saves, then fails with
       `409`. Treat "already applied" as success, also in `rm`.
 - [ ] **T72.** `[audit]` Metrics of removed servers are kept forever
       (`metrics.rs:38`): 40 short-lived containers left 600 series.
@@ -523,7 +523,7 @@ in this order:
 - [ ] **T75.** `[audit]` Route planning clones and validates everything per route
       (`docker.rs:839`): 0.31s at 600 routes. `[code]` `docker.rs:932` never forgets
       removed containers.
-- [ ] **T76.** `[run]` Reloading a file with an unknown key prints every valid key.
+- [x] **T76.** `[run]` Reloading a file with an unknown key prints every valid key.
       Suggest the closest one. A top-level key placed after a table gets the same
       list; say that it must go before the first table.
 - [x] **T77.** `[run]` File server: `If-Range` with an `ETag` is ignored, and
@@ -571,7 +571,7 @@ in this order:
       command reports it and exits 1 for most Caddyfiles that protect a path. Add
       an option to the matcher, use it in the adapter, and drop the failure. Same
       for nginx `location ~*`.
-- [ ] **T94. `rxh cert renew NAME`.** `[code]` The wait after a failed order now
+- [x] **T94. `rxh cert renew NAME`.** `[code]` The wait after a failed order now
       survives a restart. After fixing the cause, the only way to try at once is
       to delete `failed.json` and restart. Add a command and an admin endpoint.
 - [ ] **T95. DNS-01 records left behind.** `[run]` Stopping rxh in the middle of a
@@ -587,21 +587,21 @@ in this order:
 - [x] **T100. Safe file server defaults.** `rxh file-server` and `serve`
       publish `.env` and `.git/config`, and list directories. Hide dotfiles except
       `.well-known`, turn `browse` off by default in `serve`, and add `--hide`.
-- [ ] **T101. Say "unchecked", not "healthy".** `rxh status` and the dashboard show
+- [x] **T101. Say "unchecked", not "healthy".** `rxh status` and the dashboard show
       a backend that refuses every connection as healthy when no check is
       configured. Show the last dial error too.
-- [ ] **T102. Clearer CLI messages.** `daemon is not reachable` should give the
+- [x] **T102. Clearer CLI messages.** `daemon is not reachable` should give the
       address tried and the configuration used, and say when the `-c` file does not
       exist. `rxh stop` should warn when `grace_period` is unset and connections
       are open: it waits 30s in silence.
-- [ ] **T103. `rxh service rm ADDR`** removes every virtual host on that address
+- [x] **T103. `rxh service rm ADDR`** removes every virtual host on that address
       without listing them. Print the names and ask when there are several.
       `rxh user add` and `passwd` should confirm what they did.
-- [ ] **T104. Dashboard hosts table.** At 1280px the Delete button is cut off
+- [x] **T104. Dashboard hosts table.** At 1280px the Delete button is cut off
       behind a horizontal scroll bar. Hide or join columns.
-- [ ] **T105. Repair a broken file from the dashboard.** `PUT /config/files/{index}`
+- [x] **T105. Repair a broken file from the dashboard.** `PUT /config/files/{index}`
       answers `500` when the stored file is not valid TOML.
-- [ ] **T106. `--from` optional** in `rxh reverse-proxy`, with the default of
+- [x] **T106. `--from` optional** in `rxh reverse-proxy`, with the default of
       `file-server`.
 - [x] **T107. Default error bodies.** They have no final newline, and the file server
       answers HTML while the rest is plain text. Follow `Accept`.

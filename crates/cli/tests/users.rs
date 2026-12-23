@@ -80,13 +80,15 @@ fn users(directory: &Path) -> Access {
 fn user_add_reads_the_password_from_standard_input_and_list_shows_it() {
     let directory = directory(free_address());
     let dir = directory.path();
-    succeeds(&user(dir, &["add", "ana"], "password-ana\n"));
+    let added = succeeds(&user(dir, &["add", "ana"], "password-ana\n"));
+    assert_eq!(added, "Added user ana with the role admin\n");
     succeeds(&user(
         dir,
         &["add", "luis", "--role", "admin"],
         "password-luis\n",
     ));
-    succeeds(&user(dir, &["add", "eva"], "password-eva\n"));
+    let added = succeeds(&user(dir, &["add", "eva"], "password-eva\n"));
+    assert_eq!(added, "Added user eva without roles\n");
 
     assert!(users(dir).verify("ana", "password-ana"));
     assert!(!users(dir).verify("ana", "password-ana\n"));
@@ -122,7 +124,8 @@ fn passwd_changes_the_password() {
     let directory = directory(free_address());
     let dir = directory.path();
     succeeds(&user(dir, &["add", "ana"], "password-ana\n"));
-    succeeds(&user(dir, &["passwd", "ana"], "another-password\n"));
+    let changed = succeeds(&user(dir, &["passwd", "ana"], "another-password\n"));
+    assert_eq!(changed, "Changed the password of ana, its sessions end\n");
     assert!(users(dir).verify("ana", "another-password"));
     assert!(!users(dir).verify("ana", "password-ana"));
 

@@ -187,6 +187,9 @@ goal of this milestone is to close most of that gap and to keep it closed.
 - [x] The packaged service writes its own configuration: root in a systemd
       sandbox, the dashboard on port 81, and `rxh` commands of the group
       `rxh` sent to the daemon over `[admin] socket`.
+- [x] Manual certificate renewal (`rxh cert renew`), the `unchecked` state and
+      last connection error of backends, repair of a broken configuration file
+      from the dashboard.
 
 ## 1.0: stable
 

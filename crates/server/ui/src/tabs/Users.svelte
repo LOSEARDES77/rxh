@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick as settled } from "svelte";
-  import { ApiError, api, loadWithToken } from "../lib/api";
+  import { ApiError, api, loadWithToken, readFiles } from "../lib/api";
   import type { Files } from "../lib/schema";
   import { refresh as readSession, session, type Grant, type Permission } from "../lib/session";
 
@@ -52,7 +52,7 @@
         api<User[]>("users"),
         api<Role[]>("roles"),
         // Only suggestions: the accounts are managed without them.
-        api<Files>("config/files").catch(() => undefined),
+        readFiles().catch(() => undefined),
       ]);
       failure = "";
     } catch (err) {

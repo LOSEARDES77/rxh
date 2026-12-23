@@ -107,6 +107,16 @@ test("saving_a_file_sends_text_and_revision", async () => {
   });
 });
 
+test("a_saved_file_says_what_waits_for_a_restart", async () => {
+  const restart = "[admin] changes take effect after a restart";
+  serve({ "config/files": FILES }, { status: 200, body: { saved: true, restart } });
+  render(Settings);
+  await fireEvent.click(await screen.findByRole("button", { name: "Save and reload /etc/rxh/rxh.toml" }));
+  expect((await screen.findByRole("status")).textContent).toBe(
+    `/etc/rxh/rxh.toml saved and reloaded. ${restart}.`,
+  );
+});
+
 test("a_refused_file_keeps_the_text_and_shows_the_message_as_it_comes", async () => {
   const message = "line 2: a secret of a [[server]] that moved\ntype the secret again";
   serve({ "config/files": FILES }, { status: 400, body: { error: message } });
@@ -333,4 +343,18 @@ test("a_saved_section_is_named_by_its_label", async () => {
   expect(screen.getByRole("heading", { name: "Access log" })).toBeTruthy();
   await fireEvent.click(screen.getByRole("button", { name: "Save and reload" }));
   expect((await screen.findByRole("status")).textContent).toBe("Access log saved and reloaded.");
+});
+
+test("a_broken_file_is_repaired_by_writing_all_of_it", async () => {
+  const { text: _, ...hidden } = FILES.files[0];
+  const error = "configuration error: TOML parse error at line 2, column 1\ninvalid table header";
+  const fetch = serve({ "config/files": { ...FILES, error, files: [hidden], entities: [] } });
+  render(Settings);
+  expect((await screen.findByRole("alert")).textContent).toContain("line 2, column 1");
+  const save = screen.getByRole("button", { name: "Save and reload /etc/rxh/rxh.toml" });
+  expect(save.hasAttribute("disabled")).toBe(true);
+  await fireEvent.input(screen.getByLabelText("/etc/rxh/rxh.toml"), { target: { value: "watch = true" } });
+  await fireEvent.click(save);
+  await vi.waitFor(() => expect(writes(fetch)).toHaveLength(1));
+  expect(writes(fetch)[0].body).toEqual({ text: "watch = true", revision: "r1" });
 });

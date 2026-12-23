@@ -69,6 +69,7 @@ async fn through_daemon(client: &AdminClient, command: UserCommand) -> Result<()
                 .post("/users", Some(body))
                 .await
                 .map_err(|err| err.to_string())?;
+            println!("{}", added(&name, &roles));
             Ok(())
         }
         UserCommand::Passwd { name } => {
@@ -78,6 +79,7 @@ async fn through_daemon(client: &AdminClient, command: UserCommand) -> Result<()
                 .put(&path(&name), body)
                 .await
                 .map_err(|err| err.to_string())?;
+            println!("{}", password_set(&name));
             Ok(())
         }
         UserCommand::Remove { name } => {
@@ -85,6 +87,7 @@ async fn through_daemon(client: &AdminClient, command: UserCommand) -> Result<()
                 .delete(&path(&name), Value::Null)
                 .await
                 .map_err(|err| err.to_string())?;
+            println!("{}", removed(&name));
             Ok(())
         }
     }
@@ -107,21 +110,46 @@ fn on_file(cli: &Cli, command: UserCommand) -> Result<(), String> {
         }
         UserCommand::Add { name, roles } => {
             let password = read_password()?;
+            let mut given = roles;
             store.change(|access| {
-                let roles = if roles.is_empty() && access.user.is_empty() {
-                    vec![ADMIN_ROLE.to_owned()]
-                } else {
-                    roles
-                };
-                access.add_user(&name, &password, &roles)
-            })
+                if given.is_empty() && access.user.is_empty() {
+                    given = vec![ADMIN_ROLE.to_owned()];
+                }
+                access.add_user(&name, &password, &given)
+            })?;
+            println!("{}", added(&name, &given));
+            Ok(())
         }
         UserCommand::Passwd { name } => {
             let password = read_password()?;
-            store.change(|access| access.set_password(&name, &password))
+            store.change(|access| access.set_password(&name, &password))?;
+            println!("{}", password_set(&name));
+            Ok(())
         }
-        UserCommand::Remove { name } => store.change(|access| access.remove_user(&name)),
+        UserCommand::Remove { name } => {
+            store.change(|access| access.remove_user(&name))?;
+            println!("{}", removed(&name));
+            Ok(())
+        }
     }
+}
+
+/// Confirms `rxh user add`. A user without a role can sign in and see
+/// nothing, which is worth saying.
+fn added(name: &str, roles: &[String]) -> String {
+    match roles {
+        [] => format!("Added user {name} without roles"),
+        [role] => format!("Added user {name} with the role {role}"),
+        roles => format!("Added user {name} with the roles {}", roles.join(", ")),
+    }
+}
+
+fn password_set(name: &str) -> String {
+    format!("Changed the password of {name}, its sessions end")
+}
+
+fn removed(name: &str) -> String {
+    format!("Removed user {name}")
 }
 
 /// `[admin] users` of the configuration file at `path`, which only the main

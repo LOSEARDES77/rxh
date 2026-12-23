@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ApiError, api } from "../lib/api";
+  import { ApiError, api, readFiles } from "../lib/api";
   import Chart from "../lib/Chart.svelte";
   import type { Files } from "../lib/schema";
   import { session } from "../lib/session";
@@ -67,8 +67,14 @@
   const p95 = $derived(last(latency[1].points));
   const pools = $derived(Object.values(newest?.pools ?? {}));
   const inFlight = $derived(pools.length ? sum(pools.map((pool) => pool.active)) : null);
+  // Nobody looks at the backends of a pool without health checks: they count once marked down.
+  const judged = $derived(pools.filter((p) => p.checked !== false || p.healthy < p.backends));
   const healthy = $derived(
-    pools.length ? `${sum(pools.map((p) => p.healthy))}/${sum(pools.map((p) => p.backends))}` : "—",
+    judged.length
+      ? `${sum(judged.map((p) => p.healthy))}/${sum(judged.map((p) => p.backends))}`
+      : pools.length
+        ? "unchecked"
+        : "—",
   );
 
   /** One row of the table, averaged over the range. */
@@ -109,7 +115,10 @@
         errors: share(errors, requests),
         latency: latency === null ? null : latency * 1000,
         inFlight: pool.active,
-        healthy: `${pool.healthy}/${pool.backends}`,
+        healthy:
+          pool.checked === false && pool.healthy === pool.backends
+            ? "unchecked"
+            : `${pool.healthy}/${pool.backends}`,
       };
     }),
   );
@@ -150,7 +159,7 @@
   $effect(() => {
     if (!idle || filesAsked) return;
     filesAsked = true;
-    api<Files>("config/files").then(
+    readFiles().then(
       (read) => (files = read),
       () => undefined,
     );

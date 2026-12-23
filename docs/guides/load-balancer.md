@@ -98,7 +98,8 @@ listen = "0.0.0.0:8080"
 forward = "@web"
 ```
 
-`rxh status` shows the state of each backend. When no backend is healthy the
+`rxh status` shows the state of each backend, `unchecked` when the pool has no
+active check, and why the last connection to it failed. When no backend is healthy the
 pool answers `503 Service Unavailable`. To be told when a backend goes down,
 add [health event hooks](../configuration.md#upstreamnamehealthhooks-health-event-hooks).
 

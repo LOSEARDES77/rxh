@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, setContext } from "svelte";
-  import { api, failureOf, loadWithToken } from "../lib/api";
+  import { api, failureOf, loadWithToken, readFiles } from "../lib/api";
   import EntityEditor from "../lib/EntityEditor.svelte";
   import { poll } from "../lib/poll";
   import { isTable, type Entity, type Files, type Schema } from "../lib/schema";
@@ -107,10 +107,12 @@
     return Array.isArray(value.match) ? `${value.match.length} routes` : "—";
   }
 
-  function tls(value: unknown): string {
-    if (value === undefined) return "off";
-    if (value === "auto") return "automatic";
-    return isTable(value) ? "certificate files" : String(value);
+  /** Protocol and TLS in one line, under the listen addresses. */
+  function transport(value: Record<string, unknown>): string {
+    const { protocol, tls } = value;
+    const secured =
+      tls === undefined ? "no TLS" : tls === "auto" ? "automatic TLS" : "TLS with certificate files";
+    return `${protocol ?? "http"}, ${secured}`;
   }
 
   function fileOf(index: number) {
@@ -132,7 +134,7 @@
 
   function load() {
     return attempt(async () => {
-      [files, schema] = await Promise.all([api<Files>("config/files"), schema ?? api<Schema>("schema")]);
+      [files, schema] = await Promise.all([readFiles(), schema ?? api<Schema>("schema")]);
     });
   }
 
@@ -246,9 +248,7 @@
           <th scope="col">Host names</th>
           <th scope="col">Groups</th>
           <th scope="col">Listen</th>
-          <th scope="col">Protocol</th>
           <th scope="col">Target</th>
-          <th scope="col">TLS</th>
           <th scope="col">State</th>
           <th scope="col">Source</th>
           <th scope="col"><span class="visually-hidden">Actions</span></th>
@@ -263,10 +263,13 @@
             <th scope="row">{value.name ?? "—"}</th>
             <td data-label="Host names">{list(value.host).join(", ") || "any"}</td>
             <td data-label="Groups">{list(value.groups).join(", ") || "—"}</td>
-            <td data-label="Listen"><code>{list(value.listen).join(", ")}</code></td>
-            <td data-label="Protocol">{value.protocol ?? "http"}</td>
+            <td data-label="Listen">
+              <span class="listen">
+                <code>{list(value.listen).join(", ")}</code>
+                <small class="muted">{transport(value)}</small>
+              </span>
+            </td>
             <td data-label="Target">{target(value)}</td>
-            <td data-label="TLS">{tls(value.tls)}</td>
             <td
               data-label="State"
               title={text === "unknown"
@@ -303,10 +306,10 @@
             <th scope="row">{server.name ?? "—"}</th>
             <td data-label="Host names">—</td>
             <td data-label="Groups">—</td>
-            <td data-label="Listen"><code>{server.listen}</code></td>
-            <td data-label="Protocol">{server.protocol}</td>
+            <td data-label="Listen">
+              <span class="listen"><code>{server.listen}</code> <small class="muted">{server.protocol}</small></span>
+            </td>
             <td data-label="Target">—</td>
-            <td data-label="TLS">—</td>
             <td data-label="State">
               <span class={["pill", server.state === "listening" ? "ok" : "bad"]}>{server.state}</span>
             </td>
@@ -331,7 +334,7 @@
           </tr>
         {/each}
         {#if empty}
-          <tr><td colspan="10" class="muted empty">No host.</td></tr>
+          <tr><td colspan="8" class="muted empty">No host.</td></tr>
         {/if}
       </tbody>
     </table>
@@ -340,8 +343,34 @@
 {/if}
 
 <style>
+  /* Several addresses take a line each when short of room. */
   code {
+    overflow-wrap: normal;
+  }
+
+  /* Long names wrap: the buttons at the end of the row stay in view. */
+  tbody :is(th, td):not(.actions) {
+    overflow-wrap: anywhere;
+  }
+
+  /* Room for a common word before it is cut. */
+  tbody :is(th, [data-label="Groups"], [data-label="Source"]) {
+    min-width: 6.5rem;
+  }
+
+  @media (min-width: 40rem) and (max-width: 90rem) {
+    table.list :is(th, td) {
+      padding-inline: 0.6rem;
+    }
+  }
+
+  .pill,
+  .badge {
     white-space: nowrap;
+  }
+
+  .listen {
+    display: grid;
   }
 
   .actions {

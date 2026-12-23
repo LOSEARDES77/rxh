@@ -20,6 +20,7 @@
 //! | `GET`    | `/metrics`                    | Prometheus metrics                  |
 //! | `GET`    | `/certificates`               | Certificates served, with expiry    |
 //! | `GET`    | `/acme`                       | ACME names, their orders and errors |
+//! | `POST`   | `/acme/{name}/renew`          | Order the certificate of a name now |
 //! | `GET`    | `/dashboard`                  | Web UI over the routes              |
 //! | `POST`   | `/certificates/reload`        | Read certificate files again        |
 //! | `POST`   | `/reload`                     | Reload the configuration file       |
@@ -202,6 +203,7 @@ pub const ROUTES: &[(&str, &str, Audience)] = &[
     ("PATCH", "config/{}/{}", Audience::Admin),
     ("GET", "certificates", Audience::Admin),
     ("GET", "acme", Audience::Admin),
+    ("POST", "acme/{}/renew", Audience::Admin),
     ("POST", "certificates/reload", Audience::Admin),
     ("POST", "upgrade", Audience::Admin),
     ("POST", "stop", Audience::Admin),
@@ -232,6 +234,8 @@ pub(crate) struct Current {
     /// The servers made by the providers (Docker, Consul...), which `config`
     /// does not have.
     pub(crate) provided: Arc<[Server]>,
+    /// Orders the certificates of the `tls = "auto"` servers, if any.
+    pub(crate) acme: Option<acme::Manager>,
 }
 
 impl Current {
@@ -258,6 +262,9 @@ pub(crate) struct AdminState {
     /// TLS of the listener, from `[admin] tls`.
     pub(crate) tls: Option<AdminTls>,
     pub(crate) current: RwLock<Current>,
+    /// The configuration the daemon started with, for the parts a reload
+    /// does not change, see [`pending_restart`].
+    pub(crate) started_with: Arc<Config>,
     pub(crate) control: mpsc::Sender<Control>,
     /// Held while a configuration file is saved and reloaded, so two saves
     /// do not write over each other.
@@ -987,7 +994,7 @@ async fn handle(
             let query_address = request.uri().query().and_then(|query| {
                 query
                     .split('&')
-                    .find_map(|pair| pair.strip_prefix("address=").map(str::to_owned))
+                    .find_map(|pair| pair.strip_prefix("address=").map(files::percent_decode))
             });
             let address = match query_address {
                 Some(address) => Ok(address),
@@ -1022,6 +1029,7 @@ async fn handle(
         }
         (&Method::GET, ["certificates"]) => json_response(StatusCode::OK, &certificates(&state)),
         (&Method::GET, ["acme"]) => json_response(StatusCode::OK, &acme_names(&state)),
+        (&Method::POST, ["acme", name, "renew"]) => renew_certificate(&state, name),
         (&Method::POST, ["certificates", "reload"]) => reload_certificates(&state),
         (&Method::POST, ["upgrade"]) => control(&state, Control::Upgrade, "upgraded").await,
         (&Method::GET, ["auth", "session"]) => auth_api::session(&state, &caller, peer),
@@ -1383,9 +1391,36 @@ async fn control(
     done: &str,
 ) -> Response<Full<Bytes>> {
     match self::request(state, request).await {
-        Ok(()) => json_response(StatusCode::OK, &json!({ done: true })),
+        Ok(()) => {
+            let mut answer = json!({ done: true });
+            if let Some(message) = pending_restart(state) {
+                answer["restart"] = message.into();
+            }
+            json_response(StatusCode::OK, &answer)
+        }
         Err((status, message)) => error(status, &message),
     }
+}
+
+/// Says which parts of the running configuration wait for a restart: the
+/// tables that are read only when the daemon starts and are not what they
+/// were then. `None` when everything is in force.
+pub(crate) fn pending_restart(state: &AdminState) -> Option<String> {
+    let current = state.current.read().unwrap_or_else(PoisonError::into_inner);
+    let (now, then) = (&current.config, &state.started_with);
+    let mut tables: Vec<&str> = Vec::new();
+    if crate::daemon::admin_differs(&now.admin, &then.admin) {
+        tables.push("[admin]");
+    }
+    if now.cluster != then.cluster {
+        tables.push("[cluster]");
+    }
+    (!tables.is_empty()).then(|| {
+        format!(
+            "{} changes take effect after a restart",
+            tables.join(" and ")
+        )
+    })
 }
 
 /// Sends a request to the daemon loop and waits for its outcome: `400` with
@@ -1483,6 +1518,35 @@ fn acme_names(state: &AdminState) -> Vec<acme::NameStatus> {
     let current = state.current.read().unwrap_or_else(PoisonError::into_inner);
     let resolvers = current.servers.iter();
     acme::statuses(resolvers.filter_map(|server| server.cert_resolver.as_ref()))
+}
+
+/// Orders the certificate of `name` once. The order goes on after the
+/// answer, `GET /acme` follows it.
+fn renew_certificate(state: &AdminState, name: &str) -> Response<Full<Bytes>> {
+    let manager = {
+        let current = state.current.read().unwrap_or_else(PoisonError::into_inner);
+        current.acme.clone()
+    };
+    let renewed = manager.map_or(Err(acme::RenewError::UnknownName), |manager| {
+        manager.renew(name)
+    });
+    match renewed {
+        Ok(()) => json_response(
+            StatusCode::ACCEPTED,
+            &json!({ "name": name, "state": "ordering" }),
+        ),
+        Err(acme::RenewError::UnknownName) => error(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "no server with tls = \"auto\" has the host {name}: rxh only renews the \
+                 certificates it obtains"
+            ),
+        ),
+        Err(acme::RenewError::InFlight) => error(
+            StatusCode::CONFLICT,
+            &format!("an order for {name} is running already"),
+        ),
+    }
 }
 
 /// Reads every certificate file again, changed or not, the one of the admin
@@ -2649,7 +2713,9 @@ pub(crate) mod tests {
                 registry: Arc::new(registry),
                 servers: Vec::new(),
                 provided: Arc::new([]),
+                acme: None,
             }),
+            started_with: Arc::new(Config::default()),
             control,
             saving: tokio::sync::Mutex::new(()),
             hashing: hashing_permits(),

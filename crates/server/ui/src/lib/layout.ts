@@ -32,7 +32,7 @@ export const layout: Record<
           "trusted_proxies",
         ],
       },
-      { title: "Routes", keys: ["match", "path", "method", "query", "uri", "remote_ip"] },
+      { title: "Routes", keys: ["match", "path", "ignore_case", "method", "query", "uri", "remote_ip"] },
       {
         title: "Headers and rewrites",
         keys: [
@@ -40,6 +40,7 @@ export const layout: Record<
           "request",
           "response",
           "rewrite",
+          "strip_prefix",
           "security_headers",
           "cors",
           "error_pages",

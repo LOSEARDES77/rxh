@@ -7,7 +7,7 @@
 
 <script lang="ts">
   import { getContext, untrack } from "svelte";
-  import { ApiError, api, explain } from "./api";
+  import { ApiError, api, explain, withRestart, readFiles } from "./api";
   import Action, { ACTIONS } from "./controls/Action.svelte";
   import { arrange, helpOf, human } from "./layout";
   import SchemaField from "./SchemaField.svelte";
@@ -155,8 +155,7 @@
     busy = true;
     failure = undefined;
     try {
-      await request();
-      onsaved(done);
+      onsaved(withRestart(done, await request()));
     } catch (err) {
       // The inputs keep their contents: nothing typed is lost to a refusal.
       fail(err);
@@ -226,7 +225,7 @@
 
   async function readAgain() {
     try {
-      const files = await api<Files>("config/files");
+      const files = await readFiles();
       const found = files.entities.find((other) => other.kind === kind && other.key === key);
       // The key of a server is its position: after a server was added or
       // removed above it, the same key is another host.

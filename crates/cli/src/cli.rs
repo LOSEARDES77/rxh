@@ -253,7 +253,13 @@ pub(crate) enum Command {
     /// Proxy an address to backends right now, without a configuration file.
     ReverseProxy {
         /// Address to listen on, `:port` for every IPv4 address.
-        #[arg(short, long, value_name = "ADDR", value_parser = address::parse_listen)]
+        #[arg(
+            short,
+            long,
+            default_value = "127.0.0.1:8080",
+            value_name = "ADDR",
+            value_parser = address::parse_listen
+        )]
         from: SocketAddr,
 
         /// Backend `host:port`, `:port` for this machine. Repeatable, or
@@ -339,6 +345,17 @@ pub(crate) enum CertCommand {
     /// Read every certificate file again now. The daemon also does it by
     /// itself within seconds of a change.
     Reload,
+
+    /// Order the certificate of a `tls = "auto"` host now and wait for it,
+    /// whatever its expiry and the wait after a failed order.
+    ///
+    /// Orders once and never tries again by itself. Authorities limit the
+    /// orders and the failures of a name: solve what `rxh status` or the
+    /// error says before another one.
+    Renew {
+        /// Host name, as in `host` of the server.
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -543,10 +560,26 @@ pub(crate) enum ServiceCommand {
     },
 
     /// Remove a service by name or listen address and reload the daemon.
+    /// When several services match, as the virtual hosts of one address do,
+    /// they are listed and nothing is removed unless `--name` or `--host`
+    /// picks one, or `--all` is given.
     #[command(visible_alias = "rm")]
     Remove {
         /// Service name or one of its listen addresses.
         service: String,
+
+        /// Of the services that match, the one with this name.
+        #[arg(short, long)]
+        name: Option<String>,
+
+        /// Of the services that match, the one that answers to this host
+        /// name.
+        #[arg(long, value_name = "NAME")]
+        host: Option<String>,
+
+        /// Remove every service that matches.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -656,6 +689,13 @@ mod tests {
         };
         assert_eq!(to, ["a:1", "b:2"]);
 
+        // Without `--from`, the address of `file-server`.
+        let cli = Cli::parse_from(["rxh", "reverse-proxy", "--to", ":9000"]);
+        let Some(Command::ReverseProxy { from, .. }) = cli.command else {
+            panic!("unexpected parse: {cli:?}");
+        };
+        assert_eq!(from, listen);
+
         let cli = Cli::parse_from(["rxh", "reverse-proxy", "--from", ":80", "--to", ":9000"]);
         let Some(Command::ReverseProxy { from, to, .. }) = cli.command else {
             panic!("unexpected parse: {cli:?}");
@@ -683,6 +723,12 @@ mod tests {
             cli.command,
             Some(Command::Cert(CertCommand::Reload))
         ));
+        let cli = Cli::parse_from(["rxh", "cert", "renew", "*.example.com"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cert(CertCommand::Renew { name })) if name == "*.example.com"
+        ));
+        assert!(Cli::try_parse_from(["rxh", "cert", "renew"]).is_err());
     }
 
     #[test]

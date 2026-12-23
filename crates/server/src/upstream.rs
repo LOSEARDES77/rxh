@@ -76,9 +76,13 @@ where
         let mut failed: Option<Arc<Upstream>> = None;
         let error = match acquired {
             Some((selection, guard)) => match connect(Arc::clone(&selection.upstream)).await {
-                Ok(connection) => return Ok((selection, guard, connection)),
+                Ok(connection) => {
+                    selection.upstream.clear_dial_error();
+                    return Ok((selection, guard, connection));
+                }
                 Err(err) => {
                     selection.upstream.record_failure();
+                    selection.upstream.record_dial_error(&err);
                     eprintln!(
                         "{} => dial {} failed: {err}",
                         pool.name(),

@@ -146,8 +146,9 @@ async fn routes_answer_with_status_codes_and_json() {
     assert_eq!(config["acme"]["dns"]["tsig_key"], "rxh.");
     assert_eq!(config["acme"]["dns"]["tsig_secret"], "***");
 
-    // Removing: by query, by JSON body, unknown members and pools.
-    let by_query = format!("/pools/api/upstreams?address={second}");
+    // Removing: by query (percent-decoded), by JSON body, unknown members and pools.
+    let encoded = second.to_string().replace(':', "%3A");
+    let by_query = format!("/pools/api/upstreams?address={encoded}");
     let (status, pool) = send(admin, Method::DELETE, &by_query, "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(addresses(&pool), [first.to_string()]);
@@ -174,6 +175,47 @@ async fn routes_answer_with_status_codes_and_json() {
         error_text(&json),
         "POST is not allowed on /status, only GET, HEAD"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_nobody_checks_is_told_with_its_last_dial_error() {
+    let (admin, web, dead) = (free_address(), free_address(), free_address());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config_path = directory.path().join("rxh.toml");
+    let config = format!(
+        "[admin]\nlisten = \"{admin}\"\n[upstream.api]\nbackends = [\"{dead}\"]\n\
+         [upstream.seen]\nbackends = [\"{dead}\"]\nhealth = {{ interval = \"1h\" }}\n\
+         [[server]]\nlisten = \"{web}\"\nforward = \"@api\"\n"
+    );
+    fs::write(&config_path, config).expect("write");
+    let _daemon = start(&config_path, admin).await;
+
+    let (_, pool) = get(admin, "/pools/api").await;
+    assert_eq!(pool["checked"], false, "{pool:#}");
+    assert_eq!(pool["upstreams"][0].get("last_error"), None);
+    assert_eq!(get(admin, "/pools/seen").await.1["checked"], true);
+
+    util::get(web, "/").await;
+    let (_, status) = get(admin, "/status").await;
+    let pools = status["pools"].as_array().expect("pools");
+    let api = pools
+        .iter()
+        .find(|pool| pool["name"] == "api")
+        .expect("api");
+    let member = &api["upstreams"][0];
+    assert_eq!(member["healthy"], true, "the meaning of healthy stays");
+    let error = member["last_error"].as_str().expect("last error");
+    assert!(error.to_lowercase().contains("refused"), "{error}");
+
+    // It answers now: the error is over.
+    let listener = tokio::net::TcpListener::bind(dead).await.expect("bind");
+    tokio::task::spawn(async move { while listener.accept().await.is_ok() {} });
+    util::eventually(async || {
+        util::get(web, "/").await;
+        let (_, pool) = get(admin, "/pools/api").await;
+        pool["upstreams"][0].get("last_error").is_none()
+    })
+    .await;
 }
 
 const FORBIDDEN: &str = "admin API only accepts a loopback Host and its own Origin";

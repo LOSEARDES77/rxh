@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, failureOf, loadWithToken } from "../lib/api";
+  import { api, failureOf, loadWithToken, readFiles } from "../lib/api";
   import EntityEditor from "../lib/EntityEditor.svelte";
   import { poll } from "../lib/poll";
   import type { Entity, Files, Schema } from "../lib/schema";
@@ -15,8 +15,9 @@
     fails: number;
     circuit?: string;
     state: string;
+    last_error?: string;
   };
-  type Pool = { name: string; policy: unknown; queued: number; upstreams: Backend[] };
+  type Pool = { name: string; policy: unknown; queued: number; checked?: boolean; upstreams: Backend[] };
 
   const STATES = [
     { state: "ready", text: "Ready", effect: "takes new requests" },
@@ -52,11 +53,17 @@
     return files?.files.find((other) => other.index === index);
   }
 
-  function health(backend: Backend): string {
+  // Up as far as anybody knows: no health check looks at the pool.
+  function unchecked(pool: Pool, backend: Backend): boolean {
+    return pool.checked === false && backend.healthy;
+  }
+
+  function health(pool: Pool, backend: Backend): string {
     if (!backend.healthy) return "down";
     if (backend.circuit && backend.circuit !== "closed") return `circuit ${backend.circuit}`;
     // A drained backend is not available either: its state says so already.
-    return backend.available || backend.state !== "ready" ? "healthy" : "healthy, at its limit";
+    const word = unchecked(pool, backend) ? "unchecked" : "healthy";
+    return backend.available || backend.state !== "ready" ? word : `${word}, at its limit`;
   }
 
   async function attempt(work: () => Promise<unknown>) {
@@ -74,7 +81,7 @@
 
   function load() {
     return attempt(async () => {
-      [files, schema] = await Promise.all([api<Files>("config/files"), schema ?? api<Schema>("schema")]);
+      [files, schema] = await Promise.all([readFiles(), schema ?? api<Schema>("schema")]);
     });
   }
 
@@ -199,7 +206,12 @@
                 <tr>
                   <th scope="row"><code>{backend.address}</code></th>
                   <td data-label="Health">
-                    <span class={["pill", backend.healthy ? "ok" : "bad"]}>{health(backend)}</span>
+                    <span class={["pill", !backend.healthy ? "bad" : !unchecked(pool, backend) && "ok"]}>
+                      {health(pool, backend)}
+                    </span>
+                    {#if backend.last_error}
+                      <p class="error">Last connection failed: {backend.last_error}</p>
+                    {/if}
                   </td>
                   <td data-label="State">
                     <span class={["pill", backend.state === "ready" ? "ok" : "warn"]}>{backend.state}</span>
@@ -238,6 +250,14 @@
 {/if}
 
 <style>
+  .error {
+    margin: 0.25rem 0 0;
+    max-width: 24rem;
+    color: var(--danger);
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+  }
+
   header {
     display: flex;
     flex-wrap: wrap;

@@ -84,6 +84,26 @@ impl ConfigFile {
         })
     }
 
+    /// Loads `path` for its whole text to be replaced: the document is empty
+    /// when the file is not valid TOML.
+    pub(crate) fn open_to_replace(path: &Path) -> Result<Self, String> {
+        let target = link_target(path)?;
+        let text =
+            fs::read_to_string(&target).map_err(|err| format!("{}: {err}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            target,
+            document: text.parse().unwrap_or_default(),
+            original: Some(text),
+        })
+    }
+
+    /// Whether the text on disk is not valid TOML.
+    pub(crate) fn is_broken(&self) -> bool {
+        let original = self.original.as_deref().unwrap_or_default();
+        original.parse::<DocumentMut>().is_err()
+    }
+
     #[cfg(test)]
     fn from_text(text: &str) -> Self {
         Self {
@@ -343,21 +363,21 @@ impl ConfigFile {
         Ok(())
     }
 
-    /// Removes services whose name or one of whose listen addresses matches.
-    pub fn remove_service(&mut self, service: &str) -> Result<usize, String> {
-        let servers = self
-            .document
-            .get_mut("server")
-            .and_then(Item::as_array_of_tables_mut)
-            .ok_or("no services defined")?;
-
-        let before = servers.len();
-        servers.retain(|server| !service_matches(server, service));
-        let removed = before - servers.len();
-        if removed == 0 {
-            return Err(format!("no service named or listening on {service}"));
-        }
-        Ok(removed)
+    /// Removes the services `wanted` takes and returns what each is called.
+    fn remove_services(&mut self, wanted: &ServiceFilter<'_>) -> Vec<String> {
+        let servers = self.document.get_mut("server");
+        let Some(servers) = servers.and_then(Item::as_array_of_tables_mut) else {
+            return Vec::new();
+        };
+        let mut removed: Vec<String> = Vec::new();
+        servers.retain(|server| {
+            let is_wanted = wanted.takes(server);
+            if is_wanted {
+                removed.push(service_label(server));
+            }
+            !is_wanted
+        });
+        removed
     }
 }
 
@@ -619,6 +639,46 @@ fn backend_address(backend: &Value) -> Option<&str> {
     }
 }
 
+/// Which services [`Edit::RemoveService`] is about.
+struct ServiceFilter<'a> {
+    service: &'a str,
+    name: Option<&'a str>,
+    host: Option<&'a str>,
+}
+
+impl ServiceFilter<'_> {
+    fn takes(&self, server: &Table) -> bool {
+        service_matches(server, self.service)
+            && self
+                .name
+                .is_none_or(|name| server.get("name").and_then(Item::as_str) == Some(name))
+            && self.host.is_none_or(|host| {
+                let mut hosts = hosts_of(server).into_iter();
+                hosts.any(|other| other.eq_ignore_ascii_case(host))
+            })
+    }
+}
+
+/// The names in the `host` of `server`.
+fn hosts_of(server: &Table) -> Vec<&str> {
+    match server.get("host").and_then(Item::as_value) {
+        Some(Value::String(host)) => vec![host.value()],
+        Some(Value::Array(hosts)) => hosts.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// What to call `server` in a list: its name and its hosts.
+fn service_label(server: &Table) -> String {
+    let hosts = hosts_of(server).join(", ");
+    match server.get("name").and_then(Item::as_str) {
+        Some(name) if hosts.is_empty() => name.to_owned(),
+        Some(name) => format!("{name} (host {hosts})"),
+        None if hosts.is_empty() => String::from("one without name or host"),
+        None => format!("host {hosts}"),
+    }
+}
+
 fn service_matches(server: &Table, service: &str) -> bool {
     if server.get("name").and_then(Item::as_str) == Some(service) {
         return true;
@@ -684,11 +744,20 @@ pub enum Edit {
         #[serde(default)]
         file: Option<PathBuf>,
     },
-    /// Removes the services named or listening on `service`, from the first
-    /// file that has some.
+    /// Removes the service named or listening on `service`, whatever file it
+    /// is in. When there are several nothing is removed, unless `all`.
     RemoveService {
         /// Name or listen address.
         service: String,
+        /// Only the one with this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Only the one with this name in its `host`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// Every service that matches.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
     },
 }
 
@@ -757,22 +826,57 @@ impl Edit {
                 let message = format!("Added service to {}", write.target.path().display());
                 Ok((message, write.into_files()))
             }
-            Self::RemoveService { service } => {
+            Self::RemoveService {
+                service,
+                name,
+                host,
+                all,
+            } => {
+                let wanted = ServiceFilter {
+                    service,
+                    name: name.as_deref(),
+                    host: host.as_deref(),
+                };
+                let mut files: Vec<ConfigFile> = Vec::new();
+                let mut removed: Vec<String> = Vec::new();
                 for path in config_files(main).map_err(invalid)? {
                     let mut file = ConfigFile::open(&path).map_err(invalid)?;
-                    let Ok(removed) = file.remove_service(service) else {
-                        continue;
-                    };
-                    try_save_all(&[&file], main)?;
-                    let message = format!(
-                        "Removed {removed} service(s) from {}",
-                        file.path().display()
-                    );
-                    return Ok((message, vec![file]));
+                    let found = file.remove_services(&wanted);
+                    if !found.is_empty() {
+                        removed.extend(found);
+                        files.push(file);
+                    }
                 }
-                Err(invalid(format!(
-                    "no service named or listening on {service}"
-                )))
+                if removed.is_empty() {
+                    let narrowed = if name.is_some() || host.is_some() {
+                        " has that name and host"
+                    } else {
+                        ""
+                    };
+                    return Err(invalid(format!(
+                        "no service named or listening on {service}{narrowed}"
+                    )));
+                }
+                let count = removed.len();
+                if count > 1 && !all {
+                    return Err(invalid(format!(
+                        "{count} services match {service}, nothing was removed:\n  {}\nPick one \
+                         with --name NAME or --host NAME, or remove them all with --all",
+                        removed.join("\n  ")
+                    )));
+                }
+                let edited: Vec<&ConfigFile> = files.iter().collect();
+                try_save_all(&edited, main)?;
+                let paths: Vec<String> = files
+                    .iter()
+                    .map(|file| file.path().display().to_string())
+                    .collect();
+                let message = format!(
+                    "Removed {count} service(s) from {}: {}",
+                    paths.join(", "),
+                    removed.join("; ")
+                );
+                Ok((message, files))
             }
         }
     }
@@ -1024,10 +1128,76 @@ forward = "@api"
             "parent table must stay implicit:\n{text}"
         );
 
-        assert_eq!(file.remove_service("postgres").unwrap(), 1);
-        assert_eq!(file.remove_service("127.0.0.1:8000").unwrap(), 1);
+        assert_eq!(remove_service(&mut file, "postgres"), ["postgres"]);
+        assert_eq!(remove_service(&mut file, "127.0.0.1:8000"), ["web"]);
         file.remove_pool("db").unwrap();
         assert!(file.remove_pool("db").is_err());
+    }
+
+    fn remove_service(file: &mut ConfigFile, service: &str) -> Vec<String> {
+        file.remove_services(&ServiceFilter {
+            service,
+            name: None,
+            host: None,
+        })
+    }
+
+    fn removal(service: &str) -> Edit {
+        Edit::RemoveService {
+            service: service.to_owned(),
+            name: None,
+            host: None,
+            all: false,
+        }
+    }
+
+    #[test]
+    fn several_virtual_hosts_are_only_removed_when_told_which() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("rxh.toml");
+        let other = directory.path().join("more.toml");
+        let server = |rest: &str| {
+            format!("[[server]]\nlisten = \"127.0.0.1:8000\"\nserve = \"/srv\"\n{rest}\n")
+        };
+        let text = format!(
+            "include = [\"more.toml\"]\n{}{}",
+            server("name = \"web\"\nhost = \"web.test\""),
+            server("host = [\"a.test\", \"b.test\"]"),
+        );
+        let included = server("name = \"api\"\nhost = \"api.test\"");
+        fs::write(&main, &text).unwrap();
+        fs::write(&other, &included).unwrap();
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+
+        let err = removal("127.0.0.1:8000").apply(&main).expect_err("three");
+        assert_eq!(
+            saved_message(err),
+            "3 services match 127.0.0.1:8000, nothing was removed:\n  web (host web.test)\n  \
+             host a.test, b.test\n  api (host api.test)\nPick one with --name NAME or --host NAME, \
+             or remove them all with --all"
+        );
+        assert_eq!((read(&main), read(&other)), (text, included));
+
+        let picked = |name: Option<&str>, host: Option<&str>, all: bool| Edit::RemoveService {
+            service: String::from("127.0.0.1:8000"),
+            name: name.map(str::to_owned),
+            host: host.map(str::to_owned),
+            all,
+        };
+        let err = picked(Some("nope"), None, false)
+            .apply(&main)
+            .expect_err("no such name");
+        assert!(saved_message(err).contains("has that name and host"));
+        let by_host = picked(None, Some("B.test"), false).apply(&main);
+        let message = by_host.map_err(saved_message).expect("one host");
+        assert!(message.ends_with(": host a.test, b.test"), "{message}");
+        let all = picked(None, None, true).apply(&main);
+        let message = all.map_err(saved_message).expect("the rest, of both files");
+        assert!(
+            message.starts_with("Removed 2 service(s) from "),
+            "{message}"
+        );
+        assert!(!read(&main).contains("server") && !read(&other).contains("server"));
     }
 
     #[test]
@@ -1039,10 +1209,14 @@ forward = "@api"
             ("\":8080\"", ":8080"),
         ] {
             let mut file = ConfigFile::from_text(&service(listen));
-            assert_eq!(file.remove_service(wanted), Ok(1), "{listen} {wanted}");
+            assert_eq!(
+                remove_service(&mut file, wanted).len(),
+                1,
+                "{listen} {wanted}"
+            );
         }
         let mut file = ConfigFile::from_text(&service("\":8080\""));
-        assert!(file.remove_service("127.0.0.1:8080").is_err());
+        assert!(remove_service(&mut file, "127.0.0.1:8080").is_empty());
     }
 
     #[test]
@@ -1399,9 +1573,7 @@ forward = "@api"
             "comments are kept"
         );
 
-        let gone = Edit::RemoveService {
-            service: String::from("web"),
-        };
+        let gone = removal("web");
         let message = gone.apply(&main).map_err(saved_message).expect("saves");
         assert!(
             message.starts_with("Removed 1 service(s) from "),

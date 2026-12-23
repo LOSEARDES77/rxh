@@ -31,6 +31,8 @@ pub(crate) struct PoolCounters {
     response_seconds: f64,
     active: u64,
     healthy: u32,
+    /// Whether active health checks run, see `PoolStatus::checked`.
+    checked: bool,
     backends: u32,
 }
 
@@ -137,7 +139,10 @@ impl History {
 pub(crate) fn sample(registry: &Registry) -> Sample {
     let mut pools: BTreeMap<String, PoolCounters> = BTreeMap::new();
     for group in registry.groups() {
-        let mut counters = PoolCounters::default();
+        let mut counters = PoolCounters {
+            checked: group.pool.settings().health.is_some(),
+            ..PoolCounters::default()
+        };
         for upstream in group.pool.upstreams() {
             counters.requests += upstream.total_requests();
             counters.failures += upstream.total_failures();
@@ -233,7 +238,9 @@ mod tests {
                 config: Arc::new(config),
                 servers: Vec::new(),
                 provided: Arc::new([]),
+                acme: None,
             }),
+            started_with: Arc::new(Config::default()),
             control: mpsc::channel(1).0,
             saving: tokio::sync::Mutex::new(()),
             hashing: admin::hashing_permits(),

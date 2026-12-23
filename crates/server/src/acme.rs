@@ -29,7 +29,8 @@
 //! before the next one there, whichever generation asks: [`RETRY_INTERVAL`]
 //! after the first failure, twice as long after each next one, at most
 //! [`MAX_RETRY_INTERVAL`], until an order succeeds. The last failed order is
-//! stored, so a restart waits too. A CA that cannot be reached is tried again
+//! stored, so a restart waits too. An administrator who asks for a renewal
+//! ([`Manager::renew`]) does not wait: that is one order, not a loop. A CA that cannot be reached is tried again
 //! sooner, see [`UNREACHABLE_INTERVAL`], and nothing is stored for it.
 //! Rounds that stop before contacting the CA (port or storage problems)
 //! start no backoff. The generation that did not order a certificate picks it
@@ -436,6 +437,15 @@ impl Issuance {
         attempt.in_flight = true;
         attempt.error = None;
         Claim::Granted
+    }
+
+    /// Ends the wait after the last failed order of `name`. How many failed
+    /// stays, so the wait after another failure is not short again.
+    fn end_wait(&mut self, name: &str, now: Instant) {
+        let attempt = self.names.get_mut(name);
+        if let Some(failure) = attempt.and_then(|attempt| attempt.failed.as_mut()) {
+            failure.until = now;
+        }
     }
 
     fn finish(&mut self, name: &str, ca: &str, outcome: Outcome, now: Instant) {
@@ -870,6 +880,16 @@ impl ChallengePort {
     }
 }
 
+/// Why [`Manager::renew`] orders nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenewError {
+    /// No `tls = "auto"` server has the name.
+    UnknownName,
+
+    /// An order for the name is running already.
+    InFlight,
+}
+
 /// Obtains and renews the certificates of one configuration.
 #[derive(Clone)]
 pub(crate) struct Manager {
@@ -1042,14 +1062,7 @@ impl Manager {
             match claim {
                 Claim::Granted => {
                     backoff_logged.remove(&domain.name);
-                    due.push((
-                        domain.clone(),
-                        ClaimGuard {
-                            name: domain.name.clone(),
-                            ca: self.settings.ca.clone(),
-                            outcome: Outcome::Failed,
-                        },
-                    ));
+                    due.push((domain.clone(), self.guard(domain)));
                 }
                 Claim::InFlight => wait = wait.min(IN_FLIGHT_POLL),
                 Claim::BackingOff(left) => {
@@ -1069,24 +1082,72 @@ impl Manager {
             return wait;
         }
 
-        // Detached: a reload aborts this task, not the orders. The deadline
-        // frees the names and the challenge port even if the CA stalls. It
-        // allows for DNS-01 orders, which run one by one.
         let names: Vec<String> = due.iter().map(|(domain, _)| domain.name.clone()).collect();
-        let count = u32::try_from(due.len()).unwrap_or(u32::MAX);
-        let deadline = ACCOUNT_TIMEOUT + self.issue_timeout().saturating_mul(count);
-        let round = self.clone().issue_round(due);
-        let round = tokio::task::spawn(async move {
-            if tokio::time::timeout(deadline, round).await.is_err() {
-                eprintln!("ACME => Issuance stopped after {deadline:?}");
-            }
-        });
         // A round that panics leaves its names failed.
-        let _ = round.await;
+        let _ = self.start_round(due).await;
         let issuance = issuance();
         let now = Instant::now();
         let retries = names.iter().filter_map(|name| issuance.retry_in(name, now));
         retries.fold(wait, Duration::min)
+    }
+
+    /// The guard of a claim on `domain` that was granted.
+    fn guard(&self, domain: &Domain) -> ClaimGuard {
+        ClaimGuard {
+            name: domain.name.clone(),
+            ca: self.settings.ca.clone(),
+            outcome: Outcome::Failed,
+        }
+    }
+
+    /// Orders the certificate of `name` now, once, however long the current
+    /// one lasts and whatever the wait after a failed order. Returns as soon
+    /// as the order starts; `GET /acme` says how it ends.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is nothing to order, see [`RenewError`].
+    pub(crate) fn renew(&self, name: &str) -> Result<(), RenewError> {
+        let domain = self
+            .domains
+            .iter()
+            .find(|domain| domain.name.eq_ignore_ascii_case(name))
+            .ok_or(RenewError::UnknownName)?;
+        {
+            let mut issuance = issuance();
+            if issuance.in_flight(&domain.name) {
+                return Err(RenewError::InFlight);
+            }
+            let now = Instant::now();
+            issuance.end_wait(&domain.name, now);
+            let claim = issuance.claim(&domain.name, &self.settings.ca, now);
+            debug_assert_eq!(claim, Claim::Granted, "neither in flight nor waiting");
+        }
+        let guard = self.guard(domain);
+        if let Err(err) = self.storage.clear_failure(&domain.name) {
+            eprintln!(
+                "ACME => Deleting the last failed order of {} (failed.json): {err}",
+                domain.name
+            );
+        }
+        println!("ACME => Renewal of {} asked for", domain.name);
+        drop(self.start_round(vec![(domain.clone(), guard)]));
+        Ok(())
+    }
+
+    /// Runs [`Self::issue_round`] in a task of its own: a reload aborts the
+    /// one of [`Self::run`], not the orders. The deadline frees the names and
+    /// the challenge port even if the CA stalls. It allows for DNS-01 orders,
+    /// which run one by one.
+    fn start_round(&self, due: Vec<(Domain, ClaimGuard)>) -> JoinHandle<()> {
+        let count = u32::try_from(due.len()).unwrap_or(u32::MAX);
+        let deadline = ACCOUNT_TIMEOUT + self.issue_timeout().saturating_mul(count);
+        let round = self.clone().issue_round(due);
+        tokio::task::spawn(async move {
+            if tokio::time::timeout(deadline, round).await.is_err() {
+                eprintln!("ACME => Issuance stopped after {deadline:?}");
+            }
+        })
     }
 
     /// Issues a certificate for every domain of `due`.

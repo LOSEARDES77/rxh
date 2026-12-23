@@ -57,7 +57,7 @@ test("a_row_per_server_of_the_file_with_its_live_state", async () => {
     expect(web).toContain(text);
   }
   const served = row("files of /var/www");
-  for (const text of ["127.0.0.1:8443, 127.0.0.1:8444", "any", "off", "not running"]) {
+  for (const text of ["127.0.0.1:8443, 127.0.0.1:8444", "any", "no TLS", "not running"]) {
     expect(served).toContain(text);
   }
 });
@@ -297,7 +297,7 @@ test("a_fresh_install_says_what_a_host_is_and_opens_the_first", async () => {
   render(Hosts);
   const start = await screen.findByRole("button", { name: "Add your first host" });
   expect(screen.getByRole("heading", { name: "No host yet" }).closest("section")?.textContent).toContain("forwards to a backend");
-  // No empty table of ten columns, and no second button doing the same.
+  // No empty table of eight columns, and no second button doing the same.
   expect(screen.queryByRole("table")).toBeNull();
   expect(screen.queryByRole("button", { name: "New host" })).toBeNull();
   await fireEvent.click(start);
@@ -318,8 +318,17 @@ test("a_listener_of_no_file_has_its_address_under_listen", async () => {
   await screen.findByRole("button", { name: "Edit web" });
   const heads = screen.getAllByRole("columnheader").map((head) => head.textContent);
   const cells = [...(screen.getByText("docker-db").closest("tr")?.children ?? [])].map((cell) => cell.textContent?.trim());
-  expect(cells[heads.indexOf("Listen")]).toBe("127.0.0.1:9000");
+  expect(cells[heads.indexOf("Listen")]).toBe("127.0.0.1:9000 tcp");
   expect(cells[heads.indexOf("Groups")]).toBe("—");
+});
+
+test("protocol_and_tls_share_the_column_of_the_address", async () => {
+  serve({ status: STATUS, "config/files": files([WEB]) });
+  render(Hosts);
+  const row = (await screen.findByRole("button", { name: "Edit web" })).closest("tr");
+  expect(row?.querySelector('[data-label="Listen"]')?.textContent).toContain("http, automatic TLS");
+  // Ten columns did not fit in a window of 1280 pixels: Delete was out of view.
+  expect(screen.getAllByRole("columnheader")).toHaveLength(8);
 });
 
 test("on_a_phone_each_cell_carries_the_name_of_its_column", async () => {

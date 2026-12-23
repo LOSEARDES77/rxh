@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ApiError, api, explain, failureOf, loadWithToken, stopped } from "../lib/api";
+  import { ApiError, api, explain, failureOf, loadWithToken, stopped, withRestart } from "../lib/api";
   import EntityEditor from "../lib/EntityEditor.svelte";
   import type { Entity, Files, Schema } from "../lib/schema";
 
@@ -107,11 +107,11 @@
     refused = "";
     notice = "";
     try {
-      await api(`config/files/${index}`, {
+      const answer = await api(`config/files/${index}`, {
         method: "PUT",
         body: { text: drafts[index], revision: bases[index]?.revision ?? "" },
       });
-      notice = `${fileOf(index)?.path} saved and reloaded.`;
+      notice = withRestart(`${fileOf(index)?.path} saved and reloaded.`, answer);
       await load(index);
     } catch (err) {
       // The text stays as typed.
@@ -129,8 +129,7 @@
     refused = "";
     notice = "";
     try {
-      await api(path, { method: "POST" });
-      notice = done;
+      notice = withRestart(done, await api(path, { method: "POST" }));
       return true;
     } catch (err) {
       refused = message(err);
@@ -180,6 +179,11 @@
 
 {#if failure}
   <p class="failure" role="alert">{failure}</p>
+{/if}
+{#if files?.error}
+  <p class="failure" role="alert">
+    The configuration files do not load, so a reload or a restart fails until one is repaired here: {files.error}
+  </p>
 {/if}
 {#if refused}
   <p class="failure" role="alert">{refused}</p>
@@ -267,6 +271,12 @@
         {@const refusal = refusals[file.index]}
         <div class="file">
           <label for="file-{file.index}"><code>{file.path}</code></label>
+          {#if file.text === undefined}
+            <p class="muted">
+              This file is not valid TOML, so rxh cannot tell its secrets from the rest and does not show it.
+              Saving replaces all of it: write the whole file, secrets included.
+            </p>
+          {/if}
           <textarea id="file-{file.index}" rows="16" spellcheck="false" bind:value={drafts[file.index]}
           ></textarea>
           {#if !refusal && stale(file.index)}
@@ -301,6 +311,7 @@
               type="button"
               class="button primary"
               aria-label="Save and reload {file.path}"
+              disabled={file.text === undefined && !drafts[file.index]}
               onclick={() => saveFile(file.index)}
             >
               Save and reload

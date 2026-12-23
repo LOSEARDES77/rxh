@@ -4,6 +4,18 @@
 
 ### Added
 
+- `rxh cert renew NAME` and `POST /acme/{name}/renew` (administrators) order the
+  certificate of a `tls = "auto"` host now, once, whatever its expiry and the wait
+  after a failed order.
+- `rxh service rm` takes `--name`, `--host` and `--all`.
+- `/status` and `/pools` have `checked` per pool and `last_error` per backend;
+  `/stats/history` has `checked` per pool.
+- A configuration file that is not valid TOML can be repaired with
+  `PUT /config/files/{index}` and in the Settings tab. `GET /config/files` answers
+  administrators with `error` instead of `500`.
+- Saving or reloading a change of `[admin]` or `[cluster]` says that it needs a
+  restart (`restart` in the answers, a warning in the CLI, a note in the
+  dashboard).
 - `backup = true` on a backend: it only gets requests while no other backend of the
   pool can take them. Also `rxh upstream add --backup` and the label `rxh.backup`;
   `rxh adapt` translates it from nginx.
@@ -142,6 +154,16 @@
 
 ### Changed
 
+- **`rxh service rm ADDRESS` no longer removes several virtual hosts at once**: it
+  lists them and asks for `--name`, `--host` or `--all`. `remove_service` of
+  `POST /config/edit` does the same.
+- `rxh status` and the dashboard say `unchecked`, not healthy, for backends of a
+  pool without an active check, with the error of the last connection that failed.
+- `--from` of `rxh reverse-proxy` is optional, `127.0.0.1:8080` by default.
+- "daemon is not reachable" names the address and the configuration file it comes
+  from. `rxh stop` says how many connections it waits for and for how long.
+- `rxh user add`, `passwd` and `rm` confirm what they did.
+- The hosts table of the dashboard fits a window of 1280 pixels.
 - A connection a backend refuses goes to each other backend once by default, for
   every method. `retries = 0` turns it off.
 - `try_interval` is only waited before a backend is repeated.
@@ -273,6 +295,13 @@
 
 ### Fixed
 
+- The number columns of `rxh status` line up with their headers.
+- An unknown key gets the closest valid one instead of the whole list, and a
+  top-level key after a table is told to go before the first table.
+- `rxh upstream add` and `rm` after the same command with `--no-save` no longer
+  fail with `409` or `404`.
+- A body too large for the configuration routes is `413`, not `400`; `?address=` of
+  `DELETE /pools/{name}/upstreams` is percent-decoded.
 - Idempotent requests without an answer within `response_header_timeout` use their
   `retries`.
 - A self-signed certificate marked as a CA works in `tls.ca`.

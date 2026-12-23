@@ -755,7 +755,8 @@ async fn a_broken_file_is_reported_without_its_text() {
     fs::write(&proxy.config_path, &broken).expect("break the file");
 
     let (status, json) = get(proxy.admin, "/config/files").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json:#}");
+    // Listed, for an administrator to repair it.
+    assert_eq!(status, StatusCode::OK, "{json:#}");
     let error = json["error"].as_str().expect("error");
     assert!(error.contains("rxh.toml"), "{error}");
     assert!(error.contains("line "), "{error}");
@@ -763,12 +764,16 @@ async fn a_broken_file_is_reported_without_its_text() {
 
     let pool = json!({ "value": { "backends": [old.to_string()] }, "revision": revision });
     let file = json!({ "text": "", "revision": revision });
-    for (uri, body) in [
-        ("/config/entities/upstream/api", &pool),
-        ("/config/files/0", &file),
+    for (uri, body, refused) in [
+        (
+            "/config/entities/upstream/api",
+            &pool,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        ("/config/files/0", &file, StatusCode::CONFLICT),
     ] {
         let (status, json) = proxy.put(uri, body).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {json:#}");
+        assert_eq!(status, refused, "{uri}: {json:#}");
         assert!(!json.to_string().contains(SECRET), "{uri}: {json:#}");
         assert_eq!(proxy.text(), broken, "{uri}");
     }
@@ -794,9 +799,10 @@ async fn an_included_file_that_does_not_parse_is_named() {
     .expect("break the include");
 
     let (status, json) = get(proxy.admin, "/config/files").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json:#}");
+    assert_eq!(status, StatusCode::OK, "{json:#}");
     let error = json["error"].as_str().expect("error");
     assert!(error.contains("conf.d/api.toml"), "{error}");
+    assert_eq!(json["files"][1]["text"], Value::Null, "{json:#}");
     assert!(!error.contains("secret-on-the-broken-line"), "{error}");
 }
 
@@ -1205,4 +1211,124 @@ async fn a_save_goes_where_the_link_points_now() {
     assert_eq!(status, StatusCode::OK, "{json}");
     let saved = fs::read_to_string(dir.join("conf.d/shared.toml")).expect("read");
     assert!(saved.contains("127.0.0.1:2"), "{saved}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_body_too_large_is_413() {
+    let proxy = Proxy::start(|admin, _| format!("[admin]\nlisten = \"{admin}\"\n"), None).await;
+    let body = json!({ "text": "#".repeat(4 * 1024 * 1024 + 1), "revision": "" });
+    for (method, uri) in [
+        (Method::PUT, "/config/files/0"),
+        (Method::PUT, "/config/entities/section/admin"),
+        (Method::POST, "/config/entities/upstream"),
+        (Method::POST, "/config/edit"),
+    ] {
+        let (status, json) = send(proxy.admin, method, uri, &body.to_string()).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}: {json}");
+        assert_eq!(json["error"], "the body is larger than 4194304 bytes");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_needs_a_restart_says_so() {
+    let backend = util::backend("one").await;
+    let proxy = Proxy::with_pool(backend).await;
+    let before = proxy.text();
+    let put = async |text: &str| {
+        let body = json!({ "text": text, "revision": proxy.revision(0).await });
+        proxy.put("/config/files/0", &body).await
+    };
+
+    let (status, json) = put(&format!("# note\n{before}")).await;
+    assert_eq!((status, json), (StatusCode::OK, json!({ "saved": true })));
+
+    let with_token = before.replacen("[admin]\n", &format!("[admin]\ntoken = \"{TOKEN}\"\n"), 1);
+    let restart = "[admin] changes take effect after a restart";
+    let (status, json) = put(&with_token).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json, json!({ "saved": true, "restart": restart }));
+    // The token is not asked for yet, and every later reload repeats it.
+    let (status, json) = send(proxy.admin, Method::POST, "/reload", "").await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json, json!({ "reloaded": true, "restart": restart }));
+
+    let (status, json) = put(&before).await;
+    assert_eq!((status, json), (StatusCode::OK, json!({ "saved": true })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_file_is_listed_without_its_text_and_repaired() {
+    let backend = util::backend("one").await;
+    let proxy = Proxy::with_pool(backend).await;
+    let secret = "s3cret-token-of-the-pool";
+    let good = proxy.text().replacen(
+        "[upstream.api]\n",
+        &format!("[upstream.api]\npolicy = \"cookie\"\nsecret = \"{secret}\"\n"),
+        1,
+    );
+    let broken = format!("{good}[[server\n");
+    fs::write(&proxy.config_path, &broken).expect("write");
+
+    let files = proxy.files().await;
+    assert!(!files.to_string().contains(secret), "{files:#}");
+    let file = &files["files"][0];
+    assert_eq!(file["text"], Value::Null, "{files:#}");
+    assert_eq!(file["revision"], sha256_hex(broken.as_bytes()));
+    let reason = files["error"].as_str().expect("why it does not load");
+    assert!(reason.contains("TOML parse error at line"), "{reason}");
+
+    let put = async |text: &str, revision: &str| {
+        let body = json!({ "text": text, "revision": revision });
+        proxy.put("/config/files/0", &body).await
+    };
+    let revision = sha256_hex(broken.as_bytes());
+    // A mask stands for nothing here, and must not be saved.
+    let (status, json) = put(&good.replace(secret, "***"), &revision).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let error = json["error"].as_str().expect("error");
+    assert!(
+        error.contains("upstream.api.secret") && error.contains("type them again"),
+        "{error}"
+    );
+    // Still validated, and still over the revision that was read.
+    let (status, json) = put("[[server]]\nforwrd = 1\n", &revision).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let (status, json) = put(&good, "0").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json}");
+    assert_eq!(proxy.text(), broken, "nothing was written");
+
+    let (status, json) = put(&good, &revision).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(proxy.text(), good);
+    assert_eq!(proxy.files().await["error"], Value::Null);
+    proxy.serves("one").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_included_file_is_repaired_and_the_others_shown() {
+    let proxy = Proxy::start(
+        |admin, _| format!("include = [\"conf.d/*.toml\"]\n[admin]\nlisten = \"{admin}\"\n"),
+        Some("[upstream.api]\nbackends = [\"127.0.0.1:9\"]\n"),
+    )
+    .await;
+    // Valid TOML with a key that is not: the text is shown, masked.
+    let wrong = "[upstream.api]\nbackendz = []\nsecret = \"s3cret-of-the-pool\"\n";
+    fs::write(proxy.included_path(), wrong).expect("write");
+    let files = proxy.files().await;
+    assert!(
+        files["error"].as_str().expect("error").contains("backendz"),
+        "{files:#}"
+    );
+    assert_eq!(files["files"][0]["text"], proxy.text());
+    let shown = files["files"][1]["text"].as_str().expect("text");
+    assert_eq!(shown, wrong.replace("s3cret-of-the-pool", "***"));
+
+    let body = json!({
+        "text": shown.replace("backendz = []", "backends = [\"127.0.0.1:9\"]"),
+        "revision": files["files"][1]["revision"],
+    });
+    let (status, json) = proxy.put("/config/files/1", &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let saved = fs::read_to_string(proxy.included_path()).expect("read");
+    assert!(saved.contains("secret = \"s3cret-of-the-pool\""), "{saved}");
 }

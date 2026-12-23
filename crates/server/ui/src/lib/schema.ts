@@ -42,6 +42,8 @@ export type Entity = {
  */
 export type Files = {
   editable: boolean;
+  /** Why the files do not load. Only the Settings tab, which can repair them, goes on. */
+  error?: string;
   files: { index: number; path?: string; revision: string; text?: string }[];
   entities: Entity[];
 };

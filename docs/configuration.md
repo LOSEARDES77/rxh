@@ -137,6 +137,13 @@ include = ["conf.d/*.toml", "extra.toml"]
   defines the pool or service. `rxh pool add` and `rxh service add` write to
   the main file, or to `--file PATH` (relative to the main file directory),
   which is created if missing and added to `include` if not already covered.
+- `rxh upstream add|rm` succeeds when the running daemon already has the
+  change, for example after the same command with `--no-save`: the file is
+  saved, and what the daemon misses of a port range is applied.
+- `rxh service rm SERVICE` takes a name or a listen address. When several
+  servers match, as virtual hosts of one address do, it lists them and
+  removes nothing: pick one with `--name NAME` or `--host NAME`, or remove
+  every one with `--all`.
 - `rxh config show [--json]` prints the effective merged configuration, from
   the running daemon when reachable, else from the files. Either way
   `[admin] token`, the `client_secret` of `[admin.oidc]` and the DNS
@@ -236,8 +243,9 @@ forward = "@api"
 unless told `--no-browse`. Names that start with a dot (`.env`, `.git`) answer
 `404` and are not listed, except `.well-known`; `--dotfiles` serves them.
 `--hide '*.key'` hides more, see [File server](#file-server).
-`rxh reverse-proxy --from ADDR --to BACKEND... [--policy P] [--protocol http|tcp|udp]
-[--host NAME]` proxies in the foreground. Both disable the admin API, and
+`rxh reverse-proxy [--from ADDR] --to BACKEND... [--policy P] [--protocol http|tcp|udp]
+[--host NAME]` proxies in the foreground (default
+`127.0.0.1:8080` too). Both disable the admin API, and
 reload requests answer "no configuration file to reload".
 
 ## Shell completions and man pages
@@ -501,6 +509,10 @@ so no connection is refused and nothing waiting in a backlog is lost.
 - `rxh stop` uses the same PID file when the configuration file has an error
   and so cannot tell where the admin API is. The other commands need the
   address then: `--admin`, and `--admin-token` if it has a token.
+- `rxh stop` says how many open connections it waits for, and for how long:
+  without `grace_period` there is no limit.
+- A command that finds no daemon says the address it tried and the file it
+  comes from, or that the file does not exist and the default was used.
 - A daemon started with `rxh start` keeps its log file, and its PID file
   names the new process once the old one has exited.
 - Refused while rxh runs as PID 1, as in a container without an init
@@ -1836,8 +1848,8 @@ hover):
 | Tab | Shows | Changes |
 |---|---|---|
 | Overview | Requests per second, share of `5xx`, latency p95, requests in flight and healthy backends; a chart of requests per second by status class and one of latency p50, p95 and p99, over 5 minutes, 15 minutes or 1 hour; one row per pool and per server with a trend; the certificates that expire within 30 days. | Nothing. |
-| Hosts | Every `[[server]]` of the files: name, host names, listen addresses, protocol, target, TLS, state of its listeners and the file it is in. A server with several `listen` addresses is one row. | New host, Edit, Delete. |
-| Pools | Every pool with its backends: health, state, weight, requests in flight, total requests, failures. | New pool, Edit (backends are part of the pool form), and Ready, Drain, Maintenance on each backend. |
+| Hosts | Every `[[server]]` of the files: name, host names, listen addresses, protocol and TLS, target, state of its listeners and the file it is in. A server with several `listen` addresses is one row. | New host, Edit, Delete. |
+| Pools | Every pool with its backends: health (`unchecked` when the pool has no active check) with the error of the last connection that failed, state, weight, requests in flight, total requests, failures. | New pool, Edit (backends are part of the pool form), and Ready, Drain, Maintenance on each backend. |
 | Certificates | The certificates served, soonest expiry first, with listener, source, issuer and OCSP staple, and the state and last error of every ACME name. | "Reload certificates" (`POST /certificates/reload`), and the `[acme]` form. |
 | Settings | The other sections (`top` level keys, `[admin]`, `[log]`, `[tracing]`, `[docker]`, `[consul]`, `[etcd]`, `[nomad]`, `[kubernetes]`), set or not, and every configuration file as text. | A form per section ("Set up" for one that is not in the file), "Save and reload" of a file edited as text, and the daemon controls: Reload, Upgrade, Stop. |
 | Users | The users of `[admin] users` with their roles, and the roles with their grants; `admin` is built in. | New user, the roles of a user (ticked, then Save), Set password, Remove; New role, Edit (a row per grant: group or host, its name chosen from the groups and host names of the servers or typed, View, Modify, Create, Delete) and Remove. |
@@ -1964,7 +1976,8 @@ first. A sample has `time` (unix seconds), `servers` (per server: `status`,
 the responses by class `1xx` to `5xx`; `duration_count`, `duration_sum`,
 `duration_buckets`; `connections` of layer 4) and `pools` (per pool:
 `requests`, `failures`, `responses`, `server_errors`, `response_seconds`,
-and the gauges `active`, `healthy`, `backends`). Counters are cumulative:
+the gauges `active`, `healthy`, `backends`, and `checked`, false when the
+pool has no active health check). Counters are cumulative:
 the page draws the difference between two samples. With `?since=<unix
 seconds>` only the samples with a later `time` are sent (`interval_seconds`
 and `buckets` are always there); a `since` that is not a whole number is
@@ -2010,11 +2023,16 @@ the token like every other route, and answer `{"error": "..."}` on failure.
 | `GET` | `/schema` | | `200`: the JSON schema `rxh schema` prints | |
 | `POST` | `/config/edit[?reload=true]` | `{"op": ...}`, a change of `rxh pool`, `rxh service` or `rxh upstream` (below) | `200` `{"message", "reloaded"}`: what was written where | `400` unknown operation or field, pool or service not found, not valid; `409` no configuration file. Writes the files; with `reload=true` it reloads too, and puts the files back if the reload is refused (`400`). Without it the CLI changes the running pool itself. For administrators |
 | `GET` | `/stats/history[?since=...]` | | `200`, see [Statistics history](#statistics-history) | `400` `since` is not a number |
-| `GET` | `/config/files` | | `200`: `editable`, `files`, `entities` | `500` a file cannot be read or parsed (the answer gives the file, line and column, not its text) |
-| `PUT` | `/config/files/{index}` | `{"text", "revision"}` | `200` `{"saved": true}` | `400` not valid TOML, not a valid configuration, reload refused; `404` no such file; `409` |
+| `GET` | `/config/files` | | `200`: `editable`, `files`, `entities`, and `error` when the files on disk are not a valid configuration (see below) | `500` a file cannot be read |
+| `PUT` | `/config/files/{index}` | `{"text", "revision"}` | `200` `{"saved": true}`, and `restart` when part of it waits for one | `400` not valid TOML, not a valid configuration, reload refused; `404` no such file; `409`; `413` |
 | `POST` | `/config/entities/{kind}` | `{"value"}` or `{"toml"}`, `"key"` (name of a pool or section), `"file"` (index, default 0) | `201` `{"key": "..."}` | `400` both or neither of `value` and `toml`, name missing or taken, not valid; `404` unknown kind or file; `409` |
 | `PUT` | `/config/entities/{kind}/{key}` | `{"value"}` or `{"toml"}`, and `"revision"` | `200` `{"saved": true}` | `400` as above, or `revision` missing; `404` unknown kind, or `key` in no file; `409` |
 | `DELETE` | `/config/entities/{kind}/{key}?revision=...` | | `200` `{"saved": true}` | `400` `revision` missing, or the configuration is not valid without it; `404`; `409` |
+
+The API also answers `GET /status` and `GET /pools`, whose pools have
+`checked` (false without an active health check: `healthy` then stays true
+until something says otherwise) and whose backends have `last_error` while
+the last connection to them failed.
 
 `409` is answered when `revision` is not the one of the file on disk ("the
 file changed, read it again"), and by every write route when the daemon runs
@@ -2027,7 +2045,8 @@ runs on the file it is pointed at: `add_backend` (`pool`, `address`,
 with `policy`, `backends` and the options of `rxh pool add`, `file`),
 `remove_pool` (`name`), `add_service` (`spec` with `listen`, `protocol`,
 `to`, `serve`, `name`, `uri`, `host`, and `file`), `remove_service`
-(`service`, a name or a listen address). `file` is the `--file` of the
+(`service`, a name or a listen address, `name` and `host` to pick one of
+several, `all` to remove every one). `file` is the `--file` of the
 command, relative to the directory of the main file.
 
 ```sh
@@ -2072,6 +2091,16 @@ jq -n --rawfile text new.toml --arg revision "$rev" '{text: $text, revision: $re
   the header. `editable` is `false`, with no file, when the daemon has no
   configuration file. Every write changes the revision: read it again
   before the next one.
+- When the files on disk do not load, an administrator gets `error`, which
+  says why, and a file that is not valid TOML has no `text`: its secrets
+  cannot be told from the rest to mask them. `PUT /config/files/{index}`
+  repairs it with a whole new text, validated like any other; a `***` in it
+  is refused, as there is nothing to restore it from. Two files broken at
+  once are repaired on the machine. Other users get `500`.
+- Changes of `[admin]` and `[cluster]` need a restart. The answer of a write
+  route, of `POST /config/edit?reload=true` and of `POST /reload` then has
+  `restart`, a sentence that says so, for administrators; the commands and
+  the dashboard show it.
 - `kind` is `server`, `upstream` or `section`. The `key` of a pool is its
   name; of a section `top` (the keys outside any table), `admin`, `log`,
   `tracing`, `acme`, `docker`, `consul`, `etcd`, `nomad` or `kubernetes`;
@@ -2559,9 +2588,11 @@ forward = "@app"
   across reloads and restarts (logged once); a certificate obtained starts
   again from an hour; changing `ca` or fixing a local
   problem (blocked or busy `http_port`, storage that cannot be written) and
-  reloading retries at once. To order again before the wait is over, delete
-  `failed.json` of the name in the [storage](#certificate-storage) and
-  restart. A CA that cannot be reached is tried again after 30 seconds, then
+  reloading retries at once. To order again before the wait is over, or to
+  replace a certificate that is not due, run `rxh cert renew NAME` (`POST
+  /acme/NAME/renew`, administrators): one order, now. CAs limit the orders
+  and the failures of a name, so it is never repeated by itself, and after
+  another failure the wait goes on growing. A CA that cannot be reached is tried again after 30 seconds, then
   twice as long each time, up to 10 minutes, and at once after a restart. An
   order that is running when the configuration reloads finishes, and the new
   configuration picks the certificate up from the storage within 10 seconds.
@@ -3863,6 +3894,9 @@ or not, and fails listing the pairs that did not load, for a deploy hook:
 ```sh
 certbot renew --deploy-hook "rxh cert reload"
 ```
+
+`rxh cert renew NAME` orders the certificate of a `tls = "auto"` host now,
+prints the outcome and fails when the order does.
 
 `rxh cert list` (`GET /certificates`) shows what each TLS listener serves,
 soonest expiry first, `tls = "auto"` certificates included:
