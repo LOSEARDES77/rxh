@@ -4,7 +4,7 @@ name: Audit
 # checks also run every day on the default branch.
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
   schedule:
     - cron: "17 5 * * *"

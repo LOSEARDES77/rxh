@@ -318,7 +318,16 @@ mod linux {
 mod other {
     use std::io;
 
+    /// Nothing to give back here. `Drop` so that callers may drop it early, as
+    /// they must on Linux.
     pub(crate) struct Lease;
+
+    impl Drop for Lease {
+        fn drop(&mut self) {}
+    }
+
+    /// Waits until the new process has taken over.
+    type Wait = fn() -> Result<(), String>;
 
     pub(crate) fn lease<T>(_: &T) -> io::Result<Lease> {
         Ok(Lease)
@@ -338,7 +347,7 @@ mod other {
 
     pub(crate) fn ready() {}
 
-    pub(crate) fn spawn() -> io::Result<(u32, fn() -> Result<(), String>)> {
+    pub(crate) fn spawn() -> io::Result<(u32, Wait)> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "hot binary upgrades are only supported on Linux",

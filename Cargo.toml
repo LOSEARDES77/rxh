@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0-rc.1"
 edition = "2024"
 license = "MIT"
 authors = ["Antonio Sarosi", "LOSEARDES77"]
@@ -11,8 +11,8 @@ repository = "https://github.com/LOSEARDES77/rxh"
 rust-version = "1.100"
 
 [workspace.dependencies]
-rxh-core = { path = "crates/core", version = "0.3.0" }
-rxh-server = { path = "crates/server", version = "0.3.0" }
+rxh-core = { path = "crates/core", version = "0.4.0-rc.1" }
+rxh-server = { path = "crates/server", version = "0.4.0-rc.1" }
 
 async-compression = { version = "0.4.52", features = ["tokio", "gzip", "zstd", "brotli"] }
 base64 = "0.22.1"

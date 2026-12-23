@@ -19,6 +19,8 @@ balancing, named pools and live pool management on top. See
 [PARITY.md](PARITY.md) for the feature by feature comparison, and
 [`rxh-bench`](crates/bench/README.md) to measure both side by side.
 
+![The dashboard: requests per second, latency and health of every pool](docs/images/dashboard.png)
+
 ```console
 $ rxh service add --listen 0.0.0.0:80 --to @web --name web
 Added service to /etc/rxh/rxh.toml

@@ -4,7 +4,9 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full};
@@ -2023,6 +2025,7 @@ async fn podman_containers_are_routed_through_their_published_ports() {
 }
 
 /// One Swarm task of the service `s1`, running or not, at `ip`.
+#[cfg(target_os = "linux")]
 fn swarm_task(id: &str, slot: u64, state: &str, ip: &str) -> serde_json::Value {
     serde_json::json!({
         "ID": id,
