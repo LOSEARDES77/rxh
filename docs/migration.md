@@ -71,6 +71,29 @@ Use `path = "/admin*"` there if the backend answers on those paths.
 `uri = "/."`, once a prefix of every hidden file, matches nothing:
 `rxh validate` reports it, and `path = "/.*"` replaces it.
 
+## Changed defaults
+
+| Setting | Before | Now | To keep the old behavior |
+|---|---|---|---|
+| Files whose name starts with a dot, in `serve` and `rxh file-server` | served and listed | `404`, not listed, except `.well-known` | `serve = { root = "...", dotfiles = true }`, `rxh file-server --dotfiles` |
+| Directories without an index file, in `serve` (string and table) | listed | `404` | `serve = { root = "...", browse = true }` |
+
+`rxh file-server` still lists directories. `rxh validate` cannot tell which
+sites relied on the old defaults, so check every `serve` before the upgrade:
+
+```toml
+# Before
+serve = "/srv/downloads"
+
+# After, for a directory people browse
+serve = { root = "/srv/downloads", browse = true }
+```
+
+`response.headers` now also apply to files, redirects and the errors rxh
+answers: look for rules on `serve` and `redirect` routes, which did nothing
+until now. The configurations `rxh adapt` writes set `dotfiles` and `browse`
+to what the original server does.
+
 ## Deprecated keys and values
 
 | Deprecated | Where | Use instead | Since |

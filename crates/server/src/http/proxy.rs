@@ -16,7 +16,7 @@ use hyper::StatusCode;
 use hyper::Uri;
 use hyper::Version;
 use hyper::body::Incoming;
-use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::http::request::Parts;
 use hyper::http::uri::PathAndQuery;
 use hyper::upgrade::OnUpgrade;
@@ -29,12 +29,12 @@ use tokio::sync::watch;
 
 use crate::http::body::BodyError;
 use crate::http::body::{self, Body, Guarded, Pace, Paced, Upload};
-use crate::http::cache::{self, Cache, Lookup};
+use crate::http::cache::{self, Found, Lookup};
 use crate::http::expect::{self, Expectation};
 use crate::http::grpc_web;
 use crate::http::headers::{self, Forwarding};
 use crate::http::mirror::{self, Mirror};
-use crate::http::response::{self, BoxResponse};
+use crate::http::response::{self, BoxResponse, Generated};
 use crate::http::service::{Route, Service, Site, UpstreamAddress, UpstreamLatency};
 use crate::http::transport::{self, Connection, Permit, SendError};
 use crate::proxy_protocol;
@@ -53,7 +53,7 @@ pub(crate) async fn forward(
     route: &Route,
     group: &Group,
     connection: &Service,
-    values: Option<HeaderValues>,
+    values: Option<&HeaderValues>,
 ) -> BoxResponse {
     let site = &route.site;
     let (client_ip, trusted) = headers::client_ip(
@@ -69,7 +69,7 @@ pub(crate) async fn forward(
     // only tunnels what comes after the head: refused rather than sent with
     // a length its bytes would not match.
     if upgrade && !hyper::body::Body::is_end_stream(request.body()) {
-        return response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST");
+        return response::bad_request();
     }
 
     let cache_key = route
@@ -131,14 +131,14 @@ pub(crate) async fn forward(
         &forwarding,
         &route.request_rules,
     );
-    if let Some(values) = &values {
+    if let Some(values) = values {
         route
             .request_rules
             .apply_per_request(&mut parts.headers, values);
     }
     // Not stored with a cached response: they are of one request.
     let finish = |response: &mut BoxResponse| {
-        if let Some(values) = &values {
+        if let Some(values) = values {
             route
                 .response_rules
                 .apply_per_request(response.headers_mut(), values);
@@ -157,11 +157,17 @@ pub(crate) async fn forward(
         headers: parts.headers.clone(),
         authenticated,
     });
-    if let (Some(cache), Some(lookup)) = (&route.cache, &lookup)
-        && let Some(mut cached) = cache.get(lookup)
-    {
-        finish(&mut cached);
-        return cached;
+    // Dropped with this future when the client leaves: another takes over.
+    let mut leader = None;
+    if let (Some(cache), Some(lookup)) = (&route.cache, &lookup) {
+        match cache.find(lookup).await {
+            Found::Hit(mut cached) => {
+                note_cache(&mut cached, route, "rxh; hit");
+                finish(&mut cached);
+                return cached;
+            }
+            Found::Miss(found) => leader = found,
+        }
     }
 
     let settings = group.pool.settings();
@@ -529,6 +535,18 @@ pub(crate) async fn forward(
     if let (Some(handler), Some((request, host))) = (handler, &handled)
         && let Some(mut replaced) = handler.apply(request, host, &mut upstream_response).await
     {
+        if let Some(leader) = leader.take() {
+            leader.give_up(/* is_lasting= */ false);
+        }
+        // Those marked get the rules with the other errors.
+        if replaced.extensions().get::<Generated>().is_none() {
+            headers::finish_generated(
+                &mut replaced,
+                &route.response,
+                &route.response_rules,
+                values,
+            );
+        }
         // The upstream response is dropped unread.
         note_upstream(
             &mut replaced,
@@ -566,6 +584,15 @@ pub(crate) async fn forward(
     {
         client_response = client_response.map(|body| body::Batched::new(body, interval).boxed());
     }
+    // Without either, HTTP/1 ends a body by closing the connection, which is
+    // also what a backend that dies does.
+    let is_delimited = client_response.version() == Version::HTTP_2
+        || client_response
+            .headers()
+            .contains_key(header::CONTENT_LENGTH)
+        || client_response
+            .headers()
+            .contains_key(header::TRANSFER_ENCODING);
     headers::prepare_response(
         &mut client_response,
         &route.response,
@@ -575,7 +602,16 @@ pub(crate) async fn forward(
     );
 
     if let (Some(cache), Some(lookup)) = (&route.cache, lookup) {
-        client_response = store(cache, lookup, client_response).await;
+        let is_refused = lookup.is_refused();
+        let (recorded, is_stored) = cache.record(lookup, client_response, is_delimited, leader);
+        client_response = recorded;
+        let status = match (is_refused, is_stored) {
+            (true, true) => "rxh; fwd=request; stored",
+            (true, false) => "rxh; fwd=request",
+            (false, true) => "rxh; fwd=miss; stored",
+            (false, false) => "rxh; fwd=miss",
+        };
+        note_cache(&mut client_response, route, status);
     }
     finish(&mut client_response);
 
@@ -773,7 +809,7 @@ fn unreadable_body(
         "{} => reading the request body failed: {err}",
         site.log_name
     );
-    response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST")
+    response::bad_request()
 }
 
 /// Whether the route sets `Host` itself, which then reaches HTTPS backends.
@@ -850,28 +886,13 @@ fn batches(headers: &HeaderMap) -> bool {
     headers.contains_key(header::CONTENT_LENGTH) && !event_stream
 }
 
-/// Buffers and caches the response when it is small and storable.
-async fn store(cache: &Cache, request: Lookup, response: BoxResponse) -> BoxResponse {
-    let (parts, body) = response.into_parts();
-
-    let declared_len = parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    let fits = declared_len.is_some_and(|len| len <= cache.max_body_bytes());
-
-    let Some(lifetime) = cache.lifetime(&request, &parts).filter(|_| fits) else {
-        return Response::from_parts(parts, body);
-    };
-
-    match Limited::new(body, cache.max_body_bytes()).collect().await {
-        Ok(collected) => {
-            let bytes: Bytes = collected.to_bytes();
-            cache.put(request, &parts, bytes.clone(), lifetime);
-            Response::from_parts(parts, body::full(bytes))
-        }
-        Err(_) => response::bad_gateway(),
+/// Tells the client in `Cache-Status` (RFC 9211) what the cache did, after
+/// what the caches behind it say, unless the route removes the header.
+fn note_cache(response: &mut BoxResponse, route: &Route, status: &'static str) {
+    const CACHE_STATUS: HeaderName = HeaderName::from_static("cache-status");
+    if !route.response_rules.removes(&CACHE_STATUS) {
+        let headers = response.headers_mut();
+        headers.append(CACHE_STATUS, HeaderValue::from_static(status));
     }
 }
 

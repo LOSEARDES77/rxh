@@ -90,7 +90,7 @@ impl BasicAuth {
 
     /// `401 Unauthorized` asking for credentials.
     pub(crate) fn challenge(&self) -> BoxResponse {
-        let mut response = response::plain(StatusCode::UNAUTHORIZED, "HTTP 401 UNAUTHORIZED");
+        let mut response = response::plain(StatusCode::UNAUTHORIZED, "HTTP 401 UNAUTHORIZED\n");
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, self.challenge.clone());

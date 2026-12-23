@@ -209,6 +209,7 @@ pub(crate) const DENIED: &[&str] = &[
     // Memory and connections of the daemon.
     "cache.max_body_bytes",
     "cache.max_entries",
+    "cache.max_total_bytes",
     "forward.keepalive",
     "forward.keepalive_idle_conns_per_host",
     "forward.http2_conns_per_host",

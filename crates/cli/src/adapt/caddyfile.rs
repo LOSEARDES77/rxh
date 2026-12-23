@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::rc::Rc;
 
+use rxh_core::matcher::PathPattern;
 use rxh_core::template::HeaderTemplate;
 use toml_edit::{Array, InlineTable, Item, Table, Value};
 
@@ -272,6 +273,15 @@ impl Route {
     }
 }
 
+/// A `try_files`, which rewrites the path of the requests of `matcher`.
+#[derive(Clone)]
+struct TryFiles {
+    files: Vec<String>,
+    /// As text, to tell whether a route gets all of those requests.
+    matcher: String,
+    line: usize,
+}
+
 /// Settings a block passes down to the blocks inside it.
 #[derive(Clone, Default)]
 struct Context {
@@ -284,6 +294,7 @@ struct Context {
     request: Headers,
     response: Headers,
     guards: Vec<Guard>,
+    try_files: Option<TryFiles>,
     /// A directive left out changes the path later matchers see.
     is_rewritten: bool,
     /// Base of the names of the pools made for this site.
@@ -826,7 +837,10 @@ impl Adapter<'_> {
                         "reverse_proxy" => self
                             .reverse_proxy(step, &context)
                             .map(|route| (route, Action::Forward)),
-                        _ => Some((self.file_server(step, &context), Action::Serve)),
+                        _ => {
+                            let table = self.file_server(step, &scope, &context);
+                            Some((table, Action::Serve))
+                        }
                     };
                     match action {
                         Some((route, action)) => {
@@ -907,6 +921,18 @@ impl Adapter<'_> {
                         return (routes, is_answered);
                     }
                 }
+                "try_files"
+                    if is_whole
+                        && directive.block.is_none()
+                        && let Some(files) = try_files(step.args)
+                        && !rest.iter().any(|step| self.guards_any(step, &files)) =>
+                {
+                    context.try_files = Some(TryFiles {
+                        files,
+                        matcher: scope.to_string(),
+                        line,
+                    });
+                }
                 name => {
                     let message = format!("directive {name}");
                     if !self.protects(directive) {
@@ -954,6 +980,35 @@ impl Adapter<'_> {
         }
     }
 
+    /// Whether a directive after `try_files` may restrict access to one of
+    /// `files`: it does for every request that ends up there, which rxh
+    /// checks under its own path.
+    fn guards_any(&self, step: &Step, files: &[String]) -> bool {
+        if !self.protects(step.directive) {
+            return false;
+        }
+        let is_block = ["handle", "route", "import"].contains(&ordered_name(&step.directive.name));
+        let Some(matcher) = step.matcher.as_ref().filter(|_| !is_block) else {
+            return true;
+        };
+        if matcher.table.contains_key("regexp") {
+            return true;
+        }
+        let Some(paths) = matcher.table.get("path") else {
+            return false;
+        };
+        guard::texts(paths).iter().any(|pattern| {
+            // Caddy ignores the case.
+            let pattern = PathPattern::new(&pattern.to_lowercase());
+            files.iter().any(|file| match file.strip_prefix("{path}") {
+                Some(suffix) => !["", "/"].contains(&suffix),
+                None => pattern
+                    .as_ref()
+                    .is_ok_and(|pattern| pattern.matches(&file.to_lowercase())),
+            })
+        })
+    }
+
     /// Reports what a refused request gets in Caddy, if not a plain `403`.
     fn refusal(&mut self, directive: &Directive) {
         let args: &[String] = match directive.args.split_first() {
@@ -992,6 +1047,16 @@ impl Adapter<'_> {
             }
             variants = vec![(scope.clone(), Vec::new())];
         }
+        // Another action, or a route for some of the requests only, sees the
+        // new path in Caddy.
+        if let Some(try_files) = &context.try_files
+            && !action
+                .get("serve")
+                .and_then(Item::as_inline_table)
+                .is_some_and(|serve| serve.contains_key("try_files"))
+        {
+            self.out.warn(try_files.line, "directive try_files");
+        }
         // Paths such as `/static.html` in a `handle_path /static*`.
         let is_split: bool = context
             .strip
@@ -1020,7 +1085,7 @@ impl Adapter<'_> {
             for guard in guards {
                 table.insert(guard.key, toml_edit::value(guard.value.clone()));
             }
-            let table: Table = self.finish(table, context, kind, line);
+            let table: Table = finish(table, context, kind);
             routes.push(Route {
                 table,
                 dead_end: None,
@@ -1394,26 +1459,6 @@ impl Adapter<'_> {
         }
     }
 
-    /// Settings of the block that apply to every route.
-    fn finish(
-        &mut self,
-        mut route: Table,
-        context: &Context,
-        action: Action,
-        line: usize,
-    ) -> Table {
-        if action != Action::Redirect && !context.encode.is_empty() {
-            route.insert("encode", toml_edit::value(output::strings(&context.encode)));
-        }
-        if action != Action::Forward && !context.response.is_empty() {
-            self.out.warn(
-                line,
-                "header on files and redirects (rxh sets response headers on proxied responses only)",
-            );
-        }
-        route
-    }
-
     fn redirect(&mut self, step: &Step) -> Option<Table> {
         let directive: &Directive = step.directive;
         let (to, code): (&String, Option<&str>) = match step.args {
@@ -1450,7 +1495,7 @@ impl Adapter<'_> {
         Some(route)
     }
 
-    fn file_server(&mut self, step: &Step, context: &Context) -> Table {
+    fn file_server(&mut self, step: &Step, scope: &Table, context: &Context) -> Table {
         let directive: &Directive = step.directive;
         let mut browse: bool = match step.args {
             [] => false,
@@ -1475,8 +1520,17 @@ impl Adapter<'_> {
                     .warn(option.line, format!("file_server option {name}")),
             }
         }
+        let has_same_root: bool = context.root.as_deref().unwrap_or(".") == root;
+        if let Some(try_files) = &context.try_files
+            && has_same_root
+            && try_files.matcher == scope.to_string()
+        {
+            lists.push(("try_files", output::strings(&try_files.files)));
+        }
         serve.insert("root", Value::from(root));
         serve.insert("browse", Value::from(browse));
+        // Caddy serves them. `hide` is there for the ones it was told of.
+        serve.insert("dotfiles", Value::from(true));
         for (key, list) in lists {
             serve.insert(key, Value::Array(list));
         }
@@ -1900,6 +1954,24 @@ fn extend(matcher: &mut Table, key: &str, values: &[String]) {
         .as_array_mut()
         .expect("matcher lists are arrays");
     array.extend(values.iter().map(String::as_str));
+}
+
+/// Settings of the block that apply to every route.
+fn finish(mut route: Table, context: &Context, action: Action) -> Table {
+    if action != Action::Redirect && !context.encode.is_empty() {
+        route.insert("encode", toml_edit::value(output::strings(&context.encode)));
+    }
+    // `reverse_proxy` has rules of its own to add.
+    if action != Action::Forward {
+        context.response.apply(&mut route, "response");
+    }
+    route
+}
+
+/// The paths of a `try_files` rxh looks for in the same way.
+fn try_files(args: &[String]) -> Option<Vec<String>> {
+    let args: Vec<String> = args.iter().map(|arg| request_placeholders(arg)).collect();
+    output::try_files(&args, "{path}")
 }
 
 /// `/static` for the `handle_path /static/*` pattern.

@@ -59,8 +59,12 @@ async fn try_get_path(address: SocketAddr, path: &str) -> Option<String> {
 }
 
 async fn wait_for_body(address: SocketAddr, expected: &str) {
+    wait_for_body_at(address, "/", expected).await;
+}
+
+async fn wait_for_body_at(address: SocketAddr, path: &str, expected: &str) {
     for _ in 0..250 {
-        if try_get(address).await.as_deref() == Some(expected) {
+        if try_get_path(address, path).await.as_deref() == Some(expected) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -534,6 +538,31 @@ async fn file_server_serves_the_directory_without_a_config() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("file server never served hello.txt");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_server_hides_dotfiles_and_what_it_is_told() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    for name in ["hello.txt", ".env", "tls.key"] {
+        std::fs::write(directory.path().join(name), "contents").expect("write");
+    }
+    for (option, shows_dotfiles) in [(None, false), (Some("--dotfiles"), true)] {
+        let listen = free_address();
+        let address = listen.to_string();
+        let mut args = vec!["file-server", "--listen", &address, "--hide", "*.key"];
+        args.extend(option);
+        let _server = spawn_rxh(directory.path(), &args);
+        wait_for_body_at(listen, "/hello.txt", "contents").await;
+        // It lists directories unless told otherwise.
+        let listing = try_get_path(listen, "/").await.expect("listing");
+        assert!(listing.contains("hello.txt"), "{listing}");
+        assert_eq!(listing.contains(".env"), shows_dotfiles, "{listing}");
+        assert!(!listing.contains("tls.key"), "{listing}");
+        let dotfile = try_get_path(listen, "/.env").await;
+        assert_eq!(dotfile.as_deref() == Some("contents"), shows_dotfiles);
+        let hidden = try_get_path(listen, "/tls.key").await;
+        assert_ne!(hidden.as_deref(), Some("contents"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

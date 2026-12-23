@@ -39,8 +39,18 @@ fn main() -> ExitCode {
             listen,
             root,
             no_browse,
+            hide,
+            dotfiles,
             encode,
-        }) => file_server(listen, &root, !no_browse, encode),
+        }) => {
+            let files = quick::Files {
+                browse: !no_browse,
+                hide,
+                dotfiles,
+                encode,
+            };
+            file_server(listen, &root, &files)
+        }
         Some(Command::ReverseProxy {
             from,
             to,
@@ -120,12 +130,12 @@ fn run(cli: &Cli, ready: Option<fs::File>) -> Result<(), String> {
 }
 
 /// `rxh file-server`: serves a directory without a configuration file.
-fn file_server(listen: SocketAddr, root: &Path, browse: bool, encode: bool) -> Result<(), String> {
+fn file_server(listen: SocketAddr, root: &Path, files: &quick::Files) -> Result<(), String> {
     let root = std::fs::canonicalize(root).map_err(|err| format!("{}: {err}", root.display()))?;
     if !root.is_dir() {
         return Err(format!("{} is not a directory", root.display()));
     }
-    let config = quick::file_server(listen, &root, browse, encode)?;
+    let config = quick::file_server(listen, &root, files)?;
     // Fail with a clear message now if the address is taken; the daemon
     // binds it again right after.
     // Not during a hot binary upgrade: the daemon being replaced holds it.

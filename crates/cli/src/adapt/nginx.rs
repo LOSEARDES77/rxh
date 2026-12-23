@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rxh_core::matcher::PathPattern;
 use toml_edit::{Array, InlineTable, Item, Table, Value};
 
 use crate::adapt::directive::{self, Directive, Syntax};
@@ -122,6 +123,7 @@ pub(crate) fn convert(text: &str, source: &Path, out: &mut Output) -> Result<(),
         pools: HashMap::new(),
         directory: source.parent().unwrap_or(Path::new("")).to_owned(),
         has_real_ip: contains(&directives, "set_real_ip_from"),
+        locations: Vec::new(),
     };
     // Files of `sites-available` hold bare `server` and `upstream` blocks.
     adapter.http(&directives, &Context::default(), /* top_level= */ true);
@@ -136,6 +138,8 @@ struct Adapter<'a> {
     directory: PathBuf,
     /// `allow` and `deny` see the address in a header, not the peer.
     has_real_ip: bool,
+    /// The locations of the server being converted.
+    locations: Vec<(Kind, String)>,
 }
 
 /// How a `location` is chosen.
@@ -160,6 +164,8 @@ struct Location {
 struct Context {
     root: Option<String>,
     index: Vec<String>,
+    /// `try_files` with a fallback, and its line.
+    try_files: Option<(Vec<String>, usize)>,
     browse: bool,
     gzip: bool,
     max_body_size: Option<String>,
@@ -219,6 +225,8 @@ impl Adapter<'_> {
         {
             context.rules.clear();
         }
+        // Not inherited either.
+        context.try_files = None;
         let mut request = Headers::default();
         let mut response = Headers::default();
         for directive in directives {
@@ -276,8 +284,7 @@ impl Adapter<'_> {
                         .iter()
                         .all(|file| ["$uri", "$uri/", "=404"].contains(&file.as_str()));
                     if !is_plain {
-                        self.out
-                            .warn(line, format!("try_files {}", files.join(" ")));
+                        context.try_files = Some((files.to_vec(), line));
                     }
                 }
                 ("set_real_ip_from", _) => self.out.warn(line, "set_real_ip_from"),
@@ -441,6 +448,13 @@ impl Adapter<'_> {
         let mut answer: Option<Table> = None;
         let mut locations: Vec<Location> = Vec::new();
 
+        self.locations = server
+            .children()
+            .iter()
+            .filter(|directive| directive.name == "location")
+            .filter_map(|location| kind(&location.args))
+            .map(|(kind, path)| (kind, path.clone()))
+            .collect();
         for directive in server.children() {
             let line: usize = directive.line;
             let args: &[String] = &directive.args;
@@ -484,7 +498,9 @@ impl Adapter<'_> {
             .any(|route| ["path", "uri"].iter().all(|key| !route.contains_key(key)));
         if !has_catch_all && let Some(root) = &context.root {
             let mut route = Table::new();
-            route.insert("serve", toml_edit::value(serve(root, &context)));
+            let mut serve: InlineTable = serve(root, &context);
+            self.try_files(&context, (Kind::Prefix, ""), &mut serve);
+            route.insert("serve", toml_edit::value(serve));
             let route: Table = self.finish(route, &context, /* proxied= */ false, server.line);
             routes.push(route);
         }
@@ -640,17 +656,14 @@ impl Adapter<'_> {
         locations: &mut Vec<Location>,
     ) -> bool {
         let line: usize = location.line;
-        let (kind, path): (Kind, &String) = match location.args.as_slice() {
-            [modifier, path] if modifier == "=" => (Kind::Exact, path),
-            [modifier, path] if modifier == "^~" => (Kind::OnlyPrefix, path),
-            [modifier, path] if ["~", "~*"].contains(&modifier.as_str()) => (Kind::Regex, path),
-            [path] if path.starts_with('/') => (Kind::Prefix, path),
+        let (kind, path): (Kind, &String) = match (kind(&location.args), &*location.args) {
+            (Some(known), _) => known,
             // `~pattern` without a space.
-            [path] if path.starts_with('~') => {
+            (None, [path]) if path.starts_with('~') => {
                 return self.unknown_location(location);
             }
             // Named locations only get requests from other directives.
-            args => {
+            (None, args) => {
                 self.out.warn(
                     line,
                     format!("location {} (named location)", args.join(" ")),
@@ -752,10 +765,19 @@ impl Adapter<'_> {
                 (name, _) => self.out.warn(line, format!("directive {name}")),
             }
         }
+        // Something else than the files under `root` answers.
+        if (action.is_some() || context.root.is_none())
+            && let Some((files, line)) = &context.try_files
+        {
+            self.out
+                .warn(*line, format!("try_files {}", files.join(" ")));
+        }
         if action.is_none() {
             match &context.root {
                 Some(root) => {
-                    route.insert("serve", toml_edit::value(serve(root, &context)));
+                    let mut serve: InlineTable = serve(root, &context);
+                    self.try_files(&context, (kind, path), &mut serve);
+                    route.insert("serve", toml_edit::value(serve));
                 }
                 None => {
                     let is_denied: bool =
@@ -795,6 +817,63 @@ impl Adapter<'_> {
             });
         }
         true
+    }
+
+    /// Adds the `try_files` of the location `own` to its `serve` table, or
+    /// reports one that leads to another location.
+    fn try_files(&mut self, context: &Context, own: (Kind, &str), serve: &mut InlineTable) {
+        let Some((files, line)) = &context.try_files else {
+            return;
+        };
+        let last: &str = files.last().map_or("", String::as_str);
+        // nginx looks for the location of the last one again.
+        let converted = output::try_files(files, "$uri")
+            .filter(|_| last == "=404" || self.leads_back(last, own));
+        let Some(converted) = converted else {
+            self.out
+                .warn(*line, format!("try_files {}", files.join(" ")));
+            return;
+        };
+        if files.iter().any(|file| file == "$uri") && !files.iter().any(|file| file == "$uri/") {
+            self.out.warn(
+                *line,
+                format!(
+                    "try_files {}: without $uri/ rxh also serves the index file of a directory \
+                     asked for with its slash",
+                    files.join(" ")
+                ),
+            );
+        }
+        serve.insert("try_files", Value::Array(output::strings(&converted)));
+    }
+
+    /// Whether nginx picks the location `own` of the server for `path`.
+    fn leads_back(&self, path: &str, own: (Kind, &str)) -> bool {
+        let (kind, own_path) = own;
+        let is_listed = own_path.is_empty()
+            || self
+                .locations
+                .iter()
+                .any(|(other, text)| (*other, text.as_str()) == own);
+        // A nested one, or one for other paths than its fallback.
+        if !is_listed || kind == Kind::Regex || kind == Kind::Exact || !path.starts_with(own_path) {
+            return false;
+        }
+        self.locations
+            .iter()
+            .filter(|(kind, text)| (*kind, text.as_str()) != own)
+            .all(|(kind, text)| match kind {
+                Kind::Exact => text != path,
+                Kind::Prefix | Kind::OnlyPrefix => {
+                    !path.starts_with(text) || text.len() < own_path.len()
+                }
+                // An unknown expression could match it.
+                Kind::Regex => regex_paths(text).is_some_and(|patterns| {
+                    !patterns.iter().any(|pattern| {
+                        PathPattern::new(pattern).is_ok_and(|pattern| pattern.matches(path))
+                    })
+                }),
+            })
     }
 
     /// Reports a `location` with a pattern rxh does not have. False if its
@@ -1041,14 +1120,8 @@ impl Adapter<'_> {
         }
         if proxied {
             context.request.apply(&mut route, "request");
-            context.response.apply(&mut route, "response");
-        } else if !context.response.is_empty() {
-            self.out.warn(
-                line,
-                "add_header on files and redirects (rxh sets response headers on proxied \
-                 responses only)",
-            );
         }
+        context.response.apply(&mut route, "response");
         route
     }
 
@@ -1475,11 +1548,25 @@ fn regex_paths(regex: &str) -> Option<Vec<String>> {
         .then_some(paths)
 }
 
+/// The kind and the path of a `location` with these arguments. `None` for a
+/// named one, or a pattern written without a space after `~`.
+fn kind(args: &[String]) -> Option<(Kind, &String)> {
+    match args {
+        [modifier, path] if modifier == "=" => Some((Kind::Exact, path)),
+        [modifier, path] if modifier == "^~" => Some((Kind::OnlyPrefix, path)),
+        [modifier, path] if ["~", "~*"].contains(&modifier.as_str()) => Some((Kind::Regex, path)),
+        [path] if path.starts_with('/') => Some((Kind::Prefix, path)),
+        _ => None,
+    }
+}
+
 /// The file server table for `root`.
 fn serve(root: &str, context: &Context) -> InlineTable {
     let mut serve = InlineTable::new();
     serve.insert("root", Value::from(root));
     serve.insert("browse", Value::from(context.browse));
+    // nginx serves them, those a `location ~ /\.` refuses aside.
+    serve.insert("dotfiles", Value::from(true));
     if !context.index.is_empty() {
         serve.insert("index", Value::Array(output::strings(&context.index)));
     }

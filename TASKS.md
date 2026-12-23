@@ -497,7 +497,7 @@ in this order:
 - [ ] **T63.** `[run]` The `lb` cookie has no `HttpOnly`, and no `SameSite` over
       HTTP. Add `HttpOnly`.
 - [ ] **T64.** `[run]` Port 0 is accepted as a backend.
-- [ ] **T65.** `[run]` `.webmanifest` and `.yaml` are served as
+- [x] **T65.** `[run]` `.webmanifest` and `.yaml` are served as
       `application/octet-stream`.
 - [x] **T66.** `[run]` Requests without a route use the metric label
       `127.0.0.1:80 (web)` and the others `web`.
@@ -526,7 +526,7 @@ in this order:
 - [ ] **T76.** `[run]` Reloading a file with an unknown key prints every valid key.
       Suggest the closest one. A top-level key placed after a table gets the same
       list; say that it must go before the first table.
-- [ ] **T77.** `[run]` File server: `If-Range` with an `ETag` is ignored, and
+- [x] **T77.** `[run]` File server: `If-Range` with an `ETag` is ignored, and
       directory listings are not sorted.
 - [ ] **T78.** `[run]` A client that closes its sending side after the request gets
       no response. Decide whether to support it, and document it.
@@ -556,13 +556,13 @@ in this order:
 - [x] **T85. Request identifier.** The JSON log has a random `request_id` that
       nobody else sees. Send it as `X-Request-Id` to the backend and the client,
       and keep the one from a trusted proxy.
-- [ ] **T86. Cache.** Do after T02. Store responses without `Content-Length`, add
+- [x] **T86. Cache.** Do after T02. Store responses without `Content-Length`, add
       `Age` and a hit or miss header, answer `304` to conditional requests, limit
       total memory (today up to 1 GiB per route), and join simultaneous misses.
 - [ ] **T87. `backup` backends**, as in nginx: used only when the others are down.
-- [ ] **T88. `response.headers` on files and redirects.** Today only proxied
+- [x] **T88. `response.headers` on files and redirects.** Today only proxied
       responses get them, so `Cache-Control` cannot be set on static files.
-- [ ] **T89. `try_files` for single-page apps:** serve the file if it exists, else
+- [x] **T89. `try_files` for single-page apps:** serve the file if it exists, else
       `/index.html`.
 - [x] **T90. Regular expressions in `path`,** with captures for `rewrite`.
 - [x] **T93. Case-insensitive paths.** `[run]` Caddy ignores the case of paths and RXH
@@ -583,7 +583,7 @@ in this order:
 
 ## Improvements: how it is used
 
-- [ ] **T100. Safe file server defaults.** **Decision.** `rxh file-server` and `serve`
+- [x] **T100. Safe file server defaults.** `rxh file-server` and `serve`
       publish `.env` and `.git/config`, and list directories. Hide dotfiles except
       `.well-known`, turn `browse` off by default in `serve`, and add `--hide`.
 - [ ] **T101. Say "unchecked", not "healthy".** `rxh status` and the dashboard show
@@ -602,9 +602,9 @@ in this order:
       answers `500` when the stored file is not valid TOML.
 - [ ] **T106. `--from` optional** in `rxh reverse-proxy`, with the default of
       `file-server`.
-- [ ] **T107. Default error bodies.** They have no final newline, and the file server
+- [x] **T107. Default error bodies.** They have no final newline, and the file server
       answers HTML while the rest is plain text. Follow `Accept`.
-- [ ] **T108. Log rotation.** Document `rxh reload` in a `logrotate` example, or
+- [x] **T108. Log rotation.** Document `rxh reload` in a `logrotate` example, or
       reopen the file when it is moved.
 
 ---

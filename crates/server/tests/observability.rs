@@ -299,3 +299,56 @@ async fn requests_without_a_route_count_for_their_server() {
         assert_eq!(line["server"], "no-route", "{line}");
     }
 }
+
+#[tokio::test]
+async fn a_moved_log_file_is_opened_again() {
+    let backend = util::backend("hello").await;
+    let [admin, web] = [free_address(), free_address()];
+    let directory = tempfile::tempdir().expect("temp dir");
+    let logs = directory.path().join("logs");
+    fs::create_dir(&logs).expect("mkdir");
+    let log = logs.join("access.log");
+    let config_path = directory.path().join("rxh.toml");
+    let config = format!(
+        "[admin]\nlisten = \"{admin}\"\n[log]\noutput = '{}'\n\
+         [[server]]\nlisten = \"{web}\"\nforward = \"{backend}\"\n",
+        log.display()
+    );
+    fs::write(&config_path, config).expect("write config");
+    tokio::task::spawn(Daemon::new(&config_path).run());
+    util::eventually(async || TcpStream::connect(web).await.is_ok()).await;
+    let logged = |path: &std::path::Path, uri: &str| {
+        fs::read_to_string(path).is_ok_and(|text| text.contains(uri))
+    };
+    // Every request is another chance to notice the change.
+    let reaches = async |uri: &str| {
+        util::eventually(async || {
+            assert_eq!(util::get(web, uri).await.0, StatusCode::OK);
+            logged(&log, uri)
+        })
+        .await;
+    };
+
+    reaches("/before").await;
+    let rotated = logs.join("access.log.1");
+    fs::rename(&log, &rotated).expect("rotate");
+    reaches("/after-rename").await;
+    assert!(logged(&rotated, "/before"));
+
+    // logrotate can put an empty file in its place at once.
+    fs::rename(&log, logs.join("access.log.2")).expect("rotate");
+    fs::write(&log, "").expect("create");
+    reaches("/after-create").await;
+
+    // Emptied in place (`copytruncate`).
+    fs::File::create(&log).expect("truncate");
+    reaches("/after-truncate").await;
+    assert!(!fs::read(&log).expect("log").contains(&0));
+
+    // Requests are answered while the file cannot be opened.
+    fs::rename(&logs, directory.path().join("gone")).expect("rename");
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(util::get(web, "/lost").await.0, StatusCode::OK);
+    fs::create_dir(&logs).expect("mkdir");
+    reaches("/back").await;
+}

@@ -64,9 +64,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use hyper::Method;
 use hyper::header;
 use hyper::service::service_fn;
-use hyper::{Method, StatusCode};
 use hyper_util::rt::TokioIo;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, CertificateIdentifier, ChallengeType,
@@ -1635,9 +1635,7 @@ async fn serve_challenges(listener: TcpListener) {
             let service = service_fn(
                 |request: hyper::Request<hyper::body::Incoming>| async move {
                     let response = challenge_response(request.method(), request.uri().path())
-                        .unwrap_or_else(|| {
-                            response::plain(StatusCode::NOT_FOUND, "HTTP 404 NOT FOUND")
-                        });
+                        .unwrap_or_else(response::not_found);
                     Ok::<_, Infallible>(response)
                 },
             );
@@ -2109,7 +2107,7 @@ mod tests {
         assert!(challenge_response(&Method::POST, path).is_none());
         assert!(challenge_response(&Method::GET, "/token-123").is_none());
         let response = challenge_response(&Method::GET, path).unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), hyper::StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body, "token-123.thumb");
 

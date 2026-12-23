@@ -195,11 +195,7 @@ impl Rules {
 
     /// Whether a rule removes, changes or sets the header `name`.
     pub(crate) fn touch(&self, name: &HeaderName) -> bool {
-        let removes = |rule: &String| match rule.strip_suffix('*') {
-            Some(prefix) => name.as_str().starts_with(&prefix.to_ascii_lowercase()),
-            None => name.as_str().eq_ignore_ascii_case(rule),
-        };
-        self.remove.iter().any(removes)
+        self.removes(name)
             || self.replace.iter().any(|rule| rule.name == *name)
             || self.fixed.iter().any(|rule| rule.name == *name)
             || self.per_request.iter().any(|rule| rule.name == *name)
@@ -208,6 +204,14 @@ impl Rules {
     /// Whether [`Rules::apply_per_request`] has anything to do.
     pub(crate) fn uses_request(&self) -> bool {
         !self.per_request.is_empty()
+    }
+
+    /// Whether `remove` names the header `name`.
+    pub(crate) fn removes(&self, name: &HeaderName) -> bool {
+        self.remove.iter().any(|rule| match rule.strip_suffix('*') {
+            Some(prefix) => name.as_str().starts_with(&*prefix.to_ascii_lowercase()),
+            None => name.as_str().eq_ignore_ascii_case(rule),
+        })
     }
 
     /// Applies the rules with placeholders, after [`apply_rules`].
@@ -649,6 +653,56 @@ pub(crate) fn prepare_response<B>(
     *response.version_mut() = Version::HTTP_11;
     let headers = response.headers_mut();
     apply_rules(headers, rules);
+}
+
+/// Applies the response rules of a route to a response RXH made itself: a
+/// file, a redirect or an error. What frames the body stays as it is, and an
+/// error keeps its own type and is never made cacheable: a `Cache-Control`
+/// meant for the files would keep a `502` in every cache.
+pub(crate) fn finish_generated<B>(
+    response: &mut Response<B>,
+    settings: &ResponseHeaders,
+    rules: &Rules,
+    values: Option<&HeaderValues>,
+) {
+    const FRAMING: [HeaderName; 3] = [
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::TRANSFER_ENCODING,
+    ];
+    const OF_ERRORS: [HeaderName; 4] = [
+        header::CONTENT_TYPE,
+        header::CONTENT_ENCODING,
+        header::CACHE_CONTROL,
+        header::EXPIRES,
+    ];
+    let status = response.status();
+    let is_error = status.is_client_error() || status.is_server_error();
+    let headers = response.headers_mut();
+    let fixed = FRAMING
+        .into_iter()
+        .chain(OF_ERRORS.into_iter().filter(|_| is_error));
+    let kept: Vec<(HeaderName, Option<HeaderValue>)> = fixed
+        .map(|name| {
+            let value = headers.get(&name).cloned();
+            (name, value)
+        })
+        .collect();
+
+    headers.insert(
+        header::SERVER,
+        response::server_header(settings.server.version),
+    );
+    apply_rules(headers, rules);
+    if let Some(values) = values {
+        rules.apply_per_request(headers, values);
+    }
+    for (name, value) in kept {
+        match value {
+            Some(value) => headers.insert(name, value),
+            None => headers.remove(name),
+        };
+    }
 }
 
 /// `Via` entries of a proxy, one per HTTP version. They are built once and

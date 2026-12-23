@@ -42,7 +42,7 @@ use crate::http::headers::{self, Forwarding, Rules, Via};
 use crate::http::mirror::Mirror;
 use crate::http::proxy;
 use crate::http::rate_limit::RateLimiter;
-use crate::http::response::{self, BoxResponse};
+use crate::http::response::{self, BoxResponse, Generated};
 use crate::http::response_handler::ResponseHandler;
 use crate::http::sending;
 use crate::log::Logger;
@@ -137,7 +137,7 @@ pub(crate) struct Route {
     pub(crate) handle_response: Vec<ResponseHandler>,
     /// `mirror` entries, each copying its share of the proxied requests.
     pub(crate) mirror: Vec<Mirror>,
-    pub(crate) cache: Option<Cache>,
+    pub(crate) cache: Option<Arc<Cache>>,
     pub(crate) encode: Vec<Encoding>,
     /// Entry `ip_allow` and `ip_deny`, on top of the site's.
     pub(crate) ip_allow: Vec<IpNet>,
@@ -796,6 +796,7 @@ impl Service {
         // After the auth service, which gets the path with its prefix.
         headers::set_forwarded_prefix(request.headers_mut(), trusted, stripped);
 
+        let is_html = response::prefers_html(request.headers());
         // Declared length; bodies without one are counted as they stream.
         let declared = hyper::body::Body::size_hint(request.body()).lower();
         let too_large = route
@@ -803,12 +804,10 @@ impl Service {
             .is_some_and(|limit| declared > limit as u64);
 
         let mut response = match route {
-            None if !host_ok || !route_ok => {
-                response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST")
-            }
+            None if !host_ok || !route_ok => response::bad_request(),
             // Every tunnel would go past the routes and their rules.
             None if is_connect => {
-                response::plain(StatusCode::NOT_IMPLEMENTED, "HTTP 501 NOT IMPLEMENTED")
+                response::plain(StatusCode::NOT_IMPLEMENTED, "HTTP 501 NOT IMPLEMENTED\n")
             }
             // About the server and no resource of it (RFC 9110 section 9.3.7).
             None if method == Method::OPTIONS && uri.path() == "*" => response::builder()
@@ -822,13 +821,12 @@ impl Service {
             }
             Some(_) if let Some(cors) = preflight => cors.preflight(request.headers()),
             Some(_) if denied.is_some() => denied.take().unwrap_or_else(response::forbidden),
-            Some(_) if rewrite_failed => {
-                response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST")
-            }
+            Some(_) if rewrite_failed => response::bad_request(),
             Some(_) if too_large => response::payload_too_large(),
             Some(route) => match &route.action {
                 RouteAction::Proxy(split) => {
-                    proxy::forward(request, route, split.pick(), &self, header_values).await
+                    let group = split.pick();
+                    proxy::forward(request, route, group, &self, header_values.as_ref()).await
                 }
                 RouteAction::Files(files) => {
                     files
@@ -845,8 +843,26 @@ impl Service {
                 RouteAction::Redirect { status, .. } => response::redirect(*status, &location),
             },
         };
-        if let Some(route) = site_route {
-            route.site.error_pages.apply(&mut response);
+        let has_page = site_route.is_some_and(|route| route.site.error_pages.apply(&mut response));
+        if !has_page {
+            let home = match route {
+                Some(route) if matches!(route.action, RouteAction::Files(_)) => &*route.uri,
+                _ => "/",
+            };
+            response::negotiate(&mut response, is_html, home);
+        }
+        if let Some(route) = route.filter(|_| preflight.is_none()) {
+            // The proxy applied them to the responses of backends.
+            let is_generated = !matches!(route.action, RouteAction::Proxy(_))
+                || response.extensions().get::<Generated>().is_some();
+            if is_generated {
+                headers::finish_generated(
+                    &mut response,
+                    &route.response,
+                    &route.response_rules,
+                    header_values.as_ref(),
+                );
+            }
         }
         if let Some(route) = route
             && !route.encode.is_empty()

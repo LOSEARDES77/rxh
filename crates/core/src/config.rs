@@ -566,6 +566,12 @@ impl Config {
                         ));
                     }
                 }
+                if pattern.cache.max_total_bytes == 0 {
+                    return invalid(format!(
+                        "{label}: match[{pattern_index}]: cache.max_total_bytes must be greater \
+                         than zero"
+                    ));
+                }
                 for (handler_index, handler) in pattern.handle_response.iter().enumerate() {
                     handler.validate().map_err(|err| {
                         ConfigError::Invalid(format!(
@@ -2892,7 +2898,8 @@ impl Encoding {
 ///
 /// ```toml
 /// serve = "/var/www"
-/// serve = { root = ".", browse = false, hide = [".git", "*.pem"], precompressed = ["br", "gzip"] }
+/// serve = { root = ".", browse = true, hide = ["*.pem"], precompressed = ["br", "gzip"] }
+/// serve = { root = "dist", try_files = ["{path}", "/index.html"] }
 /// ```
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
 #[serde(from = "FileServerOption")]
@@ -2900,7 +2907,7 @@ pub struct FileServer {
     /// Directory the files come from.
     pub root: String,
 
-    /// List directories that have no index file.
+    /// List directories that have no index file. Off by default.
     pub browse: bool,
 
     /// Index file names tried in order for a directory.
@@ -2909,6 +2916,16 @@ pub struct FileServer {
     /// File names or `*` globs, matched against every path component, that
     /// answer 404 and are left out of listings.
     pub hide: Vec<String>,
+
+    /// Serve names that start with a dot, which are hidden otherwise,
+    /// `.well-known` aside.
+    pub dotfiles: bool,
+
+    /// Paths under `root` looked up in order, the first that exists is
+    /// served. `{path}` at the start stands for the path of the request. One
+    /// that ends with `/` is a directory, any other a file. Empty serves
+    /// what the request asks for.
+    pub try_files: Vec<String>,
 
     /// Look for `FILE.zst`, `FILE.br` and `FILE.gz` next to a file, in this
     /// order of preference, when the client accepts the encoding.
@@ -2921,9 +2938,11 @@ impl FileServer {
     pub fn new(root: impl Into<String>) -> Self {
         Self {
             root: root.into(),
-            browse: true,
+            browse: false,
             index: vec![String::from("index.html")],
             hide: Vec::new(),
+            dotfiles: false,
+            try_files: Vec::new(),
             precompressed: Vec::new(),
         }
     }
@@ -2935,6 +2954,18 @@ impl FileServer {
             if entry.is_empty() || entry.contains('/') {
                 return Err(format!(
                     "serve.hide entry {entry:?} must be a file name or a `*` glob without `/`"
+                ));
+            }
+        }
+        for entry in &self.try_files {
+            let fixed = entry.strip_prefix("{path}");
+            if fixed.is_none() && !entry.starts_with('/')
+                || fixed.unwrap_or(entry).contains(['{', '}', '?', '#', '\0'])
+                || entry.split('/').any(|part| part == "..")
+            {
+                return Err(format!(
+                    "serve.try_files entry {entry:?} must be a path that starts with / or {{path}}, \
+                     without other placeholders, `..` or a query"
                 ));
             }
         }
@@ -2953,7 +2984,7 @@ enum FileServerOption {
 #[serde(deny_unknown_fields)]
 struct FileServerTable {
     root: String,
-    #[serde(default = "default::true_value")]
+    #[serde(default)]
     browse: bool,
     #[serde(default, deserialize_with = "one_or_many")]
     #[schemars(with = "OneOrMany<String>")]
@@ -2961,6 +2992,11 @@ struct FileServerTable {
     #[serde(default, deserialize_with = "one_or_many")]
     #[schemars(with = "OneOrMany<String>")]
     hide: Vec<String>,
+    #[serde(default)]
+    dotfiles: bool,
+    #[serde(default, deserialize_with = "one_or_many")]
+    #[schemars(with = "OneOrMany<String>")]
+    try_files: Vec<String>,
     #[serde(default)]
     precompressed: Vec<Encoding>,
 }
@@ -2976,6 +3012,8 @@ impl From<FileServerOption> for FileServer {
                     server.index = table.index;
                 }
                 server.hide = table.hide;
+                server.dotfiles = table.dotfiles;
+                server.try_files = table.try_files;
                 server.precompressed = table.precompressed;
                 server
             }
@@ -5852,6 +5890,11 @@ pub struct Cache {
     /// Largest body stored, in bytes. Bigger responses stream uncached.
     #[serde(default = "default::cache_max_body_bytes")]
     pub max_body_bytes: usize,
+
+    /// Memory the stored responses of the route may take, in bytes. The ones
+    /// that expire first leave to make room.
+    #[serde(default = "default::cache_max_total_bytes")]
+    pub max_total_bytes: usize,
 }
 
 impl Default for Cache {
@@ -5861,6 +5904,7 @@ impl Default for Cache {
             ttl_seconds: default::cache_ttl_seconds(),
             max_entries: default::cache_max_entries(),
             max_body_bytes: default::cache_max_body_bytes(),
+            max_total_bytes: default::cache_max_total_bytes(),
         }
     }
 }
@@ -6197,6 +6241,10 @@ mod default {
 
     pub fn cache_max_body_bytes() -> usize {
         1024 * 1024
+    }
+
+    pub fn cache_max_total_bytes() -> usize {
+        128 * 1024 * 1024
     }
 }
 
@@ -8985,7 +9033,8 @@ serve = { root = ".", browse = false, hide = [".git"], precompressed = ["br"] }
         let Action::Serve(files) = &config.servers[0].patterns[0].action else {
             panic!("serve expected");
         };
-        assert!(files.browse && files.root == "/srv");
+        assert!(!files.browse && !files.dotfiles && files.root == "/srv");
+        assert!(files.try_files.is_empty());
 
         let slash =
             "[[server]]\nlisten = \"127.0.0.1:0\"\nserve = { root = \".\", hide = [\"a/b\"] }\n";
@@ -8993,6 +9042,59 @@ serve = { root = ".", browse = false, hide = [".git"], precompressed = ["br"] }
 
         let bad = "[[server]]\nlisten = \"127.0.0.1:0\"\nserve = { root = \".\", nope = 1 }\n";
         assert!(Config::from_toml(bad).is_err());
+    }
+
+    #[test]
+    fn serve_defaults_hide_what_was_not_asked_for() {
+        let files = |table: &str| {
+            let text = format!("[[server]]\nlisten = \"127.0.0.1:0\"\nserve = {{ {table} }}\n");
+            let mut config = Config::from_toml(&text)?;
+            match config.servers.remove(0).patterns.remove(0).action {
+                Action::Serve(files) => Ok::<_, ConfigError>(files),
+                other => panic!("serve expected, not {other:?}"),
+            }
+        };
+        let default = files("root = \"/srv\"").expect("valid");
+        assert!(!default.browse && !default.dotfiles && default.try_files.is_empty());
+        let all = "root = \"/srv\", browse = true, dotfiles = true, try_files = \"{path}/\"";
+        let all = files(all).expect("valid");
+        assert!(all.browse && all.dotfiles);
+        assert_eq!(all.try_files, ["{path}/"]);
+
+        let list = "root = \"/srv\", try_files = [\"{path}\", \"{path}.html\", \"/a b.html\"]";
+        assert_eq!(files(list).expect("valid").try_files.len(), 3);
+        for entry in [
+            "",
+            "index.html",
+            "{uri}",
+            "/{path}",
+            "{path}{path}",
+            "{path}/../x",
+            "/..",
+            "/index.html?a=b",
+            "/a#b",
+        ] {
+            let table = format!("root = \"/srv\", try_files = [{entry:?}]");
+            let err = files(&table).expect_err(entry).to_string();
+            assert!(err.contains("serve.try_files entry"), "{err}");
+        }
+        assert!(files("root = \"/srv\", dotfiles = \"yes\"").is_err());
+    }
+
+    #[test]
+    fn cache_memory_limit() {
+        let cache = |table: &str| {
+            let text = format!(
+                "[[server]]\nlisten = \"127.0.0.1:0\"\nforward = \"b:1\"\ncache = {{ {table} }}\n"
+            );
+            Config::from_toml(&text).map(|config| config.servers[0].patterns[0].cache.clone())
+        };
+        let limit = |table: &str| cache(table).expect("valid").max_total_bytes;
+        assert_eq!(limit("enabled = true"), 128 * 1024 * 1024);
+        assert_eq!(limit("enabled = true, max_total_bytes = 5000"), 5000);
+        let err = cache("enabled = true, max_total_bytes = 0").expect_err("zero");
+        assert!(err.to_string().contains("cache.max_total_bytes"), "{err}");
+        assert!(cache("max_total_bytes = -1").is_err());
     }
 
     #[test]

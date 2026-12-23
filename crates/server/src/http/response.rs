@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use hyper::Response;
 use hyper::StatusCode;
-use hyper::header::{self, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderValue};
 
 use crate::http::body::{self, Body};
+
+const ERROR_TEMPLATE: &str = include_str!("../../assets/error.html");
 
 /// Response type of the HTTP service.
 pub(crate) type BoxResponse = Response<Body>;
@@ -35,7 +37,8 @@ pub(crate) fn builder() -> http::response::Builder {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Generated;
 
-/// Plain text response with the given status.
+/// Plain text response with the given status. The text of an error is one
+/// line, with its end.
 pub(crate) fn plain(status: StatusCode, text: &'static str) -> BoxResponse {
     let mut response = Response::new(body::full(text));
     *response.status_mut() = status;
@@ -50,33 +53,91 @@ pub(crate) fn plain(status: StatusCode, text: &'static str) -> BoxResponse {
 /// valid header value, which only a hostile `Host` can cause.
 pub(crate) fn redirect(status: StatusCode, location: &str) -> BoxResponse {
     let Ok(location) = HeaderValue::from_str(location) else {
-        return plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST");
+        return bad_request();
     };
     let mut response = plain(status, "");
     response.headers_mut().insert(header::LOCATION, location);
     response
 }
 
+/// Whether the client of a request with `headers` gets errors as HTML rather
+/// than plain text. Only one that names HTML in `Accept` does, as browsers
+/// do: `*/*` is what tools send. Never a gRPC client.
+pub(crate) fn prefers_html(headers: &HeaderMap) -> bool {
+    let is_grpc = headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"));
+    if is_grpc {
+        return false;
+    }
+    let (mut html, mut text) = (0.0_f32, 0.0_f32);
+    for value in headers.get_all(header::ACCEPT) {
+        for item in value.to_str().unwrap_or_default().split(',') {
+            let mut parts = item.split(';').map(str::trim);
+            let weight = match parts.next().unwrap_or_default() {
+                media if media.eq_ignore_ascii_case("text/html") => &mut html,
+                media if media.eq_ignore_ascii_case("text/plain") => &mut text,
+                _ => continue,
+            };
+            let quality =
+                parts.find_map(|part| part.strip_prefix("q=").or_else(|| part.strip_prefix("Q=")));
+            *weight = quality.map_or(1.0, |quality| quality.parse().unwrap_or(0.0));
+        }
+    }
+    html > 0.0 && html >= text
+}
+
+/// Turns the plain text of an error RXH generated into a page if `is_html`,
+/// which [`prefers_html`] tells. `home` is where the page leads back to.
+pub(crate) fn negotiate(response: &mut BoxResponse, is_html: bool, home: &str) {
+    let status = response.status();
+    if response.extensions().get::<Generated>().is_none() || status.as_u16() < 400 {
+        return;
+    }
+    let headers = response.headers_mut();
+    headers.append(header::VARY, HeaderValue::from_static("Accept"));
+    if !is_html {
+        return;
+    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    let page = ERROR_TEMPLATE
+        .replace("{status}", status.as_str())
+        .replace("{reason}", status.canonical_reason().unwrap_or("Error"))
+        .replace("{home}", home);
+    *response.body_mut() = body::full(page);
+}
+
+/// `400 Bad Request`.
+pub(crate) fn bad_request() -> BoxResponse {
+    plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST\n")
+}
+
 /// `408 Request Timeout`: the client stopped sending the request body.
 pub(crate) fn request_timeout() -> BoxResponse {
-    plain(StatusCode::REQUEST_TIMEOUT, "HTTP 408 REQUEST TIMEOUT")
+    plain(StatusCode::REQUEST_TIMEOUT, "HTTP 408 REQUEST TIMEOUT\n")
 }
 
 /// `404 Not Found`.
 pub(crate) fn not_found() -> BoxResponse {
-    plain(StatusCode::NOT_FOUND, "HTTP 404 NOT FOUND")
+    plain(StatusCode::NOT_FOUND, "HTTP 404 NOT FOUND\n")
 }
 
 /// `403 Forbidden`: the client IP fails `ip_allow`, `ip_deny`,
 /// `country_allow` or `country_deny`.
 pub(crate) fn forbidden() -> BoxResponse {
-    plain(StatusCode::FORBIDDEN, "HTTP 403 FORBIDDEN")
+    plain(StatusCode::FORBIDDEN, "HTTP 403 FORBIDDEN\n")
 }
 
 /// `429 Too Many Requests`: a `rate_limit` bucket is empty. `Retry-After` is
 /// the time until its next token, rounded up to whole seconds.
 pub(crate) fn too_many_requests(retry_after: Duration) -> BoxResponse {
-    let mut response = plain(StatusCode::TOO_MANY_REQUESTS, "HTTP 429 TOO MANY REQUESTS");
+    let mut response = plain(
+        StatusCode::TOO_MANY_REQUESTS,
+        "HTTP 429 TOO MANY REQUESTS\n",
+    );
     let seconds = retry_after.as_secs_f64().ceil().max(1.0) as u64;
     response
         .headers_mut()
@@ -86,23 +147,49 @@ pub(crate) fn too_many_requests(retry_after: Duration) -> BoxResponse {
 
 /// `413 Content Too Large`: the request body is over `request.max_body_size`.
 pub(crate) fn payload_too_large() -> BoxResponse {
-    plain(StatusCode::PAYLOAD_TOO_LARGE, "HTTP 413 CONTENT TOO LARGE")
+    plain(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "HTTP 413 CONTENT TOO LARGE\n",
+    )
 }
 
 /// `502 Bad Gateway`: the backend failed.
 pub(crate) fn bad_gateway() -> BoxResponse {
-    plain(StatusCode::BAD_GATEWAY, "HTTP 502 BAD GATEWAY")
+    plain(StatusCode::BAD_GATEWAY, "HTTP 502 BAD GATEWAY\n")
 }
 
 /// `503 Service Unavailable`: no backend is available.
 pub(crate) fn service_unavailable() -> BoxResponse {
     plain(
         StatusCode::SERVICE_UNAVAILABLE,
-        "HTTP 503 SERVICE UNAVAILABLE: no upstreams available",
+        "HTTP 503 SERVICE UNAVAILABLE: no upstreams available\n",
     )
 }
 
 /// `504 Gateway Timeout`: the backend did not answer in time.
 pub(crate) fn gateway_timeout() -> BoxResponse {
-    plain(StatusCode::GATEWAY_TIMEOUT, "HTTP 504 GATEWAY TIMEOUT")
+    plain(StatusCode::GATEWAY_TIMEOUT, "HTTP 504 GATEWAY TIMEOUT\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_is_only_for_clients_that_name_it() {
+        let prefers = |accept: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT, HeaderValue::from_static(accept));
+            prefers_html(&headers)
+        };
+        assert!(prefers("text/html"));
+        assert!(prefers("TEXT/HTML;level=1;q=0.5, */*"));
+        assert!(prefers("application/xml, text/html, text/plain"));
+        assert!(!prefers("text/plain, text/html; q=0.9"));
+        assert!(!prefers("text/html;q=0"));
+        assert!(!prefers("text/html;q=soon"));
+        assert!(!prefers("*/*"));
+        assert!(!prefers("text/*, application/json"));
+        assert!(!prefers_html(&HeaderMap::new()));
+    }
 }

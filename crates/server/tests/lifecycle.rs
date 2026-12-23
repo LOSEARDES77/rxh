@@ -223,7 +223,8 @@ async fn static_files_and_explorer() {
     let root = dir.path().to_str().unwrap();
 
     let proxy = util::spawn(&format!(
-        "[[server]]\nlisten = \"127.0.0.1:0\"\nuri = \"/site\"\nserve = {root:?}"
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nuri = \"/site\"\n\
+         serve = {{ root = {root:?}, browse = true }}"
     ))[0];
 
     let (status, headers, body) = util::get(proxy, "/site/index.txt").await;

@@ -51,7 +51,7 @@ pub(crate) fn accepts(accept_encoding: &str, encoding: Encoding) -> bool {
 fn compressible(content_type: &str) -> bool {
     let content_type = content_type.to_ascii_lowercase();
     (content_type.starts_with("text/") && !content_type.starts_with("text/event-stream"))
-        || ["json", "javascript", "xml", "svg", "wasm"]
+        || ["json", "javascript", "xml", "svg", "wasm", "yaml"]
             .iter()
             .any(|kind| content_type.contains(kind))
 }

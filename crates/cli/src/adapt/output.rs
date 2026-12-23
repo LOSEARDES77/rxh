@@ -233,6 +233,30 @@ impl Headers {
     }
 }
 
+/// `files` of a `try_files` as the paths of `serve.try_files`, with `path` as
+/// the placeholder for the path of the request. `None` for one rxh would look
+/// for in another way.
+pub(crate) fn try_files(files: &[String], path: &str) -> Option<Vec<String>> {
+    // It answers 404 without being told.
+    let files: &[String] = match files {
+        [files @ .., last] if last == "=404" => files,
+        files => files,
+    };
+    let converted = files.iter().map(|file| {
+        let suffix: Option<&str> = file.strip_prefix(path);
+        let text: &str = suffix.unwrap_or(file);
+        let is_plain: bool = (suffix.is_some() || file.starts_with('/'))
+            && !text.contains(['{', '}', '$', '?', '#', '*', '[', '\\'])
+            && !text.split('/').any(|part| part == "..");
+        is_plain.then(|| match suffix {
+            Some(suffix) => format!("{{path}}{suffix}"),
+            None => file.clone(),
+        })
+    });
+    let converted: Option<Vec<String>> = converted.collect();
+    converted.filter(|files| !files.is_empty())
+}
+
 /// A string for one item, an array for several.
 pub(crate) fn one_or_many(items: &[String]) -> Item {
     match items {

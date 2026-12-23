@@ -67,7 +67,7 @@ async fn statuses_without_a_page_keep_the_default_body() {
 
     let (status, _, body) = util::get(proxy, "/nowhere").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body, "HTTP 404 NOT FOUND");
+    assert_eq!(body, "HTTP 404 NOT FOUND\n");
 
     let (status, _, body) = util::get(proxy, "/app").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -91,4 +91,83 @@ async fn a_missing_page_fails_the_start() {
         err.contains("error_pages") && err.contains(missing),
         "{err}"
     );
+}
+
+/// `GET uri` with `accept`, and the text of the answer.
+async fn ask(
+    proxy: std::net::SocketAddr,
+    method: hyper::Method,
+    uri: &str,
+    accept: &str,
+) -> (StatusCode, hyper::HeaderMap, String) {
+    let request = hyper::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("accept", accept)
+        .body(http_body_util::Empty::new())
+        .expect("valid request");
+    let (status, headers, body) = util::send(proxy, request).await;
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn default_error_bodies_follow_accept() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let page = dir.path().join("403.html");
+    std::fs::write(&page, "own page").expect("write");
+    let proxy = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nerror_pages = {{ \"403\" = {page:?} }}\n\
+         match = [\n\
+           {{ uri = \"/files\", serve = {:?} }},\n\
+           {{ uri = \"/dead\", forward = \"{}\" }},\n\
+           {{ uri = \"/denied\", ip_deny = [\"127.0.0.0/8\"], redirect = \"/\" }},\n\
+           {{ uri = \"/moved\", redirect = \"/\" }},\n\
+         ]\n",
+        dir.path(),
+        util::dead_address(),
+    ))[0];
+    let browser = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+    let get = hyper::Method::GET;
+    for (uri, text) in [
+        ("/nowhere", "HTTP 404 NOT FOUND\n"),
+        ("/files/none", "HTTP 404 NOT FOUND\n"),
+        ("/files/%00", "HTTP 400 BAD REQUEST\n"),
+        ("/dead", "HTTP 502 BAD GATEWAY\n"),
+    ] {
+        let plain = [
+            "*/*",
+            "application/json",
+            "text/html;q=0",
+            "text/plain, text/html;q=0.5",
+        ];
+        for accept in plain {
+            let (_, headers, body) = ask(proxy, get.clone(), uri, accept).await;
+            assert_eq!(body, text, "{uri} {accept}");
+            assert_eq!(headers["content-type"], "text/plain", "{uri}");
+            assert_eq!(headers["vary"], "Accept", "{uri}");
+        }
+        let (status, headers, body) = ask(proxy, get.clone(), uri, browser).await;
+        assert_eq!(headers["content-type"], "text/html; charset=utf-8", "{uri}");
+        assert_eq!(headers["vary"], "Accept", "{uri}");
+        assert!(body.contains(status.as_str()) && body.ends_with("</html>\n"));
+        assert!(!body.contains("{status}") && !body.contains("{home}"));
+
+        let (_, head, empty) = ask(proxy, hyper::Method::HEAD, uri, browser).await;
+        assert_eq!(empty, "");
+        assert_eq!(head["content-length"], headers["content-length"], "{uri}");
+    }
+
+    let (_, _, body) = ask(proxy, get.clone(), "/denied", browser).await;
+    assert_eq!(body, "own page");
+    let (status, _, body) = ask(proxy, get.clone(), "/moved", browser).await;
+    assert_eq!((status, &*body), (StatusCode::FOUND, ""));
+
+    // A gRPC client gets text whatever it accepts.
+    let request = hyper::Request::post("/dead")
+        .header("content-type", "application/grpc")
+        .header("accept", "text/html")
+        .body(http_body_util::Empty::new())
+        .expect("valid request");
+    let (_, headers, _) = util::send(proxy, request).await;
+    assert_eq!(headers["content-type"], "text/plain");
 }

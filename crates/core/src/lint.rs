@@ -119,6 +119,25 @@ pub fn lint(config: &Config) -> Vec<Finding> {
                     "{label}: cache is off, it needs enabled = true"
                 )));
             }
+            if pattern.cache.enabled && pattern.cache.max_total_bytes < pattern.cache.max_body_bytes
+            {
+                findings.push(Finding::warning(format!(
+                    "{label}: cache.max_total_bytes is below max_body_bytes, bodies over it are \
+                     not stored"
+                )));
+            }
+            if let Action::Serve(serve) = &pattern.action
+                && !serve.try_files.is_empty()
+                && !serve
+                    .try_files
+                    .iter()
+                    .any(|entry| entry.starts_with("{path}"))
+            {
+                findings.push(Finding::warning(format!(
+                    "{label}: serve.try_files never looks for the file a request asks for, start \
+                     it with \"{{path}}\""
+                )));
+            }
         }
         lint_hidden(config, index, &mut findings);
     }
@@ -526,12 +545,25 @@ mod tests {
                 format!("{LISTEN}forward = \"b:1\"\ncache = {{ ttl_seconds = 60 }}\n"),
                 "server[0]: cache is off",
             ),
+            (
+                format!(
+                    "{LISTEN}forward = \"b:1\"\ncache = {{ enabled = true, max_total_bytes = 9 }}\n"
+                ),
+                "server[0]: cache.max_total_bytes is below max_body_bytes",
+            ),
+            (
+                format!("{LISTEN}serve = {{ root = \"/srv\", try_files = [\"/index.html\"] }}\n"),
+                "server[0]: serve.try_files never looks for the file",
+            ),
         ] {
             assert_only(&text, Severity::Warning, expected);
         }
         for text in [
             // Passive checks remember failures for 30 s unless told otherwise.
             pool("passive = {}"),
+            format!(
+                "{LISTEN}serve = {{ root = \"/srv\", try_files = [\"{{path}}\", \"/a.html\"] }}\n"
+            ),
             pool("passive = { fail_duration = \"0s\", unhealthy_request_count = 5 }"),
             format!("[upstream.a]\ndynamic = {{ a = \"b:1\" }}\n{LISTEN}forward = \"@a\"\n"),
             // Containers join pools by name.

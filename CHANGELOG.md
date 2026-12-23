@@ -4,6 +4,17 @@
 
 ### Added
 
+- `serve.try_files`: paths to look for in order, for single page applications
+  (`["{path}", "/index.html"]`). `rxh adapt` converts the common forms of Caddy
+  and nginx.
+- `serve.dotfiles` and `rxh file-server --dotfiles` serve names that start with a
+  dot. `rxh file-server --hide PATTERN` hides more.
+- Response cache: responses without `Content-Length` are stored, hits answer
+  conditional requests with `304`, `Cache-Status` tells hits from misses,
+  `cache.max_total_bytes` (128 MiB) limits the memory of a route, and simultaneous
+  misses share one backend request.
+- The file of `[log] output` is opened again when it is moved or deleted, so
+  `logrotate` needs no reload.
 - `strip_prefix` takes path segments off before forwarding, and tells the backend
   in `X-Forwarded-Prefix`. `rxh adapt` uses it for `handle_path` and for the URI
   of `proxy_pass` when they are whole segments.
@@ -125,6 +136,15 @@
 
 ### Changed
 
+- Files and directories whose name starts with a dot answer `404` in `serve` and
+  `rxh file-server`, except `.well-known`. Set `dotfiles = true` to serve them.
+- `serve` no longer lists directories by default. Set `browse = true` to list them.
+  `rxh file-server` still lists. See `docs/migration.md`.
+- `response.headers` also apply to files, redirects and the errors RXH answers.
+- Default error bodies end with a newline, and are HTML only for clients whose
+  `Accept` names `text/html`, in the file server too.
+- The `ETag` of files is strong. Listings show directories first, then sort by
+  name.
 - `uri` matches whole path segments: `/old` takes `/old` and `/old/a`, no longer
   `/oldfoo` or `/old.html`. Use `path = "/old*"` for a plain prefix. Check the
   entries that protect a path; see `docs/migration.md`.
@@ -238,6 +258,9 @@
 
 ### Fixed
 
+- `If-Range` with an `ETag` was ignored and sent the whole file.
+- `.webmanifest`, `.yaml`, `.yml` and `.otf` files were sent as
+  `application/octet-stream`.
 - `rxh adapt` keeps the case-insensitive matching of Caddy paths and of nginx
   `location ~*`, and no longer fails because of it.
 - A final dot in `Host` or SNI (`example.com.`) is ignored.

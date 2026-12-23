@@ -118,7 +118,8 @@ pool web (least_conn)
   pages.
 - **File server**: streamed files with range requests, `ETag` and
   `Last-Modified` conditional requests, precompressed `.zst`/`.br`/`.gz`
-  files, `index` files, `hide` patterns and an optional directory listing.
+  files, `index` files, `try_files`, `hide` patterns, dotfiles hidden by
+  default and an optional directory listing.
 - **Automatic HTTPS**: `tls = "auto"` obtains and renews certificates from
   Let's Encrypt (or any ACME CA) with HTTP-01, TLS-ALPN-01 or DNS-01
   (wildcards; Cloudflare, Route 53, RFC 2136), swapped in without a restart,
@@ -229,7 +230,7 @@ No configuration file needed, like `caddy file-server` and `caddy reverse-proxy`
 
 ```bash
 rxh file-server                                   # serve . on http://127.0.0.1:8080
-rxh file-server --root ./public --listen 0.0.0.0:8000 --no-browse --encode
+rxh file-server --root ./public --listen 0.0.0.0:8000 --no-browse --encode --hide '*.key'
 rxh reverse-proxy --from 127.0.0.1:8080 --to 127.0.0.1:3001 127.0.0.1:3002 --policy round_robin
 ```
 

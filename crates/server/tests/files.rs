@@ -101,7 +101,7 @@ async fn conditional_requests() {
     let (_, headers, _) = get(address, "/f.txt", &[]).await;
     let etag = headers["etag"].to_str().expect("etag").to_owned();
     let modified = headers["last-modified"].to_str().expect("date").to_owned();
-    assert!(etag.starts_with("W/\""));
+    assert!(etag.starts_with('"'), "a strong tag: {etag}");
 
     let (status, headers, body) = get(address, "/f.txt", &[("if-none-match", &etag)]).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
@@ -150,7 +150,10 @@ async fn hide_patterns() {
     std::fs::write(dir.path().join(".git/config"), "x").expect("write");
     std::fs::write(dir.path().join("key.pem"), "x").expect("write");
     std::fs::write(dir.path().join("ok.txt"), "ok").expect("write");
-    let address = serve_table("hide = [\".git\", \"*.pem\"]", &dir);
+    let address = serve_table(
+        "browse = true, dotfiles = true, hide = [\".git\", \"*.pem\"]",
+        &dir,
+    );
 
     for uri in ["/.git/config", "/key.pem", "/%2egit/config"] {
         assert_eq!(
@@ -308,7 +311,7 @@ async fn traversal_is_refused() {
     let (_outer, root) = jail();
     std::fs::create_dir(root.join(".git")).expect("mkdir");
     std::fs::write(root.join(".git/config"), "x").expect("write");
-    let address = serve_path(&root, ", hide = [\".git\"]");
+    let address = serve_path(&root, ", dotfiles = true, hide = [\".git\"]");
 
     for uri in [
         "/%2e%2e/secret.txt",
@@ -405,7 +408,7 @@ async fn if_range_and_empty_file() {
 async fn listing_links_are_percent_encoded() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("a#b%41 c?.txt"), "odd").expect("write");
-    let address = serve(&dir);
+    let address = serve_table("browse = true", &dir);
 
     let (_, _, listing) = get(address, "/", &[]).await;
     let listing = String::from_utf8_lossy(&listing);
@@ -476,16 +479,17 @@ async fn directories_without_their_slash_are_redirected() {
         std::fs::write(dir.path().join(name), "page").expect("write");
     }
     let root = dir.path().display();
+    let listed = format!("{{ root = '{root}', browse = true }}");
     let address = util::spawn(&format!(
         r#"
 [[server]]
 listen = "127.0.0.1:0"
 match = [
-  {{ uri = "/files", serve = '{root}' }},
-  {{ uri = "/quiet", serve = {{ root = '{root}', browse = false }} }},
-  {{ path = ["/sub/*"], rewrite = "/inner{{uri}}", serve = '{root}' }},
+  {{ uri = "/files", serve = {listed} }},
+  {{ uri = "/quiet", serve = '{root}' }},
+  {{ path = ["/sub/*"], rewrite = "/inner{{uri}}", serve = {listed} }},
   {{ uri = "/home", rewrite = "/home/app", serve = '{root}' }},
-  {{ path = ["/listed"], serve = '{root}' }},
+  {{ path = ["/listed"], serve = {listed} }},
   {{ serve = '{root}' }},
 ]
 "#
@@ -533,4 +537,357 @@ match = [
         assert_eq!(location(Method::GET, uri).await, expected, "{uri}");
     }
     assert_eq!(location(Method::HEAD, "/files/app").await, "/files/app/");
+}
+
+/// Root with files whose names start with a dot next to visible ones.
+fn dotted() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in [".git", ".well-known", "sub/.ssh", "app"] {
+        std::fs::create_dir_all(dir.path().join(name)).expect("mkdir");
+    }
+    for name in [
+        ".env",
+        ".env.gz",
+        ".git/config",
+        ".well-known/security.txt",
+        ".well-known/.draft",
+        "sub/.ssh/id",
+        "sub/seen.txt",
+        "app/.index",
+        "page.html",
+    ] {
+        std::fs::write(dir.path().join(name), "contents").expect("write");
+    }
+    dir
+}
+
+#[tokio::test]
+async fn dotfiles_are_hidden() {
+    let dir = dotted();
+    let address = serve_table(
+        "browse = true, index = [\".index\"], precompressed = [\"gzip\"]",
+        &dir,
+    );
+    for uri in [
+        "/.env",
+        "/%2eenv",
+        "/%2Eenv",
+        "/.env.gz",
+        "/./.env",
+        "/.git",
+        "/.git/",
+        "/.git/config",
+        "/.git%2fconfig",
+        "/sub/.ssh/id",
+        "/sub/.ssh",
+        "/.well-known/.draft",
+        "/app/.index",
+    ] {
+        let (status, _, _) = get(address, uri, &[("accept-encoding", "gzip")]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    for uri in ["/.well-known/security.txt", "/page.html", "/sub/seen.txt"] {
+        assert_eq!(get(address, uri, &[]).await.0, StatusCode::OK, "{uri}");
+    }
+    let (_, _, root) = get(address, "/", &[]).await;
+    let root = String::from_utf8_lossy(&root);
+    assert!(root.contains("page.html") && root.contains(".well-known"));
+    assert!(!root.contains(".env") && !root.contains(".git"), "{root}");
+    let (_, _, sub) = get(address, "/sub/", &[]).await;
+    assert!(!String::from_utf8_lossy(&sub).contains(".ssh"));
+    // The index file is hidden too: a listing instead.
+    let (_, _, app) = get(address, "/app/", &[]).await;
+    assert_ne!(&app[..], b"contents");
+}
+
+#[tokio::test]
+async fn dotfiles_are_served_when_asked_for() {
+    let dir = dotted();
+    let address = serve_table("browse = true, dotfiles = true, hide = [\".git\"]", &dir);
+    for uri in ["/.env", "/sub/.ssh/id", "/.well-known/.draft"] {
+        assert_eq!(get(address, uri, &[]).await.0, StatusCode::OK, "{uri}");
+    }
+    let (_, _, root) = get(address, "/", &[]).await;
+    assert!(String::from_utf8_lossy(&root).contains(".env"));
+    // `hide` still counts.
+    assert_eq!(
+        get(address, "/.git/config", &[]).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinks_do_not_uncover_dotfiles() {
+    use std::os::unix::fs::symlink;
+
+    let dir = dotted();
+    symlink(".env", dir.path().join("env.txt")).expect("symlink");
+    symlink("../.env", dir.path().join("sub/page.js.gz")).expect("symlink");
+    std::fs::write(dir.path().join("sub/page.js"), "plain").expect("write");
+    // Kubernetes mounts a ConfigMap like this.
+    std::fs::create_dir(dir.path().join("..2026_01")).expect("mkdir");
+    std::fs::write(dir.path().join("..2026_01/key.txt"), "mounted").expect("write");
+    symlink("..2026_01", dir.path().join("..data")).expect("symlink");
+    symlink("..data/key.txt", dir.path().join("key.txt")).expect("symlink");
+    let address = serve_table("browse = true, precompressed = [\"gzip\"]", &dir);
+
+    for uri in ["/env.txt", "/..data/key.txt", "/..2026_01/key.txt"] {
+        assert_eq!(
+            get(address, uri, &[]).await.0,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    let (_, _, body) = get(address, "/sub/page.js", &[("accept-encoding", "gzip")]).await;
+    assert_eq!(&body[..], b"plain");
+    let (status, _, body) = get(address, "/key.txt", &[]).await;
+    assert_eq!((status, &body[..]), (StatusCode::OK, &b"mounted"[..]));
+    let (_, _, root) = get(address, "/", &[]).await;
+    let root = String::from_utf8_lossy(&root);
+    assert!(root.contains("key.txt"));
+    assert!(
+        !root.contains("env.txt") && !root.contains("..data"),
+        "{root}"
+    );
+}
+
+#[tokio::test]
+async fn directories_are_listed_only_with_browse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("report.txt"), "x").expect("write");
+    for address in [serve(&dir), serve_table("hide = []", &dir)] {
+        let (status, _, body) = get(address, "/", &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!String::from_utf8_lossy(&body).contains("report.txt"));
+    }
+}
+
+#[tokio::test]
+async fn if_range_takes_the_etag() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("f.txt"), "0123456789").expect("write");
+    std::fs::write(dir.path().join("f.txt.gz"), "compressed").expect("write");
+    let address = serve_table("precompressed = [\"gzip\"]", &dir);
+
+    let (_, headers, _) = get(address, "/f.txt", &[]).await;
+    let etag = headers["etag"].to_str().expect("etag").to_owned();
+    let (_, headers, _) = get(address, "/f.txt", &[("accept-encoding", "gzip")]).await;
+    assert_ne!(headers["etag"], etag.as_str(), "another representation");
+
+    let ranged = async |if_range: &str| {
+        let headers = [("range", "bytes=2-4"), ("if-range", if_range)];
+        let (status, _, body) = get(address, "/f.txt", &headers).await;
+        (status, body)
+    };
+    let (status, body) = ranged(&etag).await;
+    assert_eq!(
+        (status, &body[..]),
+        (StatusCode::PARTIAL_CONTENT, &b"234"[..])
+    );
+    // Another version, and a weak tag, which cannot vouch for bytes.
+    for stale in ["\"other\"", &format!("W/{etag}")] {
+        let (status, body) = ranged(stale).await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"0123456789"[..]));
+    }
+}
+
+#[tokio::test]
+async fn listings_are_sorted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["c.txt", "B.txt", "a.txt", "e.txt", "d.txt"] {
+        std::fs::write(dir.path().join(name), "x").expect("write");
+    }
+    for name in ["zoo", "Bar"] {
+        std::fs::create_dir(dir.path().join(name)).expect("mkdir");
+    }
+    let address = serve_table("browse = true", &dir);
+    let (_, _, listing) = get(address, "/", &[]).await;
+    let listing = String::from_utf8_lossy(&listing);
+    let positions: Vec<Option<usize>> =
+        ["Bar/", "zoo/", "a.txt", "B.txt", "c.txt", "d.txt", "e.txt"]
+            .iter()
+            .map(|name| listing.find(&format!("href=\"/{name}\"")))
+            .collect();
+    assert!(positions.iter().all(Option::is_some), "{listing}");
+    assert!(positions.is_sorted(), "{positions:?}");
+}
+
+#[tokio::test]
+async fn content_types_of_manifests_and_yaml() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let address = serve(&dir);
+    for (name, expected) in [
+        ("app.webmanifest", "application/manifest+json"),
+        ("openapi.yaml", "application/yaml"),
+        ("openapi.YML", "application/yaml"),
+        ("font.otf", "font/otf"),
+        ("data.bin", "application/octet-stream"),
+    ] {
+        std::fs::write(dir.path().join(name), "x").expect("write");
+        let (_, headers, _) = get(address, &format!("/{name}"), &[]).await;
+        assert_eq!(headers["content-type"], expected, "{name}");
+    }
+}
+
+/// Single-page app with an `index.html`, an asset and a secret.
+fn single_page_app() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["assets", "docs"] {
+        std::fs::create_dir(dir.path().join(name)).expect("mkdir");
+    }
+    for (name, contents) in [
+        ("index.html", "app"),
+        ("about.html", "about"),
+        ("docs/index.html", "docs"),
+        ("assets/app.js", "code"),
+        (".env", "secret"),
+        ("key.pem", "secret"),
+    ] {
+        std::fs::write(dir.path().join(name), contents).expect("write");
+    }
+    dir
+}
+
+#[tokio::test]
+async fn try_files_falls_back_to_the_app() {
+    let dir = single_page_app();
+    let address = serve_table(
+        "hide = [\"*.pem\"], try_files = [\"{path}\", \"{path}.html\", \"/index.html\"]",
+        &dir,
+    );
+    for (uri, expected) in [
+        ("/", "app"),
+        ("/users/7?tab=a", "app"),
+        ("/assets/app.js", "code"),
+        ("/assets/none.js", "app"),
+        ("/about", "about"),
+        ("/docs/", "docs"),
+        // A directory only answers with its final slash.
+        ("/docs", "app"),
+    ] {
+        let (status, _, body) = get(address, uri, &[]).await;
+        assert_eq!(
+            (status, &body[..]),
+            (StatusCode::OK, expected.as_bytes()),
+            "{uri}"
+        );
+    }
+    // Hidden and unlisted paths are not turned into the app.
+    for uri in ["/.env", "/%2eenv", "/key.pem", "/x/.git/config", "/assets/"] {
+        assert_eq!(
+            get(address, uri, &[]).await.0,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    let (_, headers, _) = get(address, "/users/7", &[]).await;
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    let etag = headers["etag"].to_str().expect("etag").to_owned();
+    let (status, _, _) = get(address, "/users/8", &[("if-none-match", &etag)]).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        request(address, Method::POST, "/users/7", &[]).await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn try_files_protects_every_candidate() {
+    let (outer, root) = jail();
+    std::os::unix::fs::symlink(outer.path().join("secret.txt"), root.join("link.html"))
+        .expect("symlink");
+    for name in [".hidden.html", "key.pem"] {
+        std::fs::write(root.join(name), "secret").expect("write");
+    }
+    let address = serve_path(
+        &root,
+        ", hide = [\"*.pem\"], try_files = [\"{path}.html\", \"{path}.pem\", \"{path}.txt\", \
+         \"/link.html\", \"/.hidden.html\", \"/key.pem\"]",
+    );
+    for uri in ["/link", "/key", "/..%2fsecret", "/%2e%2e/secret", "/none"] {
+        let (status, _, body) = get(address, uri, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body:?}");
+    }
+    assert_eq!(&get(address, "/ok", &[]).await.2[..], b"ok");
+}
+
+#[tokio::test]
+async fn try_files_redirects_directories_and_honors_uri() {
+    let dir = single_page_app();
+    let address = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\nuri = \"/app\"\n\
+         serve = {{ root = '{}', try_files = [\"{{path}}\", \"{{path}}/\", \"/docs/\"] }}\n",
+        dir.path().display()
+    ))[0];
+    let (status, headers, _) = get(address, "/app/docs?q=1", &[]).await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(headers["location"], "/app/docs/?q=1");
+    // The fallback is relative to the root, and no reason to redirect.
+    let (status, _, body) = get(address, "/app/none", &[]).await;
+    assert_eq!((status, &body[..]), (StatusCode::OK, &b"docs"[..]));
+}
+
+#[tokio::test]
+async fn response_headers_apply_to_files_and_redirects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("f.txt"), "0123456789").expect("write");
+    let address = util::spawn(&format!(
+        "[[server]]\nlisten = \"127.0.0.1:0\"\n\
+         match = [\n\
+           {{ uri = \"/old\", redirect = \"/new\", response.headers.set = {{ X-Route = \"{{path}}\" }} }},\n\
+           {{ uri = \"/denied\", ip_deny = [\"127.0.0.0/8\"], redirect = \"/\", \
+              response.headers.set = {{ X-Route = \"no\", Cache-Control = \"max-age=60\" }} }},\n\
+           {{ serve = '{}', response.headers = {{ server = {{ version = false }}, \
+              remove = [\"Last-*\", \"Content-*\"], \
+              set = {{ Cache-Control = \"max-age=60\", X-Path = \"{{path}}\", \
+                       Content-Length = \"3\", Content-Type = \"text/x-test\" }} }} }},\n\
+         ]\n",
+        dir.path().display()
+    ))[0];
+
+    let (status, headers, body) = get(address, "/f.txt", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"0123456789");
+    assert_eq!(headers["cache-control"], "max-age=60");
+    assert_eq!(headers["x-path"], "/f.txt");
+    assert_eq!(headers["content-type"], "text/x-test");
+    assert_eq!(headers["server"], "rxh");
+    assert!(!headers.contains_key("last-modified"));
+    // What frames the body is not for rules to change.
+    assert_eq!(headers.get_all("content-length").iter().count(), 1);
+    assert_eq!(headers["content-length"], "10");
+    let etag = headers["etag"].to_str().expect("etag").to_owned();
+
+    let (status, headers, body) = get(address, "/f.txt", &[("range", "bytes=2-4")]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["content-range"], "bytes 2-4/10");
+    assert_eq!(headers["content-length"], "3");
+    assert_eq!(&body[..], b"234");
+
+    let (status, headers, body) = get(address, "/f.txt", &[("if-none-match", &etag)]).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers["cache-control"], "max-age=60");
+    assert!(body.is_empty());
+
+    let (status, headers, body) = request(address, Method::HEAD, "/f.txt", &[]).await;
+    assert_eq!((status, body.len()), (StatusCode::OK, 0));
+    assert_eq!(headers["content-length"], "10");
+
+    let (status, headers, _) = get(address, "/old", &[]).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "/new");
+    assert_eq!(headers["x-route"], "/old");
+
+    // Errors too, but nobody may keep one for as long as the file.
+    for (uri, status, name) in [
+        ("/none", StatusCode::NOT_FOUND, "x-path"),
+        ("/denied", StatusCode::FORBIDDEN, "x-route"),
+    ] {
+        let (found, headers, _) = get(address, uri, &[]).await;
+        assert_eq!(found, status);
+        assert!(headers.contains_key(name), "{uri}");
+        assert!(!headers.contains_key("cache-control"), "{uri}");
+    }
 }

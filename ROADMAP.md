@@ -30,7 +30,8 @@ not a promise. An item moves to [CHANGELOG.md](CHANGELOG.md) when it ships.
   ACME HTTP-01 and HTTP to HTTPS redirects.
 - Routes with `rewrite`, `redirect`, `handle_response`, header rules, body
   size limits, `encode` (zstd, br, gzip), a file server with ranges, ETag
-  and precompressed files, and a response cache.
+  precompressed files and `try_files`, and a response cache with a memory
+  limit and request joining.
 - Layer 4 routing by SNI, ALPN, protocol and HTTP host; PROXY protocol in on
   `http` and `tcp` servers and out to backends on both.
 - Caddy's timeouts, Prometheus metrics on the admin API and JSON or text

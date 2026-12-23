@@ -4,9 +4,10 @@ use std::cell::RefCell;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rxh_core::config::{Log, LogFormat};
 use rxh_core::status::StatusMatcher;
@@ -28,10 +29,63 @@ pub(crate) fn push(line: &mut String, arguments: fmt::Arguments<'_>) {
     fmt::Write::write_fmt(line, arguments).expect("writing to a String cannot fail");
 }
 
+/// How often the log file is looked for under its name.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+
 enum Sink {
     Stdout,
     Stderr,
-    File(Mutex<File>),
+    File(Mutex<LogFile>),
+}
+
+/// A log file, opened again once its name leads to another file, or to none:
+/// `logrotate` moved it.
+struct LogFile {
+    path: PathBuf,
+    file: File,
+    looked_at: Instant,
+}
+
+impl LogFile {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        Ok(Self {
+            path,
+            file,
+            looked_at: Instant::now(),
+        })
+    }
+
+    /// Whether the name still leads to the open file.
+    #[cfg(unix)]
+    fn is_in_place(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let id = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+        match (std::fs::metadata(&self.path), self.file.metadata()) {
+            (Ok(named), Ok(open)) => id(named) == id(open),
+            _ => false,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn is_in_place(&self) -> bool {
+        true
+    }
+
+    fn write_all(&mut self, line: &[u8]) -> io::Result<()> {
+        if self.looked_at.elapsed() >= LOOK_INTERVAL {
+            self.looked_at = Instant::now();
+            // Without its directory or the right to write in it, the lines
+            // keep going to the file that was moved.
+            if !self.is_in_place()
+                && let Ok(file) = Self::open(self.path.clone())
+            {
+                *self = file;
+            }
+        }
+        self.file.write_all(line)
+    }
 }
 
 /// Writes access lines according to the `[log]` table.
@@ -61,10 +115,7 @@ impl Logger {
             "stdout" => Sink::Stdout,
             "stderr" => Sink::Stderr,
             path => {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
+                let file = LogFile::open(PathBuf::from(path))
                     .map_err(|err| io::Error::new(err.kind(), format!("log file {path}: {err}")))?;
                 Sink::File(Mutex::new(file))
             }

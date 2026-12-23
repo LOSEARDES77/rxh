@@ -236,6 +236,15 @@ pub(crate) enum Command {
         #[arg(long)]
         no_browse: bool,
 
+        /// Answer 404 for file names that match, such as `*.key`, and leave
+        /// them out of the lists. Repeatable.
+        #[arg(long, value_name = "PATTERN")]
+        hide: Vec<String>,
+
+        /// Serve the files and directories whose name starts with a dot too.
+        #[arg(long)]
+        dotfiles: bool,
+
         /// Compress responses with zstd and gzip on the fly.
         #[arg(long)]
         encode: bool,
@@ -602,11 +611,23 @@ mod tests {
 
     #[test]
     fn parses_quick_commands() {
-        let cli = Cli::parse_from(["rxh", "file-server", "--encode", "-r", "/srv"]);
+        let cli = Cli::parse_from([
+            "rxh",
+            "file-server",
+            "--encode",
+            "-r",
+            "/srv",
+            "--hide",
+            "*.key",
+            "--hide",
+            "tmp",
+        ]);
         let Some(Command::FileServer {
             listen,
             root,
             encode,
+            hide,
+            dotfiles,
             ..
         }) = cli.command
         else {
@@ -614,7 +635,8 @@ mod tests {
         };
         assert_eq!(listen.to_string(), "127.0.0.1:8080");
         assert_eq!(root, PathBuf::from("/srv"));
-        assert!(encode);
+        assert!(encode && !dotfiles);
+        assert_eq!(hide, ["*.key", "tmp"]);
 
         let cli = Cli::parse_from([
             "rxh",

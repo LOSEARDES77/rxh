@@ -19,7 +19,6 @@ use crate::http::encode;
 use crate::http::response::{self, BoxResponse};
 
 const FILE_EXPLORER_TEMPLATE: &str = include_str!("../assets/file_explorer.html");
-const NOT_FOUND_TEMPLATE: &str = include_str!("../assets/404.html");
 
 /// Compiled settings of a `serve` action.
 #[derive(Debug)]
@@ -28,6 +27,8 @@ pub(crate) struct Files {
     browse: bool,
     index: Vec<String>,
     hide: Vec<PathPattern>,
+    dotfiles: bool,
+    try_files: Vec<String>,
     precompressed: Vec<Encoding>,
 }
 
@@ -53,12 +54,19 @@ impl Files {
                 .iter()
                 .filter_map(|pattern| PathPattern::new(&format!("/{pattern}")).ok())
                 .collect(),
+            dotfiles: config.dotfiles,
+            try_files: config.try_files.clone(),
             precompressed: config.precompressed.clone(),
         }
     }
 
-    /// Returns true if a path component matches a `hide` entry.
+    /// Returns true if `name`, a component of a path, matches a `hide` entry
+    /// or is a dotfile.
     fn hidden(&self, name: &str) -> bool {
+        let is_dotfile = name.starts_with('.') && ![".", "..", ".well-known"].contains(&name);
+        if is_dotfile && !self.dotfiles {
+            return true;
+        }
         let name = format!("/{name}");
         self.hide.iter().any(|pattern| pattern.matches(&name))
     }
@@ -66,6 +74,46 @@ impl Files {
     fn hidden_path(&self, path: &Path) -> bool {
         path.components()
             .any(|part| self.hidden(&part.as_os_str().to_string_lossy()))
+    }
+
+    /// Whether `found`, a canonical path, is under `root` and not hidden: a
+    /// symlink uncovers nothing. The names Kubernetes gives to the versions
+    /// of a mounted volume (`..data`) are let through, its files are links
+    /// into them.
+    fn is_shown(&self, root: &Path, found: &Path) -> bool {
+        found.strip_prefix(root).is_ok_and(|inside| {
+            inside.components().all(|part| {
+                let name = part.as_os_str().to_string_lossy();
+                name.starts_with("..") || !self.hidden(&name)
+            })
+        })
+    }
+
+    /// The file or directory `path` leads to from `directory`, which is under
+    /// `root`, both canonical. `None` if it does not exist, is hidden or is
+    /// outside `root`.
+    fn find(&self, root: &Path, directory: &Path, path: &Path) -> Option<PathBuf> {
+        if self.hidden_path(path) {
+            return None;
+        }
+        let found = directory.join(path).canonicalize().ok()?;
+        self.is_shown(root, &found).then_some(found)
+    }
+
+    /// The first of `try_files` that exists for `path`, relative to the root,
+    /// and whether it is made from `path`.
+    fn try_files(&self, root: &Path, path: &str) -> Option<(PathBuf, bool)> {
+        self.try_files.iter().find_map(|entry| {
+            let suffix = entry.strip_prefix("{path}");
+            let candidate = match suffix {
+                Some(suffix) => format!("{path}{suffix}"),
+                None => entry.clone(),
+            };
+            let candidate = candidate.trim_start_matches('/');
+            let is_directory = candidate.is_empty() || candidate.ends_with('/');
+            let found = self.find(root, root, Path::new(candidate))?;
+            (found.is_dir() == is_directory).then_some((found, suffix.is_some()))
+        })
     }
 
     /// Answers a `GET` or `HEAD` for `path` (the request path, starting with
@@ -83,7 +131,10 @@ impl Files {
     ) -> BoxResponse {
         let mount_uri = normalize_mount_uri(mount_uri);
         if method != Method::GET && method != Method::HEAD {
-            let mut response = response::plain(StatusCode::METHOD_NOT_ALLOWED, "HTTP 405");
+            let mut response = response::plain(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "HTTP 405 METHOD NOT ALLOWED\n",
+            );
             response
                 .headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -93,47 +144,42 @@ impl Files {
         let path = canonical_path(path);
         let mount = canonical_prefix(mount_uri.trim_end_matches('/'));
         let Some(relative_path) = strip_prefix(&path, &mount, case) else {
-            return not_found_html(&mount_uri);
+            return response::not_found();
         };
         let relative_path = percent_decode(&relative_path[1..]);
         if relative_path.contains('\0') {
-            return response::plain(StatusCode::BAD_REQUEST, "HTTP 400 BAD REQUEST");
+            return response::bad_request();
         }
+        // Not left to `try_files`: hidden is 404, not the page of the app.
         if self.hidden_path(Path::new(&relative_path)) {
-            return not_found_html(&mount_uri);
+            return response::not_found();
         }
 
         let Ok(directory) = Path::new(&self.root).canonicalize() else {
-            return not_found_html(&mount_uri);
+            return response::not_found();
         };
-        let Ok(file) = directory.join(&relative_path).canonicalize() else {
-            return not_found_html(&mount_uri);
+        let found = if self.try_files.is_empty() {
+            self.find(&directory, &directory, Path::new(&relative_path))
+                .map(|file| (file, true))
+        } else {
+            self.try_files(&directory, &relative_path)
         };
-        let hidden = file
-            .strip_prefix(&directory)
-            .map_or(true, |inside| self.hidden_path(inside));
-        if hidden {
-            return not_found_html(&mount_uri);
-        }
+        let Some((file, is_asked_for)) = found else {
+            return response::not_found();
+        };
 
         if file.is_dir() {
             // Relative links of the page start at the last slash.
             let redirect = || {
                 slashed()
+                    .filter(|_| is_asked_for)
                     .map(|location| response::redirect(StatusCode::PERMANENT_REDIRECT, &location))
             };
             for name in &self.index {
-                if self.hidden(name) {
-                    continue;
-                }
                 // Same checks as the requested path: symlinks must not leave the root.
-                let Ok(index) = file.join(name).canonicalize() else {
-                    continue;
-                };
-                let inside = index
-                    .strip_prefix(&directory)
-                    .is_ok_and(|inside| !self.hidden_path(inside));
-                if inside && index.is_file() {
+                if let Some(index) = self.find(&directory, &file, Path::new(name))
+                    && index.is_file()
+                {
                     if let Some(redirect) = redirect() {
                         return redirect;
                     }
@@ -141,7 +187,7 @@ impl Files {
                 }
             }
             if !self.browse {
-                return not_found_html(&mount_uri);
+                return response::not_found();
             }
             if let Some(redirect) = redirect() {
                 return redirect;
@@ -150,7 +196,7 @@ impl Files {
         }
 
         if !file.is_file() {
-            return not_found_html(&mount_uri);
+            return response::not_found();
         }
         self.serve_file(&file, &directory, method, headers).await
     }
@@ -174,10 +220,14 @@ impl Files {
                 Encoding::Br => ".br",
                 Encoding::Gzip => ".gz",
             });
-            let Ok(sidecar) = PathBuf::from(name).canonicalize() else {
+            let name = PathBuf::from(name);
+            let Ok(sidecar) = name.canonicalize() else {
                 continue;
             };
-            if sidecar.starts_with(root) && sidecar.is_file() {
+            // `hide` can keep `*.gz` from being asked for by name; a link to
+            // something else is checked like any other.
+            let is_shown = sidecar == name || self.is_shown(root, &sidecar);
+            if is_shown && sidecar.is_file() {
                 served = (sidecar, Some(*encoding));
                 break;
             }
@@ -185,17 +235,20 @@ impl Files {
         let (path, encoding) = served;
 
         let Ok(mut opened) = File::open(&path).await else {
-            return not_found_html("/");
+            return response::not_found();
         };
         let Ok(metadata) = opened.metadata().await else {
-            return not_found_html("/");
+            return response::not_found();
         };
         let length = metadata.len();
         let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
         let nanos = modified
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
-        let etag = format!("W/\"{length:x}-{nanos:x}\"");
+        // Strong, as `If-Range` needs: a file changed twice within one tick of
+        // the clock of the file system, to the same size, is not told apart.
+        let variant = encoding.map_or(String::new(), |encoding| format!("-{}", encoding.token()));
+        let etag = format!("\"{length:x}-{nanos:x}{variant}\"");
         let last_modified = httpdate::fmt_http_date(modified);
 
         let mut builder = response::builder()
@@ -210,7 +263,7 @@ impl Files {
             builder = builder.header(header::CONTENT_ENCODING, encoding.token());
         }
 
-        if not_modified(headers, &etag, modified) {
+        if not_modified(headers, Some(&etag), Some(modified)) {
             return builder
                 .status(StatusCode::NOT_MODIFIED)
                 .body(body::empty())
@@ -220,7 +273,7 @@ impl Files {
         // A validator that does not match the file means the range is stale.
         let if_range_ok = headers
             .get(header::IF_RANGE)
-            .is_none_or(|value| value.to_str().is_ok_and(|value| value == last_modified));
+            .is_none_or(|value| *value == last_modified || *value == etag);
         let range = headers
             .get(header::RANGE)
             .and_then(|value| value.to_str().ok())
@@ -251,7 +304,7 @@ impl Files {
             body::empty()
         } else {
             if start > 0 && opened.seek(SeekFrom::Start(start)).await.is_err() {
-                return not_found_html("/");
+                return response::not_found();
             }
             http_body_util::BodyExt::boxed(
                 ReaderBody::new(opened.take(count)).labeled(path.display().to_string()),
@@ -266,7 +319,7 @@ impl Files {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        let mut entries = Vec::new();
+        let mut parent_entry = None;
 
         if dir != root {
             let mut parent_display = mount_uri.to_string();
@@ -283,25 +336,27 @@ impl Files {
                 }
             }
 
-            entries.push(format!(
-            r#"<li class="file-item"><a href="{}"><svg class="file-icon" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>..</a></li>"#,
-            escape_html(&encode_path(&parent_display))
-        ));
+            parent_entry = Some(format!(
+                r#"<li class="file-item"><a href="{}"><svg class="file-icon" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>..</a></li>"#,
+                escape_html(&encode_path(&parent_display))
+            ));
         }
 
         let Ok(mut dir_entries) = tokio::fs::read_dir(dir).await else {
-            return not_found_html(mount_uri);
+            return response::not_found();
         };
 
+        let mut entries = Vec::new();
         while let Ok(Some(entry)) = dir_entries.next_entry().await {
-            let Ok(metadata) = entry.metadata().await else {
+            // Only what asking for it would find.
+            let Some(found) = self.find(root, dir, Path::new(&entry.file_name())) else {
+                continue;
+            };
+            let Ok(metadata) = tokio::fs::metadata(found).await else {
                 continue;
             };
 
             let raw_name = entry.file_name().to_string_lossy().to_string();
-            if self.hidden(&raw_name) {
-                continue;
-            }
             let name = escape_html(&raw_name);
             let is_dir = metadata.is_dir();
             let size = if is_dir {
@@ -333,11 +388,21 @@ impl Files {
                 )
             };
 
-            entries.push(format!(
-            r#"<li class="file-item"><a href="{}"><svg class="file-icon" viewBox="0 0 20 20">{}</svg>{}</a><span class="file-info"><span class="file-size">{}</span></span></li>"#,
-            escape_html(&encode_path(&href)), icon, name, size
-        ));
+            let item = format!(
+                r#"<li class="file-item"><a href="{}"><svg class="file-icon" viewBox="0 0 20 20">{}</svg>{}</a><span class="file-info"><span class="file-size">{}</span></span></li>"#,
+                escape_html(&encode_path(&href)),
+                icon,
+                name,
+                size
+            );
+            // Directories first, then by name whatever its case.
+            entries.push(((!is_dir, raw_name.to_lowercase(), raw_name), item));
         }
+        entries.sort();
+        let list: Vec<String> = parent_entry
+            .into_iter()
+            .chain(entries.into_iter().map(|(_, item)| item))
+            .collect();
 
         let cwd = if relative.is_empty() {
             mount_uri.to_string()
@@ -348,7 +413,7 @@ impl Files {
         let html = FILE_EXPLORER_TEMPLATE
             .replace("{cwd}", &escape_html(&cwd))
             .replace("{home}", mount_uri)
-            .replace("{list}", &entries.join("\n"));
+            .replace("{list}", &list.join("\n"));
 
         response::builder()
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -357,15 +422,23 @@ impl Files {
     }
 }
 
-/// Evaluates `If-None-Match`, or else `If-Modified-Since`.
-fn not_modified(headers: &HeaderMap, etag: &str, modified: SystemTime) -> bool {
+/// Evaluates `If-None-Match`, or else `If-Modified-Since`, of a request for
+/// a response with this `ETag` and `Last-Modified`.
+pub(crate) fn not_modified(
+    headers: &HeaderMap,
+    etag: Option<&str>,
+    modified: Option<SystemTime>,
+) -> bool {
     if let Some(value) = headers.get(header::IF_NONE_MATCH) {
         let tag = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
         return value.to_str().is_ok_and(|list| {
             list.split(',')
-                .any(|item| item.trim() == "*" || tag(item) == tag(etag))
+                .any(|item| item.trim() == "*" || etag.is_some_and(|etag| tag(item) == tag(etag)))
         });
     }
+    let Some(modified) = modified else {
+        return false;
+    };
     let Some(since) = headers
         .get(header::IF_MODIFIED_SINCE)
         .and_then(|value| value.to_str().ok())
@@ -461,6 +534,8 @@ pub(crate) fn content_type(path: &Path) -> &'static str {
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "yaml" | "yml" => "application/yaml",
         "xml" => "application/xml",
         "txt" | "md" => "text/plain; charset=utf-8",
         "csv" => "text/csv; charset=utf-8",
@@ -474,6 +549,7 @@ pub(crate) fn content_type(path: &Path) -> &'static str {
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
+        "otf" => "font/otf",
         "wasm" => "application/wasm",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
@@ -483,17 +559,6 @@ pub(crate) fn content_type(path: &Path) -> &'static str {
         "gz" => "application/gzip",
         _ => "application/octet-stream",
     }
-}
-
-fn not_found_html(home: &str) -> BoxResponse {
-    let html = NOT_FOUND_TEMPLATE.replace("{home}", home);
-
-    response::builder()
-        .status(http::StatusCode::NOT_FOUND)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .extension(response::Generated)
-        .body(body::full(html))
-        .expect("static headers are valid")
 }
 
 fn escape_html(value: &str) -> String {

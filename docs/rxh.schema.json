@@ -640,6 +640,13 @@
           "default": 1024,
           "minimum": 0
         },
+        "max_total_bytes": {
+          "description": "Memory the stored responses of the route may take, in bytes. The ones\nthat expire first leave to make room.",
+          "type": "integer",
+          "format": "uint",
+          "default": 134217728,
+          "minimum": 0
+        },
         "ttl_seconds": {
           "description": "Lifetime of a cached response, in seconds.",
           "type": "integer",
@@ -1159,7 +1166,7 @@
       ]
     },
     "FileServer": {
-      "description": "Settings of a `serve` action: `serve = \"dir\"` or a table.\n\n```toml\nserve = \"/var/www\"\nserve = { root = \".\", browse = false, hide = [\".git\", \"*.pem\"], precompressed = [\"br\", \"gzip\"] }\n```",
+      "description": "Settings of a `serve` action: `serve = \"dir\"` or a table.\n\n```toml\nserve = \"/var/www\"\nserve = { root = \".\", browse = true, hide = [\"*.pem\"], precompressed = [\"br\", \"gzip\"] }\nserve = { root = \"dist\", try_files = [\"{path}\", \"/index.html\"] }\n```",
       "anyOf": [
         {
           "type": "string"
@@ -1174,7 +1181,11 @@
       "properties": {
         "browse": {
           "type": "boolean",
-          "default": true
+          "default": false
+        },
+        "dotfiles": {
+          "type": "boolean",
+          "default": false
         },
         "hide": {
           "allOf": [
@@ -1201,6 +1212,14 @@
         },
         "root": {
           "type": "string"
+        },
+        "try_files": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/OneOrMany_string"
+            }
+          ],
+          "default": []
         }
       },
       "additionalProperties": false,
@@ -1743,6 +1762,7 @@
             "enabled": false,
             "max_body_bytes": 1048576,
             "max_entries": 1024,
+            "max_total_bytes": 134217728,
             "ttl_seconds": 30
           }
         },

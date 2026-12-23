@@ -172,7 +172,7 @@ redirect = { to = "https://www.example.com/new{path}", status = 301 }  # 302 by 
 
 [[server.match]]
 uri = "/"
-serve = { root = "/var/www", browse = false, index = ["index.html"], hide = [".git", "*.pem"], precompressed = ["zstd", "br", "gzip"] }
+serve = { root = "/var/www", browse = false, index = ["index.html"], hide = ["*.pem"], dotfiles = false, try_files = [], precompressed = ["zstd", "br", "gzip"] }
 encode = ["zstd", "gzip"]      # on the fly, for text-like responses (files and proxied)
 
 # HTTPS with certificates from the [acme] CA for every name in `host` (exact

@@ -156,12 +156,7 @@ mod tests {
                     \t\troot * /srv/static\n\t\tfile_server browse\n\t}\n\
                     \tredir /old /new permanent\n}\n";
         let (document, warnings) = convert(text, Adapter::Caddyfile);
-        // Response header rules of RXH apply to proxied responses only.
-        let header = "header on files and redirects";
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
-        for line in [4, 8, 10] {
-            assert!(has_warning(&warnings, line, header), "{warnings:?}");
-        }
+        assert!(warnings.is_empty(), "{warnings:?}");
         let [server] = servers(&document) else {
             panic!("one server expected");
         };
@@ -171,18 +166,22 @@ mod tests {
             routes(server),
             [
                 value(
-                    "{ path = [\"/old\"], redirect = { to = \"/new\", status = 301 }, \
-                     ignore_case = true }"
+                    "{ path = [\"/old\"], redirect = { to = \"/new\", status = 301 }, response = \
+                     { headers = { remove = [\"Server\"] } }, ignore_case = true }"
                 ),
                 value(
-                    "{ path = [\"/static/*\"], uri = \"/static\", serve = { root = \"/srv/static\", browse = true }, \
-                     encode = [\"gzip\"], ignore_case = true }"
+                    "{ path = [\"/static/*\"], uri = \"/static\", serve = { root = \"/srv/static\", \
+                     browse = true, dotfiles = true }, encode = [\"gzip\"], response = { headers = \
+                     { remove = [\"Server\"] } }, ignore_case = true }"
                 ),
                 value(
                     "{ path = [\"/api/*\"], forward = \"127.0.0.1:3000\", response = { headers \
                      = { remove = [\"Server\"] } }, encode = [\"gzip\"], ignore_case = true }"
                 ),
-                value("{ serve = { root = \".\", browse = false }, encode = [\"gzip\"] }"),
+                value(
+                    "{ serve = { root = \".\", browse = false, dotfiles = true }, encode = \
+                     [\"gzip\"], response = { headers = { remove = [\"Server\"] } } }"
+                ),
             ]
         );
     }
@@ -337,12 +336,7 @@ mod tests {
                     location /files/ {\n  alias /srv/files/;\n  autoindex on;\n }\n\
                     server_name example.com;\n}\n";
         let (document, warnings) = convert(text, Adapter::Nginx);
-        // Response header rules of RXH apply to proxied responses only.
-        let header = "add_header on files and redirects";
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
-        for line in [1, 15, 18] {
-            assert!(has_warning(&warnings, line, header), "{warnings:?}");
-        }
+        assert!(warnings.is_empty(), "{warnings:?}");
         let [server] = servers(&document) else {
             panic!("one server expected");
         };
@@ -355,7 +349,8 @@ mod tests {
             [
                 value(
                     "{ path = \"/old\", redirect = { to = \"https://example.com/new?{query}\", \
-                     status = 308 }, request = { max_body_size = \"10MiB\" } }"
+                     status = 308 }, request = { max_body_size = \"10MiB\" }, response = \
+                     { headers = { set = { X-Site = \"www\" } } } }"
                 ),
                 value(&format!(
                     "{{ path = \"/api/v2/*\", forward = \"https://v2.internal\", {common}, \
@@ -363,17 +358,123 @@ mod tests {
                 )),
                 value(&format!(
                     "{{ path = \"/files/*\", uri = \"/files\", serve = {{ root = \"/srv/files/\", browse = true, \
-                     index = [\"index.html\"] }}, {common} }}"
+                     dotfiles = true, index = [\"index.html\"] }}, {common}, {site} }}"
                 )),
                 value(&format!(
                     "{{ path = \"/api/*\", forward = \"127.0.0.1:3000\", {common}, {site} }}"
                 )),
                 value(&format!(
-                    "{{ serve = {{ root = \"/srv/www\", browse = false, index = \
-                     [\"index.html\"] }}, {common} }}"
+                    "{{ serve = {{ root = \"/srv/www\", browse = false, dotfiles = true, \
+                     index = [\"index.html\"] }}, {common}, {site} }}"
                 )),
             ]
         );
+    }
+
+    /// The `try_files` of the last route, and the warnings.
+    fn converted_try_files(text: &str, adapter: Adapter) -> (Option<Value>, Vec<String>) {
+        let (document, warnings) = convert(text, adapter);
+        let [server] = servers(&document) else {
+            panic!("one server expected");
+        };
+        let route = routes(server).last().unwrap();
+        let files = route.get("serve").and_then(|serve| serve.get("try_files"));
+        (files.cloned(), warnings)
+    }
+
+    #[test]
+    fn caddyfile_try_files_of_a_file_server() {
+        let site = |body: &str| format!(":80 {{\n\troot * /srv\n{body}}}\n");
+        for (body, expected) in [
+            (
+                "\ttry_files {path} /index.html\n\tfile_server\n",
+                "[\"{path}\", \"/index.html\"]",
+            ),
+            (
+                "\ttry_files {http.request.uri.path} {path}.html {path}/ =404\n\tfile_server\n",
+                "[\"{path}\", \"{path}.html\", \"{path}/\"]",
+            ),
+            (
+                "\thandle {\n\t\ttry_files {path} /app.html\n\t\tfile_server\n\t}\n",
+                "[\"{path}\", \"/app.html\"]",
+            ),
+            (
+                "\ttry_files {path} /index.html\n\trespond /1/* 403\n\tfile_server\n",
+                "[\"{path}\", \"/index.html\"]",
+            ),
+        ] {
+            let (files, warnings) = converted_try_files(&site(body), Adapter::Caddyfile);
+            assert!(warnings.is_empty(), "{body}: {warnings:?}");
+            assert_eq!(files, Some(value(expected)), "{body}");
+        }
+        // Forms with another meaning, or another reader of the new path.
+        for body in [
+            "\ttry_files {path} /index.php?{query}\n\tfile_server\n",
+            "\ttry_files {path} /index.html {\n\t\tpolicy most_recently_modified\n\t}\n\tfile_server\n",
+            "\ttry_files {path} /*.html\n\tfile_server\n",
+            "\ttry_files {path} /index.html\n\tfile_server {\n\t\troot /other\n\t}\n",
+            "\ttry_files {path} /index.html\n\tfile_server /static/*\n",
+            "\ttry_files {path} /index.html\n\treverse_proxy :3000\n",
+            // Caddy refuses these files under any name.
+            "\ttry_files {path} /Admin/a.html\n\trespond /admin/* 403\n\tfile_server\n",
+            "\ttry_files {path} {path}.html\n\trespond /admin.html 403\n\tfile_server\n",
+        ] {
+            let (files, warnings) = converted_try_files(&site(body), Adapter::Caddyfile);
+            assert!(
+                has_warning(&warnings, 3, "directive try_files"),
+                "{body}: {warnings:?}"
+            );
+            assert_eq!(files, None, "{body}");
+        }
+    }
+
+    #[test]
+    fn nginx_try_files_of_a_location() {
+        let site = |body: &str| format!("server {{\nlisten 80;\nroot /srv;\n{body}}}\n");
+        for (body, expected) in [
+            (
+                "location / {\ntry_files $uri $uri/ /index.html;\n}\n",
+                "[\"{path}\", \"{path}/\", \"/index.html\"]",
+            ),
+            (
+                "try_files $uri $uri/ /index.html;\n",
+                "[\"{path}\", \"{path}/\", \"/index.html\"]",
+            ),
+            (
+                "location / {\ntry_files $uri $uri.html $uri/ =404;\n}\n",
+                "[\"{path}\", \"{path}.html\", \"{path}/\"]",
+            ),
+            // The pattern does not match the fallback.
+            (
+                "location ~ /\\. {\ndeny all;\n}\n\
+                 location / {\ntry_files $uri $uri/ /index.html;\n}\n",
+                "[\"{path}\", \"{path}/\", \"/index.html\"]",
+            ),
+        ] {
+            let (files, warnings) = converted_try_files(&site(body), Adapter::Nginx);
+            assert!(warnings.is_empty(), "{body}: {warnings:?}");
+            assert_eq!(files, Some(value(expected)), "{body}");
+        }
+        for body in [
+            "location / {\ntry_files $uri $uri/ /index.php?$args;\n}\n",
+            "location / {\ntry_files $uri $uri/ =403;\n}\n",
+            "location / {\ntry_files $uri $uri/ @app;\n}\n",
+            // Another location answers the fallback.
+            "location / {\ntry_files $uri $uri/ /app/index.html;\n}\n\
+             location /app/ {\nproxy_pass http://127.0.0.1:1;\n}\n",
+            "location / {\ntry_files $uri $uri/ /index.php;\n}\n\
+             location ~ \\.php$ {\nproxy_pass http://127.0.0.1:1;\n}\n",
+            "location /app/ {\ntry_files $uri $uri/ /index.html;\n}\n",
+        ] {
+            let (files, warnings) = converted_try_files(&site(body), Adapter::Nginx);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("try_files $uri")),
+                "{body}: {warnings:?}"
+            );
+            assert_eq!(files, None, "{body}");
+        }
     }
 
     #[test]
@@ -689,7 +790,7 @@ mod tests {
             [
                 value("{ path = \"/d\", forward = \"h:1\", rewrite = \"/e\" }"),
                 value(
-                    "{ path = \"/files*\", uri = \"/files\", serve = { root = \"/srv\", browse = false } }"
+                    "{ path = \"/files*\", uri = \"/files\", serve = { root = \"/srv\", browse = false, dotfiles = true } }"
                 ),
                 denied("path = \"/files*\""),
                 value(

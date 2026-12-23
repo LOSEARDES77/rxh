@@ -42,13 +42,14 @@ impl ErrorPages {
     /// Replaces the body of `response` with its page if RXH generated it and
     /// a page matches its status. Status and other headers are kept, so a
     /// `429` keeps its `Retry-After` and a `401` its `WWW-Authenticate`.
-    pub(crate) fn apply(&self, response: &mut BoxResponse) {
+    /// Returns whether it did.
+    pub(crate) fn apply(&self, response: &mut BoxResponse) -> bool {
         if response.extensions().get::<Generated>().is_none() {
-            return;
+            return false;
         }
         let status = response.status().as_u16();
         let Some(page) = self.0.iter().find(|page| page.status.matches(status)) else {
-            return;
+            return false;
         };
         *response.body_mut() = body::full(page.contents.clone());
         let headers = response.headers_mut();
@@ -57,5 +58,6 @@ impl ErrorPages {
             header::CONTENT_TYPE,
             HeaderValue::from_static(page.content_type),
         );
+        true
     }
 }

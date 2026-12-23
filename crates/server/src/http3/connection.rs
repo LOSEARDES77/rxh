@@ -13,7 +13,7 @@ use h3::error::{Code, ConnectionError, StreamError};
 use h3::quic::StreamId;
 use h3::server::{RequestResolver, RequestStream};
 use http::header::{self, HeaderName};
-use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Version};
+use http::{HeaderMap, HeaderValue, Request, Response, Version};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, SizeHint};
 use quinn::{ConnectionError as QuicError, Incoming};
@@ -396,7 +396,7 @@ async fn serve_request(resolver: Resolver, service: Service, send_timeout: Durat
         .ok()
         .filter(|_| !has_connection_fields(&parts.headers));
     let Some(declared) = declared else {
-        let bad_request = response::plain(StatusCode::BAD_REQUEST, "Bad Request");
+        let bad_request = response::bad_request();
         let _ = send_response(send, bad_request, send_timeout).await;
         return;
     };

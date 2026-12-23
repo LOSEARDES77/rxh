@@ -26,6 +26,7 @@ file says. An error makes the command fail; a warning does not.
 | warning | A route or server that never gets a request, because an earlier one takes everything it matches. |
 | warning | A pool without `backends` or `dynamic`, a pool no server uses. Not reported with `[docker]` or a service catalog, which bring their own. |
 | warning | `cache` settings without `enabled = true`, `passive` with a `fail_duration` of zero, a `health.timeout` longer than its `interval`. |
+| warning | A `cache.max_total_bytes` below `max_body_bytes`, a `serve.try_files` that never looks for the file a request asks for. |
 | warning | A file the user of the command may not look for. |
 | warning | [Deprecated keys](migration.md). |
 
@@ -229,8 +230,12 @@ forward = "@api"
 
 ## Quick commands without a file
 
-`rxh file-server [--listen ADDR] [--root DIR] [--no-browse] [--encode]` serves a
-directory in the foreground (default `127.0.0.1:8080` and `.`).
+`rxh file-server [--listen ADDR] [--root DIR] [--no-browse] [--hide PATTERN]...
+[--dotfiles] [--encode]` serves a directory in the foreground (default
+`127.0.0.1:8080` and `.`). Unlike `serve` in a file, it lists directories
+unless told `--no-browse`. Names that start with a dot (`.env`, `.git`) answer
+`404` and are not listed, except `.well-known`; `--dotfiles` serves them.
+`--hide '*.key'` hides more, see [File server](#file-server).
 `rxh reverse-proxy --from ADDR --to BACKEND... [--policy P] [--protocol http|tcp|udp]
 [--host NAME]` proxies in the foreground. Both disable the admin API, and
 reload requests answer "no configuration file to reload".
@@ -303,9 +308,13 @@ no equivalent. Routes are ordered as Caddy orders its directives: `handle`
 blocks by path with the ones without a matcher last, `route` blocks as
 written. The prefix of `handle_path` becomes `strip_prefix`, or `uri` for
 files. `basic_auth` and `forward_auth` with a matcher make a second route
-for the requests they cover. Snippets, `import`, `php_fastcgi`, `rewrite`,
-`try_files` and other directives are reported; an unknown one, or an `import`
-that may restrict access, counts as access control.
+for the requests they cover. A `try_files` of `{path}`, `{path}` with a suffix
+and plain paths becomes `serve.try_files` of the `file_server` that gets the
+same requests; with a policy, a query or a glob, before another handler such
+as `reverse_proxy`, or when a later rule protects one of its files, it is
+reported. Snippets, `import`, `php_fastcgi`, `rewrite` and other directives are
+reported; an unknown one, or an `import` that may restrict access, counts as
+access control.
 
 nginx: `http` and `stream` servers (or bare `server` blocks of a
 `sites-available` file), `upstream` blocks with weights, `max_fails`,
@@ -320,9 +329,11 @@ simple regular expression (`~ \.php$`, `~ /\.ht`, `~ ^/(a|b)/`), with
 URI of `proxy_pass` becomes `strip_prefix` and `rewrite` when it and the
 `location` both end with a slash, or with `location =`; other ones are
 reported.
-Named locations, other regular expressions and variables, `include`,
-`try_files` with a fallback, `ssl_ciphers` and `return` of a body are
-reported.
+`try_files` becomes `serve.try_files` when its last file is served by the same
+`location` (`$uri $uri/ /index.html`) or is `=404`. Named locations, other
+regular expressions and variables, `include`, `try_files` with another
+fallback (`@app`, `/index.php?$args`), `ssl_ciphers`, and `return` of a
+body are reported.
 
 nginx access control: `allow` and `deny` become `ip_allow` and `ip_deny` (in
 RXH a deny always wins, which can only refuse more), `ssl_verify_client` with
@@ -334,9 +345,9 @@ only bcrypt hashes (`htpasswd -B`) work, other users are left out. With
 `limit_except`, an `if` that refuses requests, `set_real_ip_from` with
 address rules, and an `include` inside a server have no equivalent.
 
-Caddy's `header` and nginx's `add_header` become `response.headers` on
-proxied routes only: RXH's response header rules do not apply to served
-files and redirects, so those routes get a warning instead.
+Caddy's `header` and nginx's `add_header` become `response.headers`. Both
+servers send files whose name starts with a dot, so every converted `serve`
+has `dotfiles = true`: remove it unless the site needs them.
 
 ```nginx
 upstream app { server 10.0.0.1:8080 weight=3; server 10.0.0.2:8080; }
@@ -2292,8 +2303,7 @@ and `request_id` (the [`X-Request-Id`](#headers-rxh-sets-on-proxied-requests)
 that the backend and the client get). TCP connections have `ts`,
 `server`, `protocol`, `remote`, `upstream`, `bytes_sent` (client to backend),
 `bytes_received`, `duration_ms`; UDP sessions are logged when they end, with
-`protocol = "udp"`. Log files are opened when the configuration loads, so
-reload after rotating them.
+`protocol = "udp"`.
 
 The line of an HTTP request is written when its response ends, so a long
 download or an event stream shows up once it is over, and `min_duration` counts
@@ -2318,6 +2328,40 @@ from the admin API or Docker), `reload_failed` or `stopped`:
 ```json
 {"ts":"2025-01-01T12:00:00.123Z","level":"error","event":"reload_failed","msg":"server[0]: unknown upstream group @api"}
 ```
+
+### Rotating the log file
+
+RXH does not rotate the file of `output` itself. When another program moves
+or deletes it, rxh opens a new one under the same name within a second of the
+next line, without a reload or a signal. If it cannot (the directory is gone,
+or not writable), the lines keep going to the moved file and rxh tries again
+every second. For `logrotate`, in `/etc/logrotate.d/rxh`:
+
+```text
+/var/log/rxh/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 rxh rxh
+}
+```
+
+`delaycompress` matters: a line can still reach the moved file for a second.
+
+The packages log to standard output, so to the journal, and install no
+`logrotate` file. Their systemd unit can write only in its own directories: to
+log to `/var/log/rxh/access.log`, run `systemctl edit rxh` and add
+
+```ini
+[Service]
+LogsDirectory=rxh
+```
+
+What `rxh start --log-file` writes is the output of the process, which cannot
+be opened again: use `copytruncate` for that file.
 
 ### Metrics
 
@@ -4083,18 +4127,39 @@ match = [
 | `mirror` | Copies of the requests sent to other pools, their responses dropped: `{ pool, percent, max_body_size }` or a list, see [Request mirroring](#request-mirroring) (`forward` only). |
 | `request.method` | Method the request is forwarded or served with instead of its own (upper cased), for example `"POST"`. |
 | `request.max_body_size` | [Size](#sizes): largest request body accepted, for example `"10MB"`. Larger ones get `413 Content Too Large`: at once when `Content-Length` says so (nothing is sent to the backend), else when the streamed body passes the limit, which aborts the upstream request (with `request_buffers` at least as large, the backend is never contacted). Unset means no limit; `0` is rejected. Also on `serve` and `redirect` routes, by `Content-Length`. Example: `request = { max_body_size = "10MB" }`. |
-| `encode` | List of `zstd`, `br`, `gzip`: compress this route's responses (files and proxied) with the first one the client accepts in `Accept-Encoding`. Only text, JSON, JavaScript, XML, SVG and WebAssembly responses without a `Content-Encoding`, and never `206` or `304`. Removes `Content-Length` and `Accept-Ranges`, adds `Vary: Accept-Encoding`, makes a strong `ETag` weak. |
+| `encode` | List of `zstd`, `br`, `gzip`: compress this route's responses (files and proxied) with the first one the client accepts in `Accept-Encoding`. Only text, JSON, YAML, JavaScript, XML, SVG and WebAssembly responses without a `Content-Encoding`, and never `206` or `304`. Removes `Content-Length` and `Accept-Ranges`, adds `Vary: Accept-Encoding`, makes a strong `ETag` weak. |
 | `request.headers.set` | Headers to set on the upstream request, `{ name = "value" }`. |
 | `request.headers.add` | Headers to append a value to, keeping existing ones, `{ name = "value" }`. |
 | `request.headers.remove` | Headers to remove from the upstream request. A trailing `*` removes every header with that prefix (`"x-debug-*"`); `"*"` alone is rejected. |
 | `request.headers.replace` | `{ "name" = { search = "regex", replace = "text $1" } }`: rewrites each value of the header with a regex. An invalid regex is a configuration error. |
 | `request.headers.forwarded` | `{ extend = true, by = "name" }`: RFC 7239 `Forwarded` header. `extend = true` appends to the value of a peer in `trusted_proxies`; values from other peers, and every value with `extend = false`, are replaced. |
-| `response.headers.set` / `add` / `remove` / `replace` | Same for the response. |
+| `response.headers.set` / `add` / `remove` / `replace` | Same for the response: of the backend, a file, a redirect or an error rxh answers itself, see [Rules on the responses of RXH](#rules-on-the-responses-of-rxh). |
 | `response.headers.via` | `{ extend = true }` appends this proxy to `Via`. |
-| `response.headers.server` | `{ override = true, version = true }`: replace the backend `Server` header with `rxh/VERSION`. |
-| `cache` | `{ enabled = true, ttl_seconds = 30, max_entries = 1024, max_body_bytes = 1048576 }`: cache `200` responses to `GET` requests that have a `Content-Length` up to `max_body_bytes`, see [Response cache](#response-cache). |
+| `response.headers.server` | `{ override = true, version = true }`: replace the backend `Server` header with `rxh/VERSION`. The responses rxh makes always say `rxh/VERSION`, or `rxh` with `version = false`. |
+| `cache` | `{ enabled = true, ttl_seconds = 30, max_entries = 1024, max_body_bytes = 1048576, max_total_bytes = 134217728 }`: cache `200` responses to `GET` requests, see [Response cache](#response-cache). |
 
 Header rules apply in this order: `remove`, `replace`, `set`, `add`.
+
+#### Rules on the responses of RXH
+
+`response.headers` of a route also apply to what rxh answers for it: files and
+listings, redirects, and errors, those of [`error_pages`](#error-pages)
+included. For example, for a site of static files:
+
+```toml
+[[server]]
+listen = "0.0.0.0:80"
+serve = "/var/www"
+response = { headers = { set = { cache-control = "public, max-age=3600", x-frame-options = "DENY" } } }
+```
+
+- `Content-Length`, `Content-Range` and `Transfer-Encoding` stay as they are
+  whatever the rules say, so ranges, `HEAD` and `304` keep working.
+- On an error (`4xx` and `5xx`) rxh answers itself, the rules do not change
+  `Content-Type`, `Content-Encoding`, `Cache-Control` and `Expires`: a
+  `Cache-Control` for the files would keep a `502` in the caches.
+- They do not apply where no route answers: a request that matches none,
+  CORS preflights, health checks, ACME challenges and the admin API.
 
 #### Placeholders in header rules
 
@@ -4228,6 +4293,16 @@ forward = "@web"
 cache = { enabled = true, ttl_seconds = 30 }
 ```
 
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Store the responses of this route in memory. |
+| `ttl_seconds` | `30` | How long a response that does not say it is kept. |
+| `max_entries` | `1024` | Most responses kept. |
+| `max_body_bytes` | `1048576` | Largest body stored. A larger one is sent on as it comes. |
+| `max_total_bytes` | `134217728` (128 MiB) | Most memory for the stored responses of this route, headers included. `0` is rejected. |
+
+When there is no room left, the responses that expire first leave first.
+
 The cache is shared by all clients and follows the rules of RFC 9111 for
 shared caches:
 
@@ -4245,6 +4320,30 @@ shared caches:
   `forward_auth`, or with a client certificate and `client_subject_header`.
 - A request with `no-cache`, `no-store` or a `max-age` below the age of the
   stored response goes to the backend. Responses from the cache carry `Age`.
+- A stored response answers `If-None-Match` and `If-Modified-Since` with
+  `304` when the client has it already.
+- A response without `Content-Length` is stored when its end is certain: a
+  chunked one, or one over HTTP/2. One that ends with its connection could be
+  cut, so it is not stored, and neither are event streams without a length.
+  Bodies are sent to the client as they arrive, and stored once complete.
+
+`Cache-Status` (RFC 9211) tells what the cache did, after what the caches
+behind rxh say. `response.headers.remove = ["cache-status"]` leaves it out.
+
+| Value | Meaning |
+|---|---|
+| `rxh; hit` | From the cache. |
+| `rxh; fwd=miss` | From the backend. |
+| `rxh; fwd=miss; stored` | From the backend, and stored once the body is complete. |
+| `rxh; fwd=request`, `rxh; fwd=request; stored` | The same, because the client asked for a new response (`no-cache`, `max-age=0`). |
+
+Requests that miss the same entry at the same time are joined: the first one
+goes to the backend, and the others wait for its response to be stored. They
+follow the rules above: when the response cannot be stored, or is of another
+`Vary` variant, each asks the backend itself. When the first request fails or
+its client leaves, one of the others takes its place, once. None waits longer
+than 5 seconds. After a response that could not be shared, the requests for
+the same page are not joined for a minute.
 
 A `Cookie` alone does not keep a response out of the cache: a backend whose
 pages depend on a session cookie must send `private` (or `Vary: Cookie`).
@@ -4729,7 +4828,8 @@ handle_response = [
 - Matching uses the response as the backend sent it, before
   `response.headers` rules. Responses kept by `replace_status` and
   `copy_response` then go through those rules, `cache` and `encode` as
-  usual; responses made by `serve` and `redirect` only go through `encode`.
+  usual; responses made by `serve` and `redirect` go through the rules and
+  `encode`.
 - A file found by `serve` is sent with the status of the upstream response,
   so an error page keeps its `503`; a missing file is a `404`. The file
   answers any request method, and it cannot be outside the root whatever
@@ -4758,7 +4858,9 @@ error_pages = { "404" = "/srv/errors/404.html", "503" = "/srv/errors/maintenance
 ```
 
 - An exact code wins over its class; a status with no page keeps the
-  default plain text body.
+  default body: a line of plain text (`HTTP 404 NOT FOUND`), or a small HTML
+  page when the `Accept` of the request names `text/html`, as browsers do.
+  gRPC clients always get plain text. These answers carry `Vary: Accept`.
 - The pages cover what rxh answers on its own: `404` when no route
   matches, `403` from `ip_allow`, `ip_deny`, `country_allow` and
   `country_deny`, `429` from `rate_limit`, `401` from `basic_auth`, `413` from `max_body_size`, `400` for invalid
@@ -4974,24 +5076,29 @@ On `http` servers:
 form changes them:
 
 ```toml
-serve = { root = ".", browse = true, index = ["index.html"], hide = [".git", "*.pem"], precompressed = ["zstd", "br", "gzip"] }
+serve = { root = "/var/www", browse = true, index = ["index.html"], hide = ["*.pem"], precompressed = ["zstd", "br", "gzip"] }
 ```
 
 | Key | Default | Description |
 |---|---|---|
 | `root` | required | Directory to serve. Paths that resolve outside it (`..`, symlinks) answer `404`. |
-| `browse` | `true` | List directories that have no index file. With `false` they answer `404`. |
+| `browse` | `false` | List directories that have no index file, directories first, then by name. With `false` they answer `404`. |
 | `index` | `["index.html"]` | Index file names tried in order for a directory. |
 | `hide` | `[]` | File names or `*` globs matched against every component of the path; matching paths answer `404` and are left out of listings. |
+| `dotfiles` | `false` | Serve files and directories whose name starts with a dot. With `false` every path with one (`/.env`, `/.git/config`, `/%2eenv`) answers `404`, and they are left out of listings. `.well-known` is always served. |
+| `try_files` | `[]` | Paths to look for, in order, instead of the one of the request, see [Fallback files](#fallback-files). |
 | `precompressed` | `[]` | `zstd`, `br`, `gzip`: when the client accepts it and `FILE.zst`, `FILE.br` or `FILE.gz` exists, that file is sent with `Content-Encoding` and `Vary: Accept-Encoding`, keeping the type of `FILE`. Tried in the listed order. |
 
 Files are streamed in chunks, never loaded in memory. Only `GET` and `HEAD`
-are allowed. Responses carry `Content-Length`, `Last-Modified`, a weak `ETag`
-(size and modification time) and `Accept-Ranges: bytes`. `If-None-Match` and
+are allowed. Responses carry `Content-Length`, `Last-Modified`, an `ETag`
+(size and modification time; weak when `encode` compresses the file) and `Accept-Ranges: bytes`. `If-None-Match` and
 `If-Modified-Since` give `304`. A single `Range` (`a-b`, `a-`, `-n`) gives
 `206` with `Content-Range`, a range outside the file gives `416`, and
-multiple ranges send the whole file. `If-Range` is honored with a
-`Last-Modified` date. Request paths are percent decoded.
+multiple ranges send the whole file. `If-Range` is honored with the
+`Last-Modified` date or the `ETag`. Request paths are percent decoded.
+
+A symlink to a hidden name inside the root (`env.txt` to `.env`) answers `404`
+too.
 
 A directory asked for without its final slash (`/docs`) answers
 `308 Permanent Redirect` to the same path with it (`/docs/`), query included,
@@ -4999,6 +5106,27 @@ so the relative links of its page work. There is no redirect when a `rewrite`
 chose the directory (the last part of the path is not the one the client
 sent), when the path with the slash belongs to another route, or in
 `handle_response`: the page is then sent as it is.
+
+#### Fallback files
+
+`try_files` is for single page applications, whose paths exist only in the
+browser, and for pages without their extension:
+
+```toml
+serve = { root = "/srv/app", try_files = ["{path}", "{path}.html", "/index.html"] }
+```
+
+- `{path}` at the start of an entry is the path of the request below `uri`;
+  other entries start with `/` and are below `root`. Other placeholders,
+  `..`, `?` and `#` are configuration errors.
+- The first entry that exists answers, with `200`. An entry that ends with `/`
+  is only a directory, any other only a file. `{path}` alone is a directory for
+  a request that ends with `/`: add `"{path}/"` to redirect `/docs` to
+  `/docs/` rather than answer with the fallback. When none exists the answer is `404`.
+- `hide`, `dotfiles` and the limits of `root` hold for every entry. A path that
+  is hidden answers `404`, not the fallback.
+- An entry changes neither the route nor its access rules: they are those of
+  the path of the request.
 
 ### Headers RXH sets on proxied requests
 

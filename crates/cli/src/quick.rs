@@ -7,14 +7,21 @@ use serde_json::json;
 
 use crate::cli::ServiceProtocol;
 
+/// Options of `rxh file-server` for what it serves and how.
+pub(crate) struct Files {
+    pub(crate) browse: bool,
+    pub(crate) hide: Vec<String>,
+    pub(crate) dotfiles: bool,
+    pub(crate) encode: bool,
+}
+
 /// `rxh file-server`: one HTTP server serving `root`, admin API disabled.
 pub(crate) fn file_server(
     listen: std::net::SocketAddr,
     root: &Path,
-    browse: bool,
-    encode: bool,
+    files: &Files,
 ) -> Result<Config, String> {
-    let encodings = if encode {
+    let encodings = if files.encode {
         json!(["zstd", "gzip"])
     } else {
         json!([])
@@ -23,7 +30,12 @@ pub(crate) fn file_server(
         "admin": { "enabled": false },
         "server": [{
             "listen": [listen],
-            "serve": { "root": root, "browse": browse },
+            "serve": {
+                "root": root,
+                "browse": files.browse,
+                "hide": files.hide,
+                "dotfiles": files.dotfiles,
+            },
             "encode": encodings,
         }],
     }))
@@ -77,8 +89,12 @@ mod tests {
         let config = file_server(
             "127.0.0.1:8080".parse().unwrap(),
             Path::new("/srv"),
-            false,
-            true,
+            &Files {
+                browse: false,
+                hide: vec![String::from("*.key")],
+                dotfiles: false,
+                encode: true,
+            },
         )
         .expect("valid");
         assert!(!config.admin.enabled);
@@ -87,7 +103,8 @@ mod tests {
         let Action::Serve(files) = &pattern.action else {
             panic!("serve expected");
         };
-        assert!(!files.browse);
+        assert!(!files.browse && !files.dotfiles);
+        assert_eq!(files.hide, ["*.key"]);
         assert_eq!(files.root, "/srv");
     }
 
