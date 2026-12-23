@@ -444,6 +444,9 @@ workflow, [`.github/workflows/release.yml`](../.github/workflows/release.yml)):
 | `rxh.rb` | the Homebrew formula (macOS and Linux) |
 | `SHA256SUMS` | checksums of every file above it |
 
+A pre-release (`v*-rc.*`) can come without the macOS archives and `rxh.rb` when no
+macOS runner was available; they are added when those builds run again.
+
 Each archive holds `rxh`, the man pages (`man/`), the bash, zsh and fish
 completions (`completions/`), the systemd units with `ExecStart=/usr/bin/rxh`
 (`systemd/`), the default package configuration `rxh.toml` and the license.

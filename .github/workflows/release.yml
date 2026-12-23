@@ -11,7 +11,9 @@ name: Release
 #   rxh.rb                      Homebrew formula (dist/homebrew.sh)
 #   SHA256SUMS
 #
-# Every target builds on a native runner. For releases (not pre-releases), the
+# Every target builds on a native runner. A pre-release does not need the macOS
+# archives: without them it is published with no `rxh.rb`, and running the failed
+# jobs again adds both. For releases (not pre-releases), the
 # PKGBUILD is pushed to the AUR when the AUR_SSH_PRIVATE_KEY secret is set, and
 # the formula to the tap named by the HOMEBREW_TAP variable (`owner/homebrew-rxh`)
 # with the HOMEBREW_TAP_TOKEN secret when both are set.
@@ -32,7 +34,7 @@ jobs:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
@@ -95,6 +97,8 @@ jobs:
 
   release:
     needs: build
+    # pkgbuild.sh stops the job when a Linux archive is missing.
+    if: always() && (needs.build.result == 'success' || contains(github.ref_name, '-'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -113,7 +117,12 @@ jobs:
           (cd packages && sha256sum * > SHA256SUMS)
           sh dist/pkgbuild.sh "$version" packages/SHA256SUMS > packages/PKGBUILD
           cp dist/rxh-bin.install packages/
-          sh dist/homebrew.sh "$version" packages/SHA256SUMS > packages/rxh.rb
+          # The condition of the job lets only pre-releases get here without them.
+          if [ "$(ls packages | grep -c 'apple-darwin\.tar\.gz$')" -eq 2 ]; then
+            sh dist/homebrew.sh "$version" packages/SHA256SUMS > packages/rxh.rb
+          else
+            echo "::warning::no macOS archives, published without the Homebrew formula"
+          fi
       - name: Publish the release
         id: publish
         env:
@@ -124,9 +133,13 @@ jobs:
             *) prerelease=false ;;
           esac
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
-          gh release create "$GITHUB_REF_NAME" packages/* \
-            --title "rxh ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag \
-            $([ "$prerelease" = true ] && echo --prerelease)
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" packages/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" packages/* \
+              --title "rxh ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag \
+              $([ "$prerelease" = true ] && echo --prerelease)
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: recipes
